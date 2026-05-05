@@ -2,11 +2,19 @@
 
 Voice-first AI assistant device for visually impaired users, built on Raspberry Pi.
 
+## Tech Stack
+
+This project uses the lastest stable versions of Typescript, Bun and Python. The software is intended to run on a Raspberry Pi 4 with Tailscale as the security protection.
+
 ## Agent skills
+
+### Agent browser
+
+The Agent Browser skill has been installed. Use this skill for all browser interactions.
 
 ### Issue tracker
 
-Issues live as GitHub issues. Use the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues live as GitHub issues. The PRD, spikes, user stories, tasks and bugs all live as issues on the Github issueboard. Use the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
