@@ -11,13 +11,12 @@ Voice-first AI assistant device for visually impaired users, built on Raspberry 
 
 ## Architecture
 
-- **Hardware Layer** — Python process on the Pi. Owns microphone, buttons, GPIO, audio I/O. Runs Porcupine for wake word detection. Thin and stable.
-- **Agent Brain** — TypeScript/Bun process. Owns Gemini Live, content pipelines, phone control, memory, admin panel. Contains 80%+ of logic.
-- **Transport** — WebSocket (JSON) between Hardware Layer and Agent Brain. Bidirectional: Hardware Layer emits events (wake word, button press, incoming call), Agent Brain sends commands (play audio, stop, set volume).
-- **Audio Pipeline** — Python owns PipeWire entirely. TypeScript sends high-level commands ("play file X from position Y", "seek -15s", "stop"). Python translates these into PipeWire operations. TypeScript never touches audio directly.
-- **Gemini Live Audio Path** — Mic audio flows through Python → WebSocket → TypeScript → Gemini Live. Response audio flows back the same path. Python is a dumb audio I/O module; TypeScript is the sole orchestrator of the conversation.
-- **WebSocket Protocol** — Semantic, intent-level. TypeScript sends commands like `playBook`, `playTTS`, `playRadio`, `seek`, `stop`, `setVolume`. Python emits events like `wakeWordDetected`, `buttonPressed`, `incomingCall`, `playbackFinished`. Python maps commands to PipeWire internally; TypeScript never sees PipeWire-level details.
-- **Interruption Logic** — TypeScript owns the audio state machine. All interruption rules (call pauses book, wake word pauses playback, etc.) live in TypeScript. Python reports events; TypeScript decides what to pause/resume and sends commands back. Python never acts autonomously on audio state.
+- **Single-process Python** — Hardware (PyAudio) and Agent Brain (Gemini Live) run in one process. No inter-process bridge. Audio passes directly between `AudioHAL` and `JaapjeAgent` via in-process queues and callbacks.
+- **AudioHAL** — `AudioHAL` class wraps PyAudio for cross-platform audio I/O. Separate input (48kHz) and output (24kHz) sample rates. Two streaming modes: push-based `enqueue_audio()` for playback, callback-based `start_input_stream()` for mic capture. Thread-safe queue bridges PyAudio's C-thread callbacks to asyncio.
+- **JaapjeAgent** — orchestrates `AudioHAL` + Gemini Live session + tool dispatch. Multi-turn conversation via re-entrant `receive()` loop. Dependencies injected via constructor: AudioHAL, ToolRegistry, personality prompt.
+- **Gemini Live** — bidirectional audio over WebSocket via `google-genai` Python SDK. Audio input via `send_realtime_input(audio=Blob(...))`. Audio output via `inline_data.data` in server responses. Voice Activity Detection configured via `realtime_input_config.turn_coverage`.
+- **ToolRegistry** — registers tool handlers by name. Keeps declarations and handlers in sync. `get_news` honors `source` parameter (NOS/NRC/Trouw).
+- **Personality** — Dutch prompt loaded from `personality.txt` at project root. Describes "gezellig" (warm/conversational) mode.
 
 ## Content Types
 

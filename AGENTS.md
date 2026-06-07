@@ -16,6 +16,10 @@ The Agent Browser skill has been installed. Use this skill for all browser inter
 
 Issues live as GitHub issues. The PRD, spikes, user stories, tasks and bugs all live as issues on the Github issueboard. Use the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
+### PRD
+
+The PRD lives in Github issue #1.
+
 ### Triage labels
 
 Five canonical roles mapped to default label strings. See `docs/agents/triage-labels.md`.

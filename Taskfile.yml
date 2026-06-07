@@ -1,0 +1,53 @@
+version: '3'
+
+dotenv: ['.env']
+
+tasks:
+  default:
+    desc: Show available tasks
+    cmds:
+      - task --list
+
+  setup:
+    desc: Install all dependencies (including dev)
+    cmds:
+      - uv sync --dev
+
+  lint:
+    desc: Lint with ruff
+    cmds:
+      - uv run ruff check .
+
+  fmt:
+    desc: Auto-format and fix with ruff
+    cmds:
+      - uv run ruff check --fix .
+      - uv run ruff format .
+
+  typecheck:
+    desc: Type-check with pyright
+    cmds:
+      - uv run pyright .
+
+  check:
+    desc: Lint, type-check, and run tests
+    cmds:
+      - task: lint
+      - task: typecheck
+      - task: test-audio
+
+  start:
+    desc: Start the Jaapje agent (--input-device N to select mic)
+    aliases: [agent, run]
+    cmds:
+      - uv run python -m jaapje {{.CLI_ARGS}}
+
+  test-audio:
+    desc: Test audio HAL (lists devices, records 3s, plays tone)
+    cmds:
+      - uv run python -m jaapje.test_audio
+
+  lock:
+    desc: Update the lock file
+    cmds:
+      - uv lock
