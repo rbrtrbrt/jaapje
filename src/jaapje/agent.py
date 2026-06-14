@@ -12,6 +12,8 @@ from google import genai
 from google.genai import types
 
 from .audio import AudioHAL
+from .audio import apply_gain
+from .audio import downsample_24k_to_16k as downsample
 from .tools import ToolRegistry, declarations
 
 logger = logging.getLogger(__name__)
@@ -74,7 +76,8 @@ class JaapjeAgent:
 
         print(
             f"\nMic sample rate: {self.hal.config.input_sample_rate} Hz, "
-            f"output: {self.hal.config.output_sample_rate} Hz, "
+            f"Gemini output: {self.hal.config.output_sample_rate} Hz, "
+            f"Speaker: {self.hal.config.playback_hardware_rate} Hz, "
             f"channels: {self.hal.config.channels}, "
             f"chunk: {self.hal.config.frames_per_buffer} frames"
         )
@@ -94,6 +97,12 @@ class JaapjeAgent:
         for dev in self.hal.list_devices():
             if dev["index"] == index:
                 print(f"Microfoon ingesteld op: [{index}] {dev['name']}")
+
+    def set_output_device(self, index: int) -> None:
+        self.hal.set_output_device(index)
+        for dev in self.hal.list_devices():
+            if dev["index"] == index:
+                print(f"Speaker ingesteld op: [{index}] {dev['name']}")
 
     async def run_session(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -162,7 +171,7 @@ class JaapjeAgent:
                 break
             try:
                 await session.send_realtime_input(
-                    audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=48000"),
+                    audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000"),
                 )
             except Exception as e:
                 logger.error("[Audio Sender] Fout: %s", e)
@@ -207,6 +216,7 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
 
                 if sc:
                     if sc.model_turn:
+                        agent.hal.set_model_speaking(True)
                         for part in sc.model_turn.parts:
                             if part.inline_data and part.inline_data.data:
                                 _play_inline(agent.hal, part.inline_data.data)
@@ -219,8 +229,11 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         print(f"🤖 Jaapje: {model_text}")
                     if sc.turn_complete:
                         logger.debug("[Jaapje] Turn complete")
+                        await asyncio.sleep(0.5)
+                        agent.hal.set_model_speaking(False)
                     if sc.interrupted:
                         logger.info("[Jaapje] Onderbroken")
+                        agent.hal.set_model_speaking(False)
                         agent.hal.clear_playback()
 
                 if tc:
@@ -234,6 +247,7 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
     except Exception as e:
         logger.error("[Jaapje] Receive fout: %s\n%s", e, traceback.format_exc())
     finally:
+        agent.hal.set_model_speaking(False)
         logger.info("[Jaapje] Receive loop exiting")
 
 
@@ -278,4 +292,6 @@ def _play_inline(hal: AudioHAL, data: str | bytes) -> None:
         if missing_padding:
             data += "=" * (4 - missing_padding)
         pcm = base64.b64decode(data)
+    pcm = downsample(pcm)
+    pcm = apply_gain(pcm, hal.config.output_gain)
     hal.enqueue_audio(pcm)

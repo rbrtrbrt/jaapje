@@ -8,15 +8,15 @@ import struct
 import sys
 import time
 
-from .audio import OUTPUT_SAMPLE_RATE, AudioHAL
+from .audio import PLAYBACK_HARDWARE_RATE, AudioHAL
 
 
 def generate_tone(frequency: float, duration: float, volume: float = 0.3) -> bytes:
     """Generate a sine wave tone as raw PCM bytes."""
-    num_samples = int(OUTPUT_SAMPLE_RATE * duration)
+    num_samples = int(PLAYBACK_HARDWARE_RATE * duration)
     samples = bytearray()
     for i in range(num_samples):
-        value = int(volume * 32767 * math.sin(2 * math.pi * frequency * i / OUTPUT_SAMPLE_RATE))
+        value = int(volume * 32767 * math.sin(2 * math.pi * frequency * i / PLAYBACK_HARDWARE_RATE))
         samples.extend(struct.pack("<h", value))
     return bytes(samples)
 

@@ -25,6 +25,7 @@ async def main_async() -> None:
 
     parser = argparse.ArgumentParser(description="Jaapje — voice-first AI assistant")
     parser.add_argument("--input-device", type=int, default=None, help="Audio input device index")
+    parser.add_argument("--output-device", type=int, default=None, help="Audio output device index")
     args = parser.parse_args()
 
     level = logging.DEBUG if os.getenv("JAAPJE_DEBUG") else logging.INFO
@@ -45,6 +46,8 @@ async def main_async() -> None:
 
     if args.input_device is not None:
         agent.set_input_device(args.input_device)
+    if args.output_device is not None:
+        agent.set_output_device(args.output_device)
 
     loop = asyncio.get_running_loop()
 

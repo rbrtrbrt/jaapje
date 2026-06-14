@@ -9,21 +9,110 @@ from typing import Any
 import pyaudio
 
 CHANNELS = 1
-INPUT_SAMPLE_RATE = 48000  # Mic input rate
-OUTPUT_SAMPLE_RATE = 24000  # Gemini audio output rate
+XVF3800_HARDWARE_CHANNELS = 2
+INPUT_SAMPLE_RATE = 16000  # Respeaker mic supports 16kHz (or 48kHz with alt firmware)
+GEMINI_OUTPUT_RATE = 24000  # Gemini Live native output rate (always 24kHz)
+PLAYBACK_HARDWARE_RATE = 16000  # Respeaker speaker output is 16kHz
 SAMPLE_WIDTH = 2
 FRAMES_PER_BUFFER = 1024
 FORMAT = pyaudio.paInt16
 
 
+def downsample_24k_to_16k(data: bytes) -> bytes:
+    """Downsample 16-bit mono PCM from 24kHz to 16kHz (3:2 ratio).
+
+    For every 3 input samples, produces 2 output samples using linear interpolation.
+    Output[0] = Input[0], Output[1] = (Input[1] + Input[2]) / 2.
+    """
+    if not data:
+        return data
+    result = bytearray()
+    # Process 3 samples (6 bytes) at a time, producing 2 samples (4 bytes)
+    for i in range(0, len(data) - 4, 6):
+        lo0 = data[i]
+        hi0 = data[i + 1]
+        lo1 = data[i + 2]
+        hi1 = data[i + 3]
+        lo2 = data[i + 4]
+        hi2 = data[i + 5]
+        # Output sample 0 = input sample 0
+        result.append(lo0)
+        result.append(hi0)
+        # Output sample 1 = (input1 + input2) / 2
+        s1 = hi1 << 8 | lo1
+        if s1 >= 0x8000:
+            s1 -= 0x10000
+        s2 = hi2 << 8 | lo2
+        if s2 >= 0x8000:
+            s2 -= 0x10000
+        avg = (s1 + s2) >> 1
+        if avg < 0:
+            avg += 0x10000
+        result.append(avg & 0xFF)
+        result.append((avg >> 8) & 0xFF)
+    return bytes(result)
+
+
+def apply_gain(data: bytes, gain: float) -> bytes:
+    """Apply linear gain to 16-bit PCM data. Clips to [-32768, 32767]."""
+    if not data or gain == 1.0:
+        return data
+    result = bytearray(len(data))
+    for i in range(0, len(data), 2):
+        s = data[i] | (data[i + 1] << 8)
+        if s >= 0x8000:
+            s -= 0x10000
+        s = int(s * gain)
+        if s > 32767:
+            s = 32767
+        elif s < -32768:
+            s = -32768
+        if s < 0:
+            s += 0x10000
+        result[i] = s & 0xFF
+        result[i + 1] = (s >> 8) & 0xFF
+    return bytes(result)
+
+
+def select_pcm_channel(data: bytes, channel_index: int, channels: int) -> bytes:
+    """Extract one channel from interleaved 16-bit PCM."""
+    if channels == 1:
+        return data
+    frame_width = channels * SAMPLE_WIDTH
+    offset = channel_index * SAMPLE_WIDTH
+    result = bytearray(len(data) // channels)
+    out = 0
+    for i in range(0, len(data) - frame_width + 1, frame_width):
+        result[out : out + SAMPLE_WIDTH] = data[i + offset : i + offset + SAMPLE_WIDTH]
+        out += SAMPLE_WIDTH
+    return bytes(result[:out])
+
+
+def mono_to_stereo(data: bytes) -> bytes:
+    """Duplicate 16-bit mono PCM into stereo PCM for XVF3800 hardware playback."""
+    if not data:
+        return data
+    result = bytearray(len(data) * 2)
+    out = 0
+    for i in range(0, len(data), SAMPLE_WIDTH):
+        sample = data[i : i + SAMPLE_WIDTH]
+        result[out : out + SAMPLE_WIDTH] = sample
+        result[out + SAMPLE_WIDTH : out + (SAMPLE_WIDTH * 2)] = sample
+        out += SAMPLE_WIDTH * 2
+    return bytes(result)
+
+
 @dataclass
 class AudioConfig:
     channels: int = CHANNELS
+    xvf3800_hardware_channels: int = XVF3800_HARDWARE_CHANNELS
     input_sample_rate: int = INPUT_SAMPLE_RATE
-    output_sample_rate: int = OUTPUT_SAMPLE_RATE
+    output_sample_rate: int = GEMINI_OUTPUT_RATE
+    playback_hardware_rate: int = PLAYBACK_HARDWARE_RATE
     sample_width: int = SAMPLE_WIDTH
     frames_per_buffer: int = FRAMES_PER_BUFFER
     format: int = FORMAT
+    output_gain: float = 1.0
 
 
 class AudioHAL:
@@ -39,6 +128,24 @@ class AudioHAL:
         self._play_idle_timeout: float = 0.5
         self._play_last_enqueue: float = 0.0
         self._input_device_index: int | None = None
+        self._output_device_index: int | None = None
+        self._input_callback: Callable[[bytes], None] | None = None
+        self._model_speaking: bool = False
+
+    def set_model_speaking(self, speaking: bool) -> None:
+        self._model_speaking = speaking
+
+    def is_playing(self) -> bool:
+        with self._play_buffer_lock:
+            return len(self._play_buffer) > 0
+
+    def _same_device(self) -> bool:
+        """True when input and output share the same physical device (requires full-duplex)."""
+        return (
+            self._input_device_index is not None
+            and self._output_device_index is not None
+            and self._input_device_index == self._output_device_index
+        )
 
     def _ensure_initialized(self) -> pyaudio.PyAudio:
         if self._pa is None:
@@ -52,18 +159,22 @@ class AudioHAL:
             self._pa = None
 
     def _stop_all(self) -> None:
-        if self._input_stream is not None:
-            self._input_stream.stop_stream()
-            self._input_stream.close()
-            self._input_stream = None
         if self._output_stream is not None:
             self._output_stream.stop_stream()
             self._output_stream.close()
             self._output_stream = None
+        if self._input_stream is not None:
+            self._input_stream.stop_stream()
+            self._input_stream.close()
+            self._input_stream = None
 
     def set_input_device(self, device_index: int | None) -> None:
         """Set a specific input device by index. None = default."""
         self._input_device_index = device_index
+
+    def set_output_device(self, device_index: int | None) -> None:
+        """Set a specific output device by index. None = default."""
+        self._output_device_index = device_index
 
     def list_devices(self) -> list[dict[str, Any]]:
         pa = self._ensure_initialized()
@@ -123,7 +234,7 @@ class AudioHAL:
         stream = pa.open(
             format=cfg.format,
             channels=cfg.channels,
-            rate=cfg.output_sample_rate,
+            rate=cfg.playback_hardware_rate,
             output=True,
             frames_per_buffer=cfg.frames_per_buffer,
         )
@@ -146,10 +257,9 @@ class AudioHAL:
         deadline = time.time() + timeout
         while time.time() < deadline:
             with self._play_buffer_lock:
-                if len(self._play_buffer) == 0 and self._output_stream is None:
+                if len(self._play_buffer) == 0:
                     return
             time.sleep(0.05)
-        self.stop_output_stream()
 
     def _ensure_output_stream(self) -> None:
         if self._output_stream is not None:
@@ -188,9 +298,61 @@ class AudioHAL:
         self._output_stream = pa.open(
             format=cfg.format,
             channels=cfg.channels,
-            rate=cfg.output_sample_rate,
+            rate=cfg.playback_hardware_rate,
             output=True,
             frames_per_buffer=cfg.frames_per_buffer,
+            output_device_index=self._output_device_index,
+            stream_callback=_callback,
+        )
+        self._output_stream.start_stream()
+
+    def _start_full_duplex(self) -> None:
+        """Open a single full-duplex stream when input and output share the same device."""
+        pa = self._ensure_initialized()
+        cfg = self.config
+        mono_chunk_size = cfg.frames_per_buffer * cfg.sample_width * cfg.channels
+        hardware_chunk_size = (
+            cfg.frames_per_buffer * cfg.sample_width * cfg.xvf3800_hardware_channels
+        )
+        silence = b"\x00" * hardware_chunk_size
+
+        def _callback(
+            in_data: bytes | None,
+            _frame_count: int,
+            _time_info: Mapping[str, float],
+            _status: int,
+        ) -> tuple[bytes | None, int]:
+            # The XVF3800 USB firmware exposes two processed input channels:
+            # channel 0 = conference, channel 1 = ASR. Gemini should receive ASR.
+            if in_data and self._input_callback and not self.is_playing() and not self._model_speaking:
+                self._input_callback(
+                    select_pcm_channel(in_data, channel_index=1, channels=cfg.xvf3800_hardware_channels)
+                )
+
+            # Output: queued data is mono; hardware stream is stereo.
+            with self._play_buffer_lock:
+                if len(self._play_buffer) >= mono_chunk_size:
+                    data = bytes(self._play_buffer[:mono_chunk_size])
+                    del self._play_buffer[:mono_chunk_size]
+                    return (mono_to_stereo(data), pyaudio.paContinue)
+
+                if len(self._play_buffer) > 0:
+                    mono_silence = b"\x00" * mono_chunk_size
+                    padded_mono = bytes(self._play_buffer) + mono_silence[len(self._play_buffer) :]
+                    self._play_buffer.clear()
+                    return (mono_to_stereo(padded_mono), pyaudio.paContinue)
+
+            return (silence, pyaudio.paContinue)
+
+        self._output_stream = pa.open(
+            format=cfg.format,
+            channels=cfg.xvf3800_hardware_channels,
+            rate=cfg.playback_hardware_rate,
+            input=True,
+            output=True,
+            frames_per_buffer=cfg.frames_per_buffer,
+            input_device_index=self._input_device_index,
+            output_device_index=self._output_device_index,
             stream_callback=_callback,
         )
         self._output_stream.start_stream()
@@ -201,7 +363,13 @@ class AudioHAL:
         return thread
 
     def start_input_stream(self, callback: Callable[[bytes], None]) -> None:
-        if self._input_stream is not None:
+        if self._input_stream is not None or self._output_stream is not None:
+            return
+
+        self._input_callback = callback
+
+        if self._same_device():
+            self._start_full_duplex()
             return
 
         pa = self._ensure_initialized()
@@ -229,6 +397,8 @@ class AudioHAL:
         self._input_stream.start_stream()
 
     def stop_input_stream(self) -> None:
+        if self._same_device():
+            return  # Full-duplex stream stops via stop_output_stream
         if self._input_stream is not None:
             self._input_stream.stop_stream()
             self._input_stream.close()
@@ -255,9 +425,10 @@ class AudioHAL:
         self._output_stream = pa.open(
             format=cfg.format,
             channels=cfg.channels,
-            rate=cfg.output_sample_rate,
+            rate=cfg.playback_hardware_rate,
             output=True,
             frames_per_buffer=cfg.frames_per_buffer,
+            output_device_index=self._output_device_index,
             stream_callback=_callback,
         )
         self._output_stream.start_stream()

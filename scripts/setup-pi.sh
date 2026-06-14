@@ -1,0 +1,263 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# setup-pi.sh — Idempotent setup script for Jaapje on Raspberry Pi
+# ---------------------------------------------------------------------------
+# Does the following (each step skips if already done):
+#   1. Format and mount the 128GB SSD (/dev/sda → ext4 → /mnt/ssd)
+#   2. Flash XVF3800 firmware if mic capture is broken
+#   3. Set and persist XVF3800 ALSA PCM volumes (speaker amp output)
+#   4. Install system packages (portaudio19-dev, python3-dev, libasound2-dev, dfu-util)
+#   5. Install uv (Python package manager)
+#   6. Create .env from .env.example (prompts for GEMINI_API_KEY if missing)
+#   7. Install Python dependencies via uv sync
+#   8. Test audio devices (Respeaker mic array + speaker)
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+SSD_DEV="/dev/sda"
+SSD_MOUNT="/mnt/ssd"
+TIMESTAMP="[setup-pi] $(date '+%H:%M:%S')"
+
+log()  { echo -e "\033[1;36m${TIMESTAMP}\033[0m $*"; }
+ok()   { echo -e "\033[1;32m${TIMESTAMP}\033[0m ✓ $*"; }
+warn() { echo -e "\033[1;33m${TIMESTAMP}\033[0m ⚠ $*"; }
+die()  { echo -e "\033[1;31m${TIMESTAMP}\033[0m ✗ $*"; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Check that we can sudo
+# ---------------------------------------------------------------------------
+sudo -v || die "Need sudo privileges. Run with a user that has sudo access."
+
+# ---------------------------------------------------------------------------
+# 1. Format and mount the SSD
+# ---------------------------------------------------------------------------
+log "=== Step 1: SSD setup ==="
+
+if lsblk -no FSTYPE "${SSD_DEV}" 2>/dev/null | grep -q .; then
+    ok "SSD already has filesystem: $(lsblk -no FSTYPE "${SSD_DEV}")"
+else
+    log "No filesystem on ${SSD_DEV} — formatting as ext4"
+    sudo mkfs.ext4 -F "${SSD_DEV}" || die "Failed to format ${SSD_DEV}"
+    ok "SSD formatted as ext4"
+fi
+
+# Create mount point
+if [ ! -d "${SSD_MOUNT}" ]; then
+    sudo mkdir -p "${SSD_MOUNT}"
+    ok "Created mount point ${SSD_MOUNT}"
+else
+    ok "Mount point ${SSD_MOUNT} already exists"
+fi
+
+# Add to fstab if not already there
+FSTAB_ENTRY="${SSD_DEV} ${SSD_MOUNT} ext4 defaults,noatime 0 2"
+if grep -qF "${SSD_DEV}" /etc/fstab 2>/dev/null; then
+    ok "SSD already in /etc/fstab"
+else
+    echo "${FSTAB_ENTRY}" | sudo tee -a /etc/fstab > /dev/null
+    ok "Added SSD to /etc/fstab"
+fi
+
+# Mount if not already mounted
+if mountpoint -q "${SSD_MOUNT}" 2>/dev/null; then
+    ok "SSD already mounted at ${SSD_MOUNT}"
+else
+    sudo mount "${SSD_MOUNT}" || die "Failed to mount SSD"
+    ok "SSD mounted at ${SSD_MOUNT}"
+fi
+
+# Fix ownership to current user
+sudo chown -R "$(whoami):$(whoami)" "${SSD_MOUNT}" 2>/dev/null || true
+
+# Create Jaapje data directories
+mkdir -p "${SSD_MOUNT}/memory"
+
+ok "=== SSD setup complete ==="
+
+# ---------------------------------------------------------------------------
+# 2. Flash XVF3800 firmware (Respeaker 4-Mic Array)
+# ---------------------------------------------------------------------------
+log "=== Step 2: XVF3800 firmware ==="
+
+XVF3800_FW_URL="https://raw.githubusercontent.com/respeaker/reSpeaker_XVF3800_USB_4MIC_ARRAY/master/xmos_firmwares/usb/respeaker_xvf3800_usb_dfu_firmware_v2.0.9.bin"
+XVF3800_FW_FILE="/tmp/xvf3800_firmware.bin"
+XVF3800_VIDPID="2886:001a"
+
+# Check if firmware already flashed (mic captures audio)
+if arecord -D hw:2,0 -f S16_LE -r 16000 -c 2 -d 1 /tmp/_mic_test.wav 2>/dev/null; then
+    ok "Respeaker mic already captures audio — firmware OK"
+else
+    log "Respeaker mic not capturing — checking DFU device..."
+    if ! dpkg -s dfu-util >/dev/null 2>&1; then
+        log "Installing dfu-util..."
+        sudo apt-get install -y dfu-util || die "Failed to install dfu-util"
+    fi
+
+    if sudo dfu-util -l 2>/dev/null | grep -q "${XVF3800_VIDPID}"; then
+        log "XVF3800 detected in DFU mode"
+
+        if [ ! -f "${XVF3800_FW_FILE}" ]; then
+            log "Downloading firmware v2.0.9..."
+            curl -L -o "${XVF3800_FW_FILE}" "${XVF3800_FW_URL}" || die "Firmware download failed"
+        fi
+
+        log "Flashing firmware..."
+        sudo dfu-util -R -e -a 1 -D "${XVF3800_FW_FILE}" || die "Firmware flash failed"
+        ok "Firmware flashed — waiting for device to restart..."
+        sleep 3
+
+        # Verify capture works after flash
+        if arecord -D hw:2,0 -f S16_LE -r 16000 -c 2 -d 2 /tmp/_mic_test.wav 2>/dev/null; then
+            ok "Respeaker mic now captures audio"
+        else
+            warn "Mic still not capturing after flash — may need power cycle or different firmware"
+        fi
+    else
+        warn "XVF3800 not found in DFU mode (${XVF3800_VIDPID})"
+        warn "Ensure USB cable is connected to the XMOS USB-C port (next to 3.5mm jack)"
+        warn "Skipping firmware flash — mic may not work"
+    fi
+fi
+
+# Seeed documents low Linux speaker output as an ALSA mixer issue.
+# PCM,1 is the mono speaker output; PCM,0 is stereo/headphone. Max both.
+if amixer -c 2 sset PCM,0 60,60 >/dev/null 2>&1 && amixer -c 2 sset PCM,1 60 >/dev/null 2>&1; then
+    ok "Respeaker PCM playback volumes set to 100%"
+    sudo alsactl store >/dev/null 2>&1 || warn "Could not persist ALSA mixer levels"
+else
+    warn "Could not set Respeaker PCM volumes — check card number with aplay -l"
+fi
+
+rm -f /tmp/_mic_test.wav
+
+ok "=== XVF3800 firmware complete ==="
+
+# ---------------------------------------------------------------------------
+# 3. Install system packages
+# ---------------------------------------------------------------------------
+log "=== Step 3: System packages ==="
+
+SYSTEM_PACKAGES=(
+    portaudio19-dev
+    python3-dev
+    libasound2-dev
+    dfu-util
+)
+
+PACKAGES_TO_INSTALL=()
+for pkg in "${SYSTEM_PACKAGES[@]}"; do
+    if dpkg -s "${pkg}" >/dev/null 2>&1; then
+        ok "Already installed: ${pkg}"
+    else
+        PACKAGES_TO_INSTALL+=("${pkg}")
+    fi
+done
+
+if [ ${#PACKAGES_TO_INSTALL[@]} -gt 0 ]; then
+    log "Installing: ${PACKAGES_TO_INSTALL[*]}"
+    sudo apt-get update -qq
+    sudo apt-get install -y "${PACKAGES_TO_INSTALL[@]}" || die "apt-get install failed"
+    ok "Installed: ${PACKAGES_TO_INSTALL[*]}"
+else
+    ok "All system packages already installed"
+fi
+
+ok "=== System packages complete ==="
+
+# ---------------------------------------------------------------------------
+# 4. Install uv
+# ---------------------------------------------------------------------------
+log "=== Step 4: uv (Python package manager) ==="
+
+if command -v uv &>/dev/null; then
+    ok "uv already installed: $(uv --version)"
+else
+    log "Installing uv…"
+    curl -LsSf https://astral.sh/uv/install.sh | sh || die "uv install failed"
+    # Ensure uv is on PATH for this session
+    export PATH="${HOME}/.local/bin:${PATH}"
+    ok "uv installed: $(uv --version)"
+fi
+
+ok "=== uv complete ==="
+
+# ---------------------------------------------------------------------------
+# 5. Create .env file
+# ---------------------------------------------------------------------------
+log "=== Step 5: Environment file ==="
+cd "${REPO_DIR}"
+
+if [ -f ".env" ] && grep -q '^GEMINI_API_KEY=[A-Za-z0-9]' .env 2>/dev/null; then
+    ok ".env already exists with API key"
+else
+    if [ -f ".env.example" ]; then
+        cp .env.example .env
+        ok "Created .env from .env.example"
+        warn "EDIT .env and add your GEMINI_API_KEY before running the agent:"
+        warn "  nano ${REPO_DIR}/.env"
+    else
+        warn ".env.example not found — creating empty .env"
+        echo "GEMINI_API_KEY=" > .env
+        warn "EDIT .env and add your GEMINI_API_KEY before running."
+    fi
+fi
+
+ok "=== .env setup complete ==="
+
+# ---------------------------------------------------------------------------
+# 6. Install Python dependencies
+# ---------------------------------------------------------------------------
+log "=== Step 6: Python dependencies ==="
+cd "${REPO_DIR}"
+
+if uv sync --dev 2>&1; then
+    ok "Python dependencies installed (uv sync --dev)"
+else
+    die "uv sync failed"
+fi
+
+ok "=== Python dependencies complete ==="
+
+# ---------------------------------------------------------------------------
+# 7. Test audio devices
+# ---------------------------------------------------------------------------
+log "=== Step 7: Audio device test ==="
+cd "${REPO_DIR}"
+
+log "Running audio HAL smoke test…"
+echo "----------------------------------------"
+if uv run python -m jaapje.test_audio 2>&1; then
+    ok "Audio test passed"
+else
+    warn "Audio test had issues — check device connections"
+fi
+echo "----------------------------------------"
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+log ""
+log "==========================================="
+log "  Jaapje Pi setup complete!"
+log "==========================================="
+log ""
+
+log "Audio devices:"
+log "  Capture (mic):  $(arecord -l 2>/dev/null | grep 'card [0-9]' | head -1 || echo 'check arecord -l')"
+log "  Playback (DAC): $(aplay -l 2>/dev/null | grep 'USB Audio DAC' | head -1 || echo 'check aplay -l')"
+log ""
+
+log "To list all audio devices and their indices:"
+log "  uv run python -m jaapje.test_audio"
+log ""
+
+log "To start the agent (use the correct PyAudio input device index):"
+log "  cd ${REPO_DIR}"
+log "  task start -- --input-device N"
+log ""
+
+if [ -f ".env" ] && ! grep -q '^GEMINI_API_KEY=[A-Za-z0-9]' .env 2>/dev/null; then
+    warn "Remember to add your GEMINI_API_KEY to .env before running!"
+fi
