@@ -253,9 +253,9 @@ log "To list all audio devices and their indices:"
 log "  uv run python -m jaapje.test_audio"
 log ""
 
-log "To start the agent (use the correct PyAudio input device index):"
+log "To start the agent (Respeaker mic + speaker):"
 log "  cd ${REPO_DIR}"
-log "  task start -- --input-device N"
+log "  uv run python -m jaapje --input-device 2 --output-device 2"
 log ""
 
 if [ -f ".env" ] && ! grep -q '^GEMINI_API_KEY=[A-Za-z0-9]' .env 2>/dev/null; then
