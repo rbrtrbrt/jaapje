@@ -4,7 +4,7 @@ Voice-first AI assistant device for visually impaired users, built on Raspberry 
 
 ## Tech Stack
 
-This project uses the lastest stable versions of Typescript, Bun and Python. The software is intended to run on a Raspberry Pi 4 with Tailscale as the security protection.
+This project uses Python with the Google GenAI SDK (google-genai). Single-process architecture — no TypeScript or Bun. The software is intended to run on a Raspberry Pi 4 with Tailscale as the security protection.
 
 ## Agent skills
 
