@@ -47,6 +47,21 @@ tasks:
     cmds:
       - uv run python -m jaapje.test_audio
 
+  test-wake-word:
+    desc: Run wake word benchmark (with stub detector by default)
+    cmds:
+      - uv run python -m jaapje.test_wake_word benchmark {{.CLI_ARGS}}
+
+  record-wake-word:
+    desc: Record wake word reference utterances
+    cmds:
+      - uv run python -m jaapje.test_wake_word record {{.CLI_ARGS}}
+
+  record-noise:
+    desc: Record background noise samples for benchmark
+    cmds:
+      - uv run python -m jaapje.test_wake_word record-noise {{.CLI_ARGS}}
+
   lock:
     desc: Update the lock file
     cmds:

@@ -1,0 +1,70 @@
+# LiveKit WakeWord training config for Dutch wake word "Jaapje"
+#
+# Train with:
+#   livekit-wakeword run configs/jaapje-wakeword.yaml
+#
+# Or step-by-step:
+#   livekit-wakeword setup --config configs/jaapje-wakeword.yaml  # download base models
+#   livekit-wakeword generate configs/jaapje-wakeword.yaml        # VoxCPM TTS synthesis
+#   livekit-wakeword augment configs/jaapje-wakeword.yaml         # noise/reverb/pitch
+#   livekit-wakeword train configs/jaapje-wakeword.yaml           # 3-phase training
+#   livekit-wakeword export configs/jaapje-wakeword.yaml          # -> jaapje.onnx
+#   livekit-wakeword eval configs/jaapje-wakeword.yaml            # DET curve, FPPH, recall
+#
+# Prerequisites:
+#   uv pip install livekit-wakeword[train,eval,export,voxcpm]
+#   sudo apt install espeak-ng libsndfile1 ffmpeg sox portaudio19-dev
+
+model_name: jaapje
+target_phrases:
+  - "Jaapje"
+  - "Hé Jaapje"
+  - "Hey Jaapje"
+
+# ── TTS backend ───────────────────────────────────────────────────────────
+# VoxCPM2 supports Dutch and 30 other languages.
+# Piper TTS (default) is English-only — use voxcpm for Dutch.
+tts_backend: voxcpm
+
+# ── Model architecture ────────────────────────────────────────────────────
+model:
+  model_type: conv_attention  # conv_attention (default), dnn, or rnn
+  model_size: small           # tiny, small, medium, large
+
+# ── Training scale ────────────────────────────────────────────────────────
+# For multilingual, the README recommends 50K+ samples and 50-100 voice
+# prompts to compensate for weaker non-English embeddings.
+n_samples: 50000
+n_samples_val: 10000
+steps: 50000
+target_fp_per_hour: 0.2
+
+# ── Diverse voice prompts (Dutch speakers) ────────────────────────────────
+voxcpm_tts:
+  voice_design_prompts:
+    # Older male (target user is 92-year-old man)
+    - "An elderly Dutch man, slightly raspy voice, moderate pace, calm and friendly"
+    - "An elderly Dutch man, warm low-pitched voice, slower measured pace"
+    # Older female
+    - "An elderly Dutch woman, clear gentle voice, moderate pace, patient tone"
+    # Middle-aged male
+    - "A middle-aged Dutch man, warm baritone voice, natural pace, confident"
+    - "A middle-aged Dutch man, slightly fast pace, energetic and articulate"
+    # Middle-aged female
+    - "A middle-aged Dutch woman, mid-pitch voice, steady pace, friendly"
+    - "A middle-aged Dutch woman, slightly high-pitched, clear enunciation"
+    # Younger male
+    - "A young adult Dutch man, clear mid-pitch voice, moderate pace, calm"
+    - "A young adult Dutch man, deeper voice, relaxed pace"
+    # Younger female
+    - "A young adult Dutch woman, bright mid-pitch voice, natural pace, warm"
+    - "A young adult Dutch woman, soft voice, measured pace, clear articulation"
+    # Varied prosody
+    - "A Dutch speaker with a questioning intonation, slightly raised pitch at end"
+    - "A Dutch speaker calling out from across a room, louder and slightly drawn out"
+    - "A Dutch speaker in a hurry, clipped and rapid pronunciation"
+    - "A Dutch speaker with a gentle, quiet, intimate tone, as if speaking nearby"
+    - "A Dutch speaker with a cheerful, upbeat, slightly sing-song prosody"
+
+# ── Output ────────────────────────────────────────────────────────────────
+output_dir: ./models/jaapje-wakeword
