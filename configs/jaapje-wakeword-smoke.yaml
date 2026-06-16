@@ -1,0 +1,58 @@
+# SMOKE-TEST config for the Dutch wake word "Hé Jaapje".
+#
+# Purpose: validate the full pipeline end-to-end (generate -> augment ->
+# train -> export -> eval) in MINUTES, before committing to the multi-hour
+# production run in configs/jaapje-wakeword.yaml.
+#
+# This is NOT a usable model. n_samples/steps/prompts are deliberately tiny,
+# so detection quality will be poor. Its only job is to prove the toolchain,
+# MPS device, data paths, and ONNX export all work on this Mac.
+#
+# Run:
+#   uv run livekit-wakeword run configs/jaapje-wakeword-smoke.yaml
+#
+# Reuses the SAME ./data downloaded by:
+#   uv run livekit-wakeword setup --config configs/jaapje-wakeword.yaml
+# (VoxCPM, ACAV100M features, MUSAN backgrounds, RIRs are shared).
+#
+# Output goes to ./models/jaapje-wakeword-smoke/ so it never clobbers the
+# real model under ./models/jaapje-wakeword/.
+
+model_name: jaapje-smoke
+target_phrases:
+  - "Jaapje"
+  - "Hé Jaapje"
+  - "Hey Jaapje"
+
+# ── TTS backend ───────────────────────────────────────────────────────────
+# VoxCPM2 for Dutch (Piper is English-only). Same backend as production so the
+# smoke test exercises the real synthesis path.
+tts_backend: voxcpm
+
+# ── Model architecture ────────────────────────────────────────────────────
+# Keep large to match production: the classifier is tiny and trains fast even
+# at 'large'; the expensive stage is TTS generation, not training.
+model:
+  model_type: conv_attention
+  model_size: large
+
+# ── Training scale (TINY — smoke test only) ────────────────────────────────
+# Production uses 50000 / 10000 / 50000. These are ~1% of that.
+n_samples: 200          # positives + adversarial negatives generated
+n_samples_val: 50       # validation positives/negatives
+n_background_samples: 40
+n_background_samples_val: 10
+steps: 500              # training steps (production: 50000)
+target_fp_per_hour: 0.5
+
+# ── Voice prompts (trimmed to 3 to speed up TTS synthesis) ─────────────────
+# Production uses 16 diverse Dutch personas. Three is enough to confirm VoxCPM
+# Dutch synthesis works.
+voxcpm_tts:
+  voice_design_prompts:
+    - "An elderly Dutch man, slightly raspy voice, moderate pace, calm and friendly"
+    - "A middle-aged Dutch woman, mid-pitch voice, steady pace, friendly"
+    - "A young adult Dutch man, clear mid-pitch voice, moderate pace, calm"
+
+# ── Output (separate dir so it never overwrites the real model) ────────────
+output_dir: ./models/jaapje-wakeword-smoke
