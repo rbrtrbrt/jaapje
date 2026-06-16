@@ -149,7 +149,10 @@ class LiveKitWakeWordDetector(WakeWordDetector):
             ) from exc
 
         self._model = WakeWordModel(models=[str(p) for p in self._model_paths])
-        self._model_names = list(self._model_paths)
+        # WakeWordModel.predict() keys scores by the ONNX filename stem
+        # (e.g. "hey_buddy_de_medium"), NOT the full path.  Match that here,
+        # otherwise scores.get(name) never hits and detection silently fails.
+        self._model_names = [p.stem for p in self._model_paths]
 
     def process(self, pcm_frame: bytes) -> int:
         """Accumulate PCM frame, run sliding-window prediction every stride.

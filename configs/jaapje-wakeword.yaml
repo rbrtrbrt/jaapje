@@ -29,7 +29,10 @@ tts_backend: voxcpm
 # ── Model architecture ────────────────────────────────────────────────────
 model:
   model_type: conv_attention  # conv_attention (default), dnn, or rnn
-  model_size: small           # tiny, small, medium, large
+  model_size: large           # tiny, small, medium, large
+                              # large = (layer_dim 256, n_blocks 3); decisively
+                              # beat small/medium in spike #7 benchmarks (en_large
+                              # hit 100% clean / 78% @10dB-SNR on Dutch speech)
 
 # ── Training scale ────────────────────────────────────────────────────────
 # For multilingual, the README recommends 50K+ samples and 50-100 voice
