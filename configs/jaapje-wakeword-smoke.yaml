@@ -38,11 +38,11 @@ model:
 
 # ── Training scale (TINY — smoke test only) ────────────────────────────────
 # Production uses 50000 / 10000 / 50000. These are ~1% of that.
-n_samples: 200          # positives + adversarial negatives generated
-n_samples_val: 50       # validation positives/negatives
-n_background_samples: 40
-n_background_samples_val: 10
-steps: 500              # training steps (production: 50000)
+n_samples: 30          # positives + adversarial negatives generated
+n_samples_val: 16       # validation positives/negatives
+n_background_samples: 16
+n_background_samples_val: 8
+steps: 300              # training steps (production: 50000)
 target_fp_per_hour: 0.5
 
 # ── Voice prompts (trimmed to 3 to speed up TTS synthesis) ─────────────────
@@ -53,6 +53,12 @@ voxcpm_tts:
     - "An elderly Dutch man, slightly raspy voice, moderate pace, calm and friendly"
     - "A middle-aged Dutch woman, mid-pitch voice, steady pace, friendly"
     - "A young adult Dutch man, clear mid-pitch voice, moderate pace, calm"
+  # CRITICAL for speed: synthesis runs itertools.product(prompts, cfg, timesteps).
+  # Defaults are cfg=[1.5,2.0,2.5,3.0] x timesteps=[8,10,12] = 12 diffusion passes
+  # PER prompt PER clip. Collapse to a single point for the smoke test (12x less
+  # work). Production keeps the full grid for voice diversity.
+  cfg_values: [2.0]
+  inference_timesteps_list: [8]
 
 # ── Output (separate dir so it never overwrites the real model) ────────────
 output_dir: ./models/jaapje-wakeword-smoke
