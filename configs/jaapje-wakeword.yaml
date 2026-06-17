@@ -1,18 +1,21 @@
-# LiveKit WakeWord training config for Dutch wake word "Jaapje"
+# LiveKit WakeWord training config for Dutch wake word "Hé Jaapje".
 #
-# Train with:
-#   livekit-wakeword run configs/jaapje-wakeword.yaml
+# Reconciled against the maintainers' configs/prod_voxcpm.yaml (the proven
+# production-multilingual recipe) while keeping Jaapje-specific choices:
+#   - 16 Dutch voice personas (vs their generic English-leaning set)
+#   - model_size: large (spike #7 benchmarks: en_large decisively beat
+#     small/medium on Dutch-accented speech; Pi handles it at ~72-76MB RAM)
+#   - Dutch custom_negative_phrases (the README warns auto negatives are
+#     English/CMUdict-biased — manual non-English negatives are important)
 #
-# Or step-by-step:
-#   livekit-wakeword setup --config configs/jaapje-wakeword.yaml  # download base models
-#   livekit-wakeword generate configs/jaapje-wakeword.yaml        # VoxCPM TTS synthesis
-#   livekit-wakeword augment configs/jaapje-wakeword.yaml         # noise/reverb/pitch
-#   livekit-wakeword train configs/jaapje-wakeword.yaml           # 3-phase training
-#   livekit-wakeword export configs/jaapje-wakeword.yaml          # -> jaapje.onnx
-#   livekit-wakeword eval configs/jaapje-wakeword.yaml            # DET curve, FPPH, recall
+# Train (CUDA box recommended — VoxCPM TTS is ~10-100x faster than Apple MPS,
+# where torch.compile is disabled):
+#   uv run livekit-wakeword setup    --config configs/jaapje-wakeword.yaml
+#   uv run livekit-wakeword run      configs/jaapje-wakeword.yaml
+#   uv run livekit-wakeword eval     configs/jaapje-wakeword.yaml
 #
 # Prerequisites:
-#   uv pip install livekit-wakeword[train,eval,export,voxcpm]
+#   uv sync --extra train            # (train,eval,export,voxcpm)
 #   sudo apt install espeak-ng libsndfile1 ffmpeg sox portaudio19-dev
 
 model_name: jaapje
@@ -22,30 +25,48 @@ target_phrases:
   - "Hey Jaapje"
 
 # ── TTS backend ───────────────────────────────────────────────────────────
-# VoxCPM2 supports Dutch and 30 other languages.
-# Piper TTS (default) is English-only — use voxcpm for Dutch.
+# VoxCPM2 for Dutch (Piper TTS is English-US only).
 tts_backend: voxcpm
 
-# ── Model architecture ────────────────────────────────────────────────────
-model:
-  model_type: conv_attention  # conv_attention (default), dnn, or rnn
-  model_size: large           # tiny, small, medium, large
-                              # large = (layer_dim 256, n_blocks 3); decisively
-                              # beat small/medium in spike #7 benchmarks (en_large
-                              # hit 100% clean / 78% @10dB-SNR on Dutch speech)
+# ── Data generation scale ───────────────────────────────────────────────────
+# Matches prod_voxcpm.yaml. (Our earlier 50000 was 2x their proven scale; no
+# evidence the extra synthesis helps, and it doubles the expensive TTS stage.)
+n_samples: 25000
+n_samples_val: 5000
+n_background_samples: 2000          # was defaulting to 200 (10x too low)
+n_background_samples_val: 500       # was defaulting to 40
+tts_batch_size: 50                  # ignored by VoxCPM (sequential), kept for parity
 
-# ── Training scale ────────────────────────────────────────────────────────
-# For multilingual, the README recommends 50K+ samples and 50-100 voice
-# prompts to compensate for weaker non-English embeddings.
-n_samples: 50000
-n_samples_val: 10000
-steps: 50000
-target_fp_per_hour: 0.2
+# ── Dutch adversarial negatives ─────────────────────────────────────────────
+# README: auto adversarial negatives are English/CMUdict-biased. For a Dutch
+# wake word these manual near-misses and common words are the main defense
+# against false positives on everyday Dutch speech / TV / radio.
+custom_negative_phrases:
+  - "Jaap"            # the bare name without the diminutive
+  - "Aapje"           # rhymes with Jaapje (little monkey)
+  - "Paatje"
+  - "Haantje"
+  - "Maatje"
+  - "Raapje"
+  - "Jaagt"
+  - "Jasje"
+  - "Hé"              # the wake prefix alone
+  - "Hé Jaap"
+  - "Hallo"
+  - "Hoi"
+  - "Ja"
+  - "Nee"
+  - "Wacht"
+  - "Stop"
 
-# ── Diverse voice prompts (Dutch speakers) ────────────────────────────────
+# ── VoxCPM voice design (16 Dutch personas) ─────────────────────────────────
+# cfg_values x inference_timesteps = synthesis multiplier PER clip PER prompt.
+# Full grid (4x3) matches prod_voxcpm.yaml for diversity; only viable on CUDA.
 voxcpm_tts:
+  cfg_values: [1.5, 2.0, 2.5, 3.0]
+  inference_timesteps_list: [8, 10, 12]
   voice_design_prompts:
-    # Older male (target user is 92-year-old man)
+    # Older male (target user is a 92-year-old man)
     - "An elderly Dutch man, slightly raspy voice, moderate pace, calm and friendly"
     - "An elderly Dutch man, warm low-pitched voice, slower measured pace"
     # Older female
@@ -69,5 +90,36 @@ voxcpm_tts:
     - "A Dutch speaker with a gentle, quiet, intimate tone, as if speaking nearby"
     - "A Dutch speaker with a cheerful, upbeat, slightly sing-song prosody"
 
-# ── Output ────────────────────────────────────────────────────────────────
+# ── Paths ───────────────────────────────────────────────────────────────────
+data_dir: ./data
 output_dir: ./models/jaapje-wakeword
+
+# ── Augmentation ─────────────────────────────────────────────────────────────
+# rounds: 3 matches prod_voxcpm.yaml (was defaulting to 1 — under-augmenting,
+# which weakens noise/reverb robustness in the user's living room).
+augmentation:
+  clip_duration: 2.0
+  batch_size: 16
+  rounds: 3
+  background_paths: [./data/backgrounds]
+  rir_paths: [./data/rirs]
+
+# ── Model architecture ───────────────────────────────────────────────────────
+model:
+  model_type: conv_attention
+  model_size: large           # spike #7: large beat small/medium on Dutch speech
+
+# ── Training ─────────────────────────────────────────────────────────────────
+# Aligned to prod_voxcpm.yaml's training budget and FP suppression.
+steps: 100000                 # was 50000 (half the maintainers' budget)
+learning_rate: 0.0001
+weight_decay: 0.01
+label_smoothing: 0.05
+max_negative_weight: 3000     # was defaulting to 1500
+target_fp_per_hour: 0.1       # stricter than our earlier 0.2 (fewer false wakes)
+
+batch_n_per_class:
+  positive: 50
+  adversarial_negative: 50
+  ACAV100M_sample: 1024
+  background_noise: 50

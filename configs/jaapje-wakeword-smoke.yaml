@@ -29,6 +29,13 @@ target_phrases:
 # smoke test exercises the real synthesis path.
 tts_backend: voxcpm
 
+# Exercise the Dutch adversarial-negative path too (small subset of production).
+custom_negative_phrases:
+  - "Jaap"
+  - "Aapje"
+  - "Hé"
+  - "Hallo"
+
 # ── Model architecture ────────────────────────────────────────────────────
 # Keep large to match production: the classifier is tiny and trains fast even
 # at 'large'; the expensive stage is TTS generation, not training.
