@@ -1,6 +1,7 @@
 """Wake word detection interface and implementations."""
 
 import logging
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
@@ -127,6 +128,7 @@ class LiveKitWakeWordDetector(WakeWordDetector):
         self._buffer_pos = 0
         self._samples_since_predict = 0
         self._model_names: list[str] = []
+        self.last_score: float = 0.0
 
     @property
     def frame_length(self) -> int:
@@ -196,6 +198,7 @@ class LiveKitWakeWordDetector(WakeWordDetector):
             if score > best_score and score >= self._threshold:
                 best_score = score
                 best_idx = idx
+        self.last_score = max((scores.get(n, 0.0) for n in self._model_names), default=0.0)
         if best_idx >= 0:
             self._fire_callbacks()
         return best_idx
@@ -204,6 +207,255 @@ class LiveKitWakeWordDetector(WakeWordDetector):
         self._buffer.fill(0)
         self._buffer_pos = 0
         self._samples_since_predict = 0
+        self.last_score = 0.0
 
     def close(self) -> None:
         self._model = None
+
+
+# Frozen front-end constants (mirror livekit/wakeword/inference/model.py:16-18).
+# The mel hop is 160 samples (10 ms); an 80 ms stride (1280 samples) therefore
+# advances the mel by exactly 8 frames == one embedding stride, so 15 of 16
+# embeddings are reusable between consecutive predictions.
+_EMBEDDING_WINDOW = 76
+_EMBEDDING_STRIDE = 8
+_MIN_EMBEDDINGS = 16
+
+# A4: ONNX intra-op thread count for the three front-end/classifier sessions.
+# Measured on the Pi 4 (Cortex-A72, 4 cores): 2 threads is the sweet spot for
+# these small models when all three sessions share the cores. The default
+# (0 -> all cores) causes ~3.5x higher latency with high jitter due to
+# per-op parallelization overhead exceeding the compute savings.
+# See docs/spike-7-latency-plan.md, option A4.
+_ORT_THREADS = 2
+
+
+class CachedLiveKitWakeWordDetector(WakeWordDetector):
+    """Latency-optimised LiveKit wake word detector (spike #7 follow-up, A2).
+
+    Drop-in replacement for :class:`LiveKitWakeWordDetector` that caches the
+    frozen front-end work between strides.  The library's ``WakeWordModel``
+    recomputes the mel spectrogram and all 16 speech embeddings from scratch
+    on every ``predict()``; on the Pi 4 that embedding loop is ~92% of the
+    ~278 ms per-call cost (see ``docs/spike-7-latency-plan.md``, Step 0).
+
+    Because an 80 ms stride advances the 2 s window by 8 mel frames, exactly
+    one new embedding window appears per stride and the other 15 are reused.
+    After the first prediction primes a rolling deque of 16 embeddings, each
+    subsequent stride computes only the single new embedding and runs the
+    classifier.  Measured on the Pi 4: ~278 ms -> ~22 ms (~12x), real time
+    at the 80 ms stride, including the A4 ONNX session tuning
+    (``intra_op_num_threads=2``) applied in :meth:`_load`.
+
+    **Requires the pinned mel front-end** (``mel_pinned_path``): the bundled
+    ``melspectrogram.onnx`` has a global ``ReduceMax`` normalization that
+    breaks mel shift-invariance on speech, making embedding reuse invalid
+    (recall 9/10 -> 8/10).  Pinning the max to a constant restores
+    shift-invariance (verified exact on speech) and the existing classifier
+    tolerates the level shift (recall 10/10, 0 FP).  Generate the pinned mel
+    with ``scripts/patch_mel_pinned.py``.  Passing the bundled mel here will
+    produce subtly wrong scores on speech — do not do it.
+    """
+
+    def __init__(
+        self,
+        model_paths: list[str | Path],
+        mel_pinned_path: str | Path,
+        threshold: float = 0.5,
+        stride: int = 1280,
+        window: int = 32000,
+        sample_rate: int = WAKE_WORD_SAMPLE_RATE,
+    ) -> None:
+        super().__init__(sample_rate)
+        self._threshold = threshold
+        self._stride = stride
+        self._window = window
+        self._model_paths = [Path(p) for p in model_paths]
+        self._mel_pinned_path = Path(mel_pinned_path)
+        self._buffer = np.zeros(window, dtype=np.int16)
+        self._buffer_pos = 0
+        self._samples_since_predict = 0
+        self.last_score: float = 0.0
+
+        # Front-end + classifier (lazy-loaded).
+        # Held as (session, input_name) tuples; built in _load with tuned
+        # SessionOptions (A4: intra_op_num_threads=2 — measured ~3.5x faster
+        # than the default all-cores setting on the Pi 4 for these small
+        # models, because per-op parallelization overhead exceeds the compute
+        # savings when three sessions share 4 cores).
+        self._mel_session: tuple[object, str] | None = None
+        self._embedding_session: tuple[object, str] | None = None
+        self._classifiers: list[tuple[object, str]] = []
+
+        # Rolling embedding cache: newest at the right.  None until primed.
+        self._embedding_cache: deque[np.ndarray] | None = None
+        # Diagnostics: how many embedding session.run calls the last predict made.
+        # 16 while priming, 1 once the cache is engaged.
+        self.embedding_calls: int = 0
+
+    @property
+    def frame_length(self) -> int:
+        return self._stride
+
+    def _load(self) -> None:
+        """Import onnxruntime + build tuned sessions for the front-end and classifier."""
+        import onnxruntime as ort  # type: ignore[import-untyped]
+        from livekit.wakeword.resources import (  # type: ignore[import-untyped]
+            get_embedding_model_path,
+        )
+
+        if not self._mel_pinned_path.exists():
+            raise FileNotFoundError(
+                f"Pinned mel model not found: {self._mel_pinned_path}\n"
+                "Generate it with: uv run python scripts/patch_mel_pinned.py"
+            )
+
+        def _tuned_session(path: str | Path) -> tuple[object, str]:
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = _ORT_THREADS
+            opts.inter_op_num_threads = 1
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess = ort.InferenceSession(
+                str(path), sess_options=opts, providers=["CPUExecutionProvider"]
+            )
+            return sess, sess.get_inputs()[0].name
+
+        self._mel_session = _tuned_session(self._mel_pinned_path)
+        self._embedding_session = _tuned_session(get_embedding_model_path())
+        self._classifiers = []
+        for p in self._model_paths:
+            if not p.exists():
+                raise FileNotFoundError(f"Wake word model not found: {p}")
+            self._classifiers.append(_tuned_session(p))
+
+    @property
+    def _frontends_loaded(self) -> bool:
+        return self._mel_session is not None
+
+    def _ensure_loaded(self) -> None:
+        if not self._frontends_loaded:
+            self._load()
+
+    def process(self, pcm_frame: bytes) -> int:
+        """Accumulate PCM, run cached sliding-window prediction every stride."""
+        self._ensure_loaded()
+        chunk = np.frombuffer(pcm_frame, dtype=np.int16)
+        n = len(chunk)
+
+        if self._buffer_pos + n <= self._window:
+            self._buffer[self._buffer_pos : self._buffer_pos + n] = chunk
+        else:
+            remaining = self._window - self._buffer_pos
+            self._buffer[self._buffer_pos :] = chunk[:remaining]
+            self._buffer[: n - remaining] = chunk[remaining:]
+        self._buffer_pos = (self._buffer_pos + n) % self._window
+
+        self._samples_since_predict += n
+        if self._samples_since_predict < self._stride:
+            return -1
+        self._samples_since_predict = 0
+
+        if self._buffer_pos == 0:
+            audio = self._buffer
+        else:
+            audio = np.concatenate(
+                [self._buffer[self._buffer_pos :], self._buffer[: self._buffer_pos]]
+            )
+        return self._predict(audio)
+
+    def _run_mel(self, audio_f: np.ndarray) -> np.ndarray:
+        """Run the pinned mel session. Replicates MelSpectrogramFrontend.__call__."""
+        assert self._mel_session is not None
+        sess, input_name = self._mel_session
+        inp = audio_f[np.newaxis].astype(np.float32)  # (1, samples)
+        out = sess.run(None, {input_name: inp})[0]  # type: ignore[union-attr]
+        if out.ndim == 4:
+            out = out[0, 0]  # (1,1,T,32) -> (T,32)
+        elif out.ndim == 3:
+            out = out[0]  # (1,T,32) -> (T,32)
+        return out / 10.0 + 2.0  # post-processing, matches the library
+
+    def _run_embedding(self, window: np.ndarray) -> np.ndarray:
+        """Run the embedding session on one (76,32) mel window -> (96,)."""
+        assert self._embedding_session is not None
+        sess, input_name = self._embedding_session
+        inp = window[np.newaxis, ..., np.newaxis].astype(np.float32)  # (1,76,32,1)
+        out = sess.run(None, {input_name: inp})[0]  # type: ignore[union-attr]
+        return out.squeeze(axis=(1, 2))[0]  # (1,1,1,96) -> (96,)
+
+    def _predict(self, audio: np.ndarray) -> int:
+        """Run the front-end + classifier, reusing cached embeddings when primed."""
+        assert self._mel_session is not None
+        assert self._embedding_session is not None
+
+        audio_f = audio.astype(np.float32) / 32768.0
+        audio_f = audio_f.flatten()
+
+        mel = self._run_mel(audio_f)
+        if mel.shape[0] < _EMBEDDING_WINDOW:
+            self.last_score = 0.0
+            return -1
+
+        if self._embedding_cache is None:
+            # Prime: compute all embeddings (identical to WakeWordModel.predict).
+            embeddings, n_calls = self._compute_all_embeddings(mel)
+            self.embedding_calls = n_calls
+            if len(embeddings) < _MIN_EMBEDDINGS:
+                self.last_score = 0.0
+                return -1
+            self._embedding_cache = deque(embeddings[-_MIN_EMBEDDINGS:], maxlen=_MIN_EMBEDDINGS)
+        else:
+            # Steady state: compute only the single newest embedding window.
+            new_emb = self._compute_last_embedding(mel)
+            self.embedding_calls = 1
+            self._embedding_cache.append(new_emb)
+
+        emb_sequence = np.stack(list(self._embedding_cache), axis=0)
+        emb_input = emb_sequence[np.newaxis, :, :].astype(np.float32)
+
+        best_idx = -1
+        best_score = 0.0
+        scores: list[float] = []
+        for idx, (sess, input_name) in enumerate(self._classifiers):
+            outputs = sess.run(None, {input_name: emb_input})  # type: ignore[union-attr]
+            score = float(outputs[0][0, 0])
+            scores.append(score)
+            if score > best_score and score >= self._threshold:
+                best_score = score
+                best_idx = idx
+        self.last_score = max(scores, default=0.0)
+        if best_idx >= 0:
+            self._fire_callbacks()
+        return best_idx
+
+    def _compute_all_embeddings(self, mel: np.ndarray) -> tuple[list[np.ndarray], int]:
+        """Compute every embedding window (the prime path). Mirrors the library.
+
+        Returns (embeddings, number of session.run calls).
+        """
+        embeddings: list[np.ndarray] = []
+        for start in range(0, mel.shape[0] - _EMBEDDING_WINDOW + 1, _EMBEDDING_STRIDE):
+            window = mel[start : start + _EMBEDDING_WINDOW]
+            embeddings.append(self._run_embedding(window))
+        return embeddings, len(embeddings)
+
+    def _compute_last_embedding(self, mel: np.ndarray) -> np.ndarray:
+        """Compute only the highest-index embedding window (the steady-state path)."""
+        last_start = ((mel.shape[0] - _EMBEDDING_WINDOW) // _EMBEDDING_STRIDE) * _EMBEDDING_STRIDE
+        window = mel[last_start : last_start + _EMBEDDING_WINDOW]
+        return self._run_embedding(window)
+
+    def reset(self) -> None:
+        self._buffer.fill(0)
+        self._buffer_pos = 0
+        self._samples_since_predict = 0
+        self.last_score = 0.0
+        self._embedding_cache = None
+        self.embedding_calls = 0
+
+    def close(self) -> None:
+        self._mel_session = None
+        self._embedding_session = None
+        self._classifiers = []
+        self._embedding_cache = None
+        self.embedding_calls = 0
