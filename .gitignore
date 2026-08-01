@@ -47,6 +47,13 @@ env/
 *.log
 logs/
 
+# Runtime state (see issue #31)
+# On the device these live outside the repo, as siblings of app/. These
+# entries are for local runs from the repo root, which would otherwise
+# leave real personal data in the working tree.
+memory/
+cache/
+
 # OS
 Thumbs.db
 benchmark_results/
