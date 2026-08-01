@@ -66,6 +66,14 @@ Run `task check` (lint + typecheck + audio smoke test). For wake-word changes, a
 
 **Personality**: Dutch system prompt loaded from `personality.txt` at the repo root at startup (`__main__.py`), passed into `JaapjeAgent` with a hardcoded Dutch default as fallback (`agent.py`'s `PERSONALITY_PROMPT`) if the file load path changes.
 
+**Memory** — *specified in issue #31, not yet built.* Vocabulary, so terms stay consistent once implementation starts:
+
+- **Memory files** — six hand-editable markdown files under `memory/`: `books.md`, `newspapers.md`, `people.md`, `person-attributes.md`, `preferences.md`, `notes.md`, plus `habits.md`. Dutch content, English `snake_case` keys. See ADR-0001 for why this rather than an agent-memory framework.
+- **Preferences vs. habits** — *preferences* are what the user explicitly asked for (written immediately by `setPreference`); *habits* are patterns observed in behavior (written only by the nightly job). Preferences override habits, structurally: different files, different writers.
+- **Habit analysis job** — nightly background Gemini text call, split into **extraction** (LLM, governed by an editable *mission prompt*) and **merge** (pure function, no network). The split is architectural: it makes the merge testable offline and makes extraction failure a safe no-op.
+- **Authoritative / rejected markers** — `!!!` marks a line the administrator wrote or edited (the job never touches it); `xxx` marks a rejected line (never re-derived). Both sit at line start after any whitespace and any markdown structural token.
+- **Diagnostic log** — rich JSONL on the SSD (not the SD card — write endurance), including ASR transcripts, response text, tool calls, and an `actor: user | agent` tag. Deliberately not privacy-minimized; see ADR-0002.
+
 ## Conventions
 
 - Ruff + pyright (strict) apply to `src/` only; `example_code/` (vendored Gemini API reference snippets) is excluded from both.
@@ -87,7 +95,7 @@ Five canonical triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `
 
 ### Domain docs
 
-Single-context; the domain glossary lives in this file's Architecture section above (no separate `CONTEXT.md`). See `docs/agents/domain.md`.
+Single-context; the domain glossary lives in this file's Architecture section above (no separate `CONTEXT.md`). Architectural decision records live in `docs/adr/`. See `docs/agents/domain.md`.
 
 ### PRD
 
