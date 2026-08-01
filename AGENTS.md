@@ -1,10 +1,75 @@
 # Jaapje
 
-Voice-first AI assistant device for visually impaired users, built on Raspberry Pi.
+Agent-operating notes for this repo. For the project description, status, and human-oriented setup instructions, see [README.md](README.md).
+
+Jaapje: a voice-first AI assistant device for a visually impaired user, running on a Raspberry Pi 4. Single-process Python that streams mic audio to the Gemini Live API and plays back the response, with tool-calling for news/time/weather. The full product spec is the PRD in GitHub issue #1; this repo currently implements only a small early slice of it (see README.md's "Status" section for what's built vs. not).
 
 ## Tech Stack
 
-This project uses Python with the Google GenAI SDK (google-genai). Single-process architecture — no TypeScript or Bun. The software is intended to run on a Raspberry Pi 4 with Tailscale as the security protection.
+Python 3.12+ with the Google GenAI SDK (`google-genai`), targeting the Gemini Live API. Single-process architecture — no TypeScript or Bun, no separate services. `uv` manages dependencies, `ruff`/`pyright` (strict) handle lint/types, `Taskfile.yml` is the command runner. The software is intended to run on a Raspberry Pi 4 with Tailscale as the security protection.
+
+## Commands
+
+```bash
+task setup                                    # uv sync --dev
+task start                                    # run the agent (task start -- --input-device N)
+task lint                                     # ruff check
+task fmt                                      # ruff check --fix && ruff format
+task typecheck                                # pyright, strict mode, src/ only
+task check                                    # lint + typecheck + test-audio — run before committing
+task test-audio                               # AudioHAL smoke test: list devices, record 3s, play a tone
+task test-wake-word -- benchmark              # wake word accuracy/latency benchmark (stub detector by default)
+task record-wake-word -- --label jaapje --speaker <name>
+task record-noise -- --category tv
+task lock                                     # uv lock
+```
+
+`src/jaapje/test_*.py` are argparse-driven harness scripts, not a pytest suite — there's no `-k`/single-test selection. `uv run python -m jaapje.test_wake_word_cached` (parity + latency checks for the cached detector) isn't wrapped in the Taskfile; run it directly.
+
+Requires `.env` with `GEMINI_API_KEY` (copy from `.env.example`).
+
+## Before finishing a task
+
+Run `task check` (lint + typecheck + audio smoke test). For wake-word changes, also run the relevant harness directly (`uv run python -m jaapje.test_wake_word_cached` or `test_wake_word benchmark`) — these aren't wired into `task check`.
+
+## Architecture
+
+**Single process, four composable pieces**, wired together in `__main__.py`:
+
+- `audio.py` — `AudioHAL`: PyAudio wrapper. Owns all mic/speaker I/O.
+- `wake_word.py` — `WakeWordDetector` implementations. **Not yet wired into the run loop** — the agent currently connects straight to Gemini Live on startup instead of gating on wake word detection. Treat this file as a standalone, tested-in-isolation component when working on it.
+- `tools.py` — `ToolRegistry`: name→handler map, separate from the Gemini `FunctionDeclaration` list returned by `declarations()`. These two are *not* auto-derived from each other — adding a tool means updating both `create_registry()` and `declarations()`.
+- `agent.py` — `JaapjeAgent` + free functions. Orchestrates the other three plus the Gemini Live session.
+
+**Audio pipeline** (`audio.py`):
+
+- Mic capture: PyAudio C-thread callback → thread-safe push into an `asyncio.Queue` (bridged via `asyncio.run_coroutine_threadsafe`) → `_audio_sender` task in `agent.py` → `session.send_realtime_input()`.
+- Playback: Gemini `inline_data` (24kHz) → `_play_inline()` in `agent.py` → `downsample_24k_to_16k()` → `apply_gain()` → `hal.enqueue_audio()` → a byte buffer drained by a PyAudio output-stream callback (`_ensure_output_stream`), padding with silence rather than blocking.
+- `AudioConfig` sample rates matter: mic input and hardware playback are both 16kHz; Gemini's native output is 24kHz, hence the downsample step on every response chunk.
+- When input and output device indices are equal, `AudioHAL` switches to a single full-duplex stream (`_start_full_duplex`) instead of two streams. That path also demultiplexes the XVF3800's 2-channel USB input, taking channel 1 (the ASR channel, channel 0 is "conference"), and gates mic capture off while `is_playing()` or `_model_speaking` is true — a software echo-avoidance heuristic, not true AEC (real AEC is expected from the XVF3800 DSP on actual hardware, not implemented here).
+
+**Gemini session lifecycle** (`agent.py`):
+
+- `JaapjeAgent.run_session()` is an outer reconnect loop (2s backoff on error) around `client.aio.live.connect()`.
+- Inside a connection: starts the mic stream, spawns `_audio_sender`, and awaits `_receive_messages()` → `_receive_loop()`, which re-enters `session.receive()` whenever its async iterator ends (Gemini Live streams responses in bursts, not one continuous iterator).
+- `_receive_loop` branches on `response.go_away` (server-initiated disconnect), `session_resumption_update`, `server_content` (audio/transcripts/`turn_complete`/`interrupted`), and `tool_call` → `_handle_tool_calls`.
+- Tool handlers may be sync or async (`_handle_tool_calls` dispatches via `inspect.iscoroutinefunction`, running sync handlers in an executor so they don't block the event loop).
+- Free functions (`_receive_messages`, `_receive_loop`, `_handle_tool_calls`, `_play_inline`) are deliberately kept outside the `JaapjeAgent` class so they're testable without a full class instance — this split is an intentional convention, not incidental structure.
+
+**Wake word** (`wake_word.py`, `wakeword-training/`, `configs/`): a custom-trained Dutch ONNX model ("Jaapje") via LiveKit WakeWord — see `docs/spike-7-findings.md` for the underlying evaluation. Three detector implementations share one interface:
+
+- `StubDetector` — deterministic, fires every N frames, used by the harness/CI-style tests.
+- `LiveKitWakeWordDetector` — runs the full `livekit-wakeword` ONNX pipeline (mel → embeddings → classifier) every stride over a sliding 2s window.
+- `CachedLiveKitWakeWordDetector` — the production-intended variant. Caches the 15 of 16 embedding windows that don't change between strides, computing only the newest one (~12x speedup on Pi 4, ~278ms → ~22ms per prediction). This *requires* the pinned mel front-end (`wakeword-training/melspectrogram.pinned.onnx`, generated by `scripts/patch_mel_pinned.py`) because the stock mel model's global `ReduceMax` normalization breaks the shift-invariance the caching relies on — passing the unpinned mel here silently produces wrong scores on real speech.
+
+**Tools** (`tools.py`): `get_news` fetches public RSS feeds directly (NOS/NRC/Trouw) — this is a simplified stand-in, not the PRD's authenticated Agent-Browser scraping + TTS caching pipeline. `get_weather` is currently a stub (always replies unavailable). `get_time` is fully implemented.
+
+**Personality**: Dutch system prompt loaded from `personality.txt` at the repo root at startup (`__main__.py`), passed into `JaapjeAgent` with a hardcoded Dutch default as fallback (`agent.py`'s `PERSONALITY_PROMPT`) if the file load path changes.
+
+## Conventions
+
+- Ruff + pyright (strict) apply to `src/` only; `example_code/` (vendored Gemini API reference snippets) is excluded from both.
+- `pyproject.toml` has no `train`/`eval`/`export`/`voxcpm` extras despite `configs/jaapje-wakeword.yaml` referencing `uv sync --extra train` — wake word *model training* (via `livekit-wakeword` CLI + VoxCPM2 Dutch TTS) is a separate, currently under-specified offline workflow from the app's own dependencies.
 
 ## Agent skills
 
@@ -14,16 +79,16 @@ The Agent Browser skill has been installed. Use this skill for all browser inter
 
 ### Issue tracker
 
-Issues live as GitHub issues. The PRD, spikes, user stories, tasks and bugs all live as issues on the Github issueboard. Use the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues live as GitHub issues. The PRD, spikes, user stories, tasks, and bugs all live as issues on the GitHub issue board. Use the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`), no overrides — they already exist verbatim on the GitHub repo. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context; the domain glossary lives in this file's Architecture section above (no separate `CONTEXT.md`). See `docs/agents/domain.md`.
 
 ### PRD
 
 The PRD lives in Github issue #1.
-
-### Triage labels
-
-Five canonical roles mapped to default label strings. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context repo. See `docs/agents/domain.md`.

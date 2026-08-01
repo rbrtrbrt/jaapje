@@ -1,0 +1,86 @@
+# Jaapje
+
+Voice-first AI assistant device for a visually impaired user, built on a Raspberry Pi 4.
+
+Jaapje is a custom hardware device — a Pi in a lasercut plywood enclosure with a speaker, USB microphone array, tactile buttons, and a repurposed Android phone — that lets a 92-year-old, practically blind user listen to audiobooks and newspapers, make phone calls, stream radio, and chat, entirely by voice. No screen, no menus. The full problem statement, user stories, and architecture decisions live in the PRD: **[GitHub issue #1](../../issues/1)**.
+
+## Status
+
+This repo is early-stage. What exists today:
+
+- A working voice loop: wake-word detection (standalone, see below) and a live, bidirectional Gemini conversation with tool-calling, built and testable on a regular dev machine (Mac/Linux), no Pi required.
+- Three tools: `get_news` (NOS/NRC/Trouw RSS headlines), `get_time`, and `get_weather` (currently a stub — always replies that weather isn't available yet).
+- A custom-trained Dutch wake word model ("Jaapje"), benchmarked on real Pi 4 hardware. See [`docs/spike-7-findings.md`](docs/spike-7-findings.md).
+
+Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), newspaper scraping/TTS, phone calls, radio, persistent agent memory, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
+
+## Tech stack
+
+- **Python 3.12+**, single-process architecture — no TypeScript, no Bun, no separate services.
+- [`google-genai`](https://pypi.org/project/google-genai/) for the Gemini Live API (`gemini-3.1-flash-live-preview`), bidirectional audio + tool calling over one WebSocket session.
+- `pyaudio` for audio I/O, `livekit-wakeword` (ONNX, conv-attention) for local wake word detection.
+- `uv` for dependency management, `ruff` for lint/format, `pyright` (strict mode) for type checking, [Task](https://taskfile.dev) as the command runner.
+- Target deployment: Raspberry Pi 4, remote-managed over Tailscale.
+
+## Getting started
+
+Requires Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and [`task`](https://taskfile.dev). A microphone and speaker are enough to run locally — Pi-specific hardware (ReSpeaker XVF3800, PCM2704 DAC, Android phone) is only needed for the full device build described in the PRD.
+
+```bash
+task setup                      # uv sync --dev
+cp .env.example .env            # then fill in GEMINI_API_KEY
+task start                      # or: task start -- --input-device N
+```
+
+On first run, `jaapje` prints available audio devices — pass `--input-device`/`--output-device` if the wrong mic/speaker is picked by default.
+
+### Raspberry Pi setup
+
+`scripts/setup-pi.sh` is an idempotent setup script for the actual device: formats/mounts the SSD, flashes ReSpeaker XVF3800 firmware if needed, installs system packages, and runs `uv sync`. See the script for details.
+
+## Development
+
+```bash
+task              # list all tasks
+task check         # lint + typecheck + audio smoke test — run before committing
+task lint          # ruff check
+task fmt           # ruff check --fix && ruff format
+task typecheck     # pyright (strict mode, src/ only)
+task test-audio    # list devices, record 3s, play a tone
+```
+
+Wake word tooling (not yet wrapped in Taskfile, run directly with `uv run`):
+
+```bash
+uv run python -m jaapje.test_wake_word benchmark          # accuracy/latency benchmark (stub detector by default)
+uv run python -m jaapje.test_wake_word record --label jaapje --speaker <name>
+uv run python -m jaapje.test_wake_word record-noise --category tv
+uv run python -m jaapje.test_wake_word_cached              # parity + latency tests for the cached detector
+```
+
+## Project structure
+
+```
+src/jaapje/
+├── agent.py               # JaapjeAgent: Gemini Live session, receive loop, tool dispatch
+├── audio.py                # AudioHAL: PyAudio wrapper, mono/stereo + resampling helpers
+├── wake_word.py             # WakeWordDetector implementations (stub, LiveKit, cached LiveKit)
+├── tools.py                 # ToolRegistry + tool declarations/handlers
+├── __main__.py               # Entry point (CLI args, .env, signal handling)
+└── test_*.py                 # Smoke tests / benchmark harnesses (run directly, see above)
+
+wakeword-training/            # Trained ONNX wake word model + pinned mel front-end + eval artifacts
+configs/                      # livekit-wakeword training configs
+scripts/                       # Pi setup, wake word profiling, mel-pinning utility
+recordings/                    # Real-voice wake word clips + noise samples used for benchmarking
+example_code/                  # Vendored Gemini Live API reference examples (not part of the app)
+docs/                          # Spike findings and other engineering notes (see below)
+personality.txt                # Dutch system prompt loaded at startup
+```
+
+## Documentation
+
+- **PRD**: [GitHub issue #1](../../issues/1) — problem statement, user stories, hardware/software architecture decisions, shipping phases.
+- **Domain glossary**: [`CONTEXT.md`](CONTEXT.md) — core vocabulary (Jaapje, Agent, Memory, Wake Word, etc.).
+- **Spike findings**: `docs/spike-*.md` — dated investigation write-ups behind specific decisions (e.g. the wake word engine evaluation in `docs/spike-7-findings.md`).
+- **Issue tracker**: all PRD, spikes, user stories, tasks and bugs live as GitHub issues (`gh issue list`).
