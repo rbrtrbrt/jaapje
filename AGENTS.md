@@ -6,7 +6,7 @@ Jaapje: a voice-first AI assistant device for a visually impaired user, running 
 
 ## Tech Stack
 
-Python 3.12+ with the Google GenAI SDK (`google-genai`), targeting the Gemini Live API. Single-process architecture — no TypeScript or Bun, no separate services. `uv` manages dependencies, `ruff`/`pyright` (strict) handle lint/types, `Taskfile.yml` is the command runner. The software is intended to run on a Raspberry Pi 4 with Tailscale as the security protection.
+Python 3.12+ with the Google GenAI SDK (`google-genai`), targeting the Gemini Live API. The production runtime is single-process Python — no TypeScript or Bun, no separate services — though vendored examples may contain other languages. `uv` manages dependencies, `ruff`/`pyright` (strict) handle lint/types, `Taskfile.yml` is the command runner. The software is intended to run on a Raspberry Pi 4 with Tailscale as the security protection.
 
 ## Commands
 
@@ -15,31 +15,34 @@ task setup                                    # uv sync --dev
 task start                                    # run the agent (task start -- --input-device N)
 task lint                                     # ruff check
 task fmt                                      # ruff check --fix && ruff format
-task typecheck                                # pyright, strict mode, src/ only
-task check                                    # lint + typecheck + test-audio — run before committing
+task typecheck                                # pyright, strict: src/jaapje + providers/nrc/module
+task test                                     # hermetic pytest suite
+task check                                    # lint + typecheck + pytest + test-audio — run before committing
 task test-audio                               # AudioHAL smoke test: list devices, record 3s, play a tone
-task test-wake-word -- benchmark              # wake word accuracy/latency benchmark (stub detector by default)
+task test-wake-word                           # wake word accuracy/latency benchmark (stub detector by default)
 task record-wake-word -- --label jaapje --speaker <name>
 task record-noise -- --category tv
 task lock                                     # uv lock
 ```
 
-`src/jaapje/test_*.py` are argparse-driven harness scripts, not a pytest suite — there's no `-k`/single-test selection. `uv run python -m jaapje.test_wake_word_cached` (parity + latency checks for the cached detector) isn't wrapped in the Taskfile; run it directly.
+Most `src/jaapje/test_*.py` files are argparse-driven harness scripts. The repository also has a hermetic pytest suite, including NRC binding tests; run it with `task test` or `uv run pytest -q`. `uv run python -m jaapje.test_wake_word_cached` (parity + latency checks for the cached detector) isn't wrapped in the Taskfile; run it directly.
 
-Requires `.env` with `GEMINI_API_KEY` (copy from `.env.example`).
+The voice agent requires `.env` with `GEMINI_API_KEY` (copy from `.env.example`). The standalone NRC CLI optionally reads exported `NRC_USERNAME` and `NRC_PASSWORD`; it does not need them for voice-agent use. Never commit credentials or browser-authentication state.
 
 ## Before finishing a task
 
-Run `task check` (lint + typecheck + audio smoke test). For wake-word changes, also run the relevant harness directly (`uv run python -m jaapje.test_wake_word_cached` or `test_wake_word benchmark`) — these aren't wired into `task check`.
+Run `task check` (lint + typecheck + pytest + audio smoke test). For wake-word changes, also run the relevant harness directly (`uv run python -m jaapje.test_wake_word_cached` or `task test-wake-word`) — these aren't wired into `task check`.
 
 ## Architecture
 
-**Single process, four composable pieces**, wired together in `__main__.py`:
+**The voice runtime is a single process with four composable pieces**, wired together in `__main__.py`:
 
 - `audio.py` — `AudioHAL`: PyAudio wrapper. Owns all mic/speaker I/O.
 - `wake_word.py` — `WakeWordDetector` implementations. **Not yet wired into the run loop** — the agent currently connects straight to Gemini Live on startup instead of gating on wake word detection. Treat this file as a standalone, tested-in-isolation component when working on it.
 - `tools.py` — `ToolRegistry`: name→handler map, separate from the Gemini `FunctionDeclaration` list returned by `declarations()`. These two are *not* auto-derived from each other — adding a tool means updating both `create_registry()` and `declarations()`.
 - `agent.py` — `JaapjeAgent` + free functions. Orchestrates the other three plus the Gemini Live session.
+
+**Provider bindings** are separate packages for externally authenticated services. The shipped NRC binding lives in `providers/nrc/`, with recon notes, an operational model, a CLI, and pytest contract tests. It is not yet registered in `ToolRegistry` or invoked by the voice agent.
 
 **Audio pipeline** (`audio.py`):
 
@@ -64,11 +67,11 @@ Run `task check` (lint + typecheck + audio smoke test). For wake-word changes, a
 
 **Tools** (`tools.py`): `get_news` fetches public RSS feeds directly (NOS/NRC/Trouw) — this is a simplified stand-in, not the PRD's authenticated Agent-Browser scraping + TTS caching pipeline. `get_weather` is currently a stub (always replies unavailable). `get_time` is fully implemented.
 
-**Personality**: Dutch system prompt loaded from `personality.txt` at the repo root at startup (`__main__.py`), passed into `JaapjeAgent` with a hardcoded Dutch default as fallback (`agent.py`'s `PERSONALITY_PROMPT`) if the file load path changes.
+**Personality**: Dutch system prompt loaded from `personality.txt` at the repo root at startup (`__main__.py`); `PERSONALITY_PATH` overrides it. `JaapjeAgent` has a hardcoded Dutch default (`agent.py`'s `PERSONALITY_PROMPT`) when constructed directly, but normal startup requires a readable personality file.
 
 **Memory** — *specified in issue #31, not yet built.* Vocabulary, so terms stay consistent once implementation starts:
 
-- **Memory files** — six hand-editable markdown files under `memory/`: `books.md`, `newspapers.md`, `people.md`, `person-attributes.md`, `preferences.md`, `notes.md`, plus `habits.md`. Dutch content, English `snake_case` keys. See ADR-0001 for why this rather than an agent-memory framework.
+- **Memory files** — seven hand-editable markdown files under `memory/`: `books.md`, `newspapers.md`, `people.md`, `person-attributes.md`, `preferences.md`, `notes.md`, and `habits.md`. Dutch content, English `snake_case` keys. See ADR-0001 for why this rather than an agent-memory framework.
 - **Preferences vs. habits** — *preferences* are what the user explicitly asked for (written immediately by `setPreference`); *habits* are patterns observed in behavior (written only by the nightly job). Preferences override habits, structurally: different files, different writers.
 - **Habit analysis job** — nightly background Gemini text call, split into **extraction** (LLM, governed by an editable *mission prompt*) and **merge** (pure function, no network). The split is architectural: it makes the merge testable offline and makes extraction failure a safe no-op.
 - **Authoritative / rejected markers** — `!!!` marks a line the administrator wrote or edited (the job never touches it); `xxx` marks a rejected line (never re-derived). Both sit at line start after any whitespace and any markdown structural token.
@@ -76,7 +79,7 @@ Run `task check` (lint + typecheck + audio smoke test). For wake-word changes, a
 
 ## Conventions
 
-- Ruff + pyright (strict) apply to `src/` only; `example_code/` (vendored Gemini API reference snippets) is excluded from both.
+- Ruff applies across the repository (with vendored/reference exclusions); strict pyright covers `src/jaapje` and `providers/nrc/module`.
 - `pyproject.toml` has no `train`/`eval`/`export`/`voxcpm` extras despite `configs/jaapje-wakeword.yaml` referencing `uv sync --extra train` — wake word *model training* (via `livekit-wakeword` CLI + VoxCPM2 Dutch TTS) is a separate, currently under-specified offline workflow from the app's own dependencies.
 
 ## Agent skills

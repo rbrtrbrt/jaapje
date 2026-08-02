@@ -15,12 +15,13 @@ Single-context repo, with the domain doc folded into `AGENTS.md` rather than kep
 /
 ├── AGENTS.md      ← domain glossary + architecture (no separate CONTEXT.md)
 ├── docs/adr/      ← architectural decision records
+├── providers/nrc/ ← standalone NRC Provider Binding: docs, module, tests
 └── src/
 ```
 
 ## Use AGENTS.md's vocabulary
 
-When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `AGENTS.md`'s Architecture section (e.g. `AudioHAL`, `JaapjeAgent`, `ToolRegistry`, the wake word detector names). Don't drift to synonyms the doc doesn't use.
+When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `AGENTS.md`'s Architecture section (e.g. `AudioHAL`, `JaapjeAgent`, `ToolRegistry`, the wake word detector names). For the NRC binding, an **edition** is a newspaper issue, an **article** is an item within it, and **playback** retrieves an authenticated article-audio stream. Don't drift to synonyms the docs do not use.
 
 ## Flag ADR conflicts
 

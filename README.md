@@ -11,14 +11,16 @@ This repo is early-stage. What exists today:
 - A working voice loop: wake-word detection (standalone, see below) and a live, bidirectional Gemini conversation with tool-calling, built and testable on a regular dev machine (Mac/Linux), no Pi required.
 - Three tools: `get_news` (NOS/NRC/Trouw RSS headlines), `get_time`, and `get_weather` (currently a stub — always replies that weather isn't available yet).
 - A custom-trained Dutch wake word model ("Jaapje"), benchmarked on real Pi 4 hardware. See [`docs/spike-7-findings.md`](docs/spike-7-findings.md).
+- A standalone NRC Provider Binding for authenticated edition discovery, article listing/searching, and audio playback. It is documented and tested, but is not yet wired into the voice agent's tool registry.
 
-Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), newspaper scraping/TTS, phone calls, radio, persistent agent memory, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
+Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, persistent agent memory, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
 
 ## Tech stack
 
-- **Python 3.12+**, single-process architecture — no TypeScript, no Bun, no separate services.
+- **Python 3.12+**, single-process production runtime — no TypeScript, no Bun, no separate services. Vendored examples may contain other languages.
 - [`google-genai`](https://pypi.org/project/google-genai/) for the Gemini Live API (`gemini-3.1-flash-live-preview`), bidirectional audio + tool calling over one WebSocket session.
 - `pyaudio` for audio I/O, `livekit-wakeword` (ONNX, conv-attention) for local wake word detection.
+- `httpx` for RSS/news and `curl-cffi` plus `selectolax` for the standalone NRC binding.
 - `uv` for dependency management, `ruff` for lint/format, `pyright` (strict mode) for type checking, [Task](https://taskfile.dev) as the command runner.
 - Target deployment: Raspberry Pi 4, remote-managed over Tailscale.
 
@@ -36,20 +38,24 @@ On first run, `jaapje` prints available audio devices — pass `--input-device`/
 
 ### Raspberry Pi setup
 
-`scripts/setup-pi.sh` is an idempotent setup script for the actual device: formats/mounts the SSD, flashes ReSpeaker XVF3800 firmware if needed, installs system packages, and runs `uv sync`. See the script for details.
+`scripts/setup-pi.sh` is an idempotent setup script for the actual device: it targets `/dev/sda`, may format it, writes an `/etc/fstab` entry, flashes ReSpeaker XVF3800 firmware if needed, installs system packages, and runs `uv sync`. Verify the device and back up anything on it first.
 
 ## Development
 
 ```bash
 task              # list all tasks
-task check         # lint + typecheck + audio smoke test — run before committing
+task check         # lint + typecheck + pytest suite + audio smoke test — run before committing
 task lint          # ruff check
 task fmt           # ruff check --fix && ruff format
-task typecheck     # pyright (strict mode, src/ only)
+task typecheck     # pyright (strict mode, app + NRC provider module)
+task test          # hermetic pytest suite
 task test-audio    # list devices, record 3s, play a tone
+task test-wake-word
+task record-wake-word -- --label jaapje --speaker <name>
+task record-noise -- --category tv
 ```
 
-Wake word tooling (not yet wrapped in Taskfile, run directly with `uv run`):
+The cached detector harness is available directly:
 
 ```bash
 uv run python -m jaapje.test_wake_word benchmark          # accuracy/latency benchmark (stub detector by default)
@@ -57,6 +63,11 @@ uv run python -m jaapje.test_wake_word record --label jaapje --speaker <name>
 uv run python -m jaapje.test_wake_word record-noise --category tv
 uv run python -m jaapje.test_wake_word_cached              # parity + latency tests for the cached detector
 ```
+
+The standalone NRC binding has its own CLI. It accepts optional credentials
+only through exported `NRC_USERNAME` and `NRC_PASSWORD` environment variables;
+they are not needed by the voice agent. Never commit credentials or
+browser-authentication state. See [`providers/nrc/README.md`](providers/nrc/README.md).
 
 ## Project structure
 
@@ -69,6 +80,7 @@ src/jaapje/
 ├── __main__.py               # Entry point (CLI args, .env, signal handling)
 └── test_*.py                 # Smoke tests / benchmark harnesses (run directly, see above)
 
+providers/nrc/                 # Standalone NRC Provider Binding and pytest tests
 wakeword-training/            # Trained ONNX wake word model + pinned mel front-end + eval artifacts
 configs/                      # livekit-wakeword training configs
 scripts/                       # Pi setup, wake word profiling, mel-pinning utility
@@ -81,6 +93,7 @@ personality.txt                # Dutch system prompt loaded at startup
 ## Documentation
 
 - **PRD**: [GitHub issue #1](../../issues/1) — problem statement, user stories, hardware/software architecture decisions, shipping phases.
-- **Domain glossary**: [`CONTEXT.md`](CONTEXT.md) — core vocabulary (Jaapje, Agent, Memory, Wake Word, etc.).
+- **Domain glossary**: [`AGENTS.md`](AGENTS.md) and [`docs/agents/domain.md`](docs/agents/domain.md) — core vocabulary and architecture.
 - **Spike findings**: `docs/spike-*.md` — dated investigation write-ups behind specific decisions (e.g. the wake word engine evaluation in `docs/spike-7-findings.md`).
+- **NRC Provider Binding**: [`providers/nrc/README.md`](providers/nrc/README.md) — its scope, operational model, and CLI.
 - **Issue tracker**: all PRD, spikes, user stories, tasks and bugs live as GitHub issues (`gh issue list`).
