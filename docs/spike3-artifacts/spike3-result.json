@@ -1,0 +1,594 @@
+{
+  "session1": {
+    "label": "session1",
+    "handles": [
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "306441bd",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062440.3394861
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "3f281c1f",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062443.4283736
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "8efee6a8",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062444.5735772
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "00fa93bd",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062461.4951394
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "ae413d38",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062463.1072092
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "693609ed",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062465.937935
+      }
+    ],
+    "go_away": null,
+    "turns": [
+      {
+        "role": "model",
+        "text": "Oké, onthouden!"
+      },
+      {
+        "role": "model",
+        "text": " Paars"
+      },
+      {
+        "role": "model",
+        "text": " is je"
+      },
+      {
+        "role": "model",
+        "text": " favoriet."
+      },
+      {
+        "role": "model",
+        "text": "Hier zijn"
+      },
+      {
+        "role": "model",
+        "text": " de laatste"
+      },
+      {
+        "role": "model",
+        "text": " headlines"
+      },
+      {
+        "role": "model",
+        "text": " van NRC:"
+      },
+      {
+        "role": "model",
+        "text": "\n\n- excuses"
+      },
+      {
+        "role": "model",
+        "text": " voor behandeling"
+      },
+      {
+        "role": "model",
+        "text": " Molukkers"
+      },
+      {
+        "role": "model",
+        "text": " niet"
+      },
+      {
+        "role": "model",
+        "text": " in draaiboek."
+      },
+      {
+        "role": "model",
+        "text": "\n- kogelstootster"
+      },
+      {
+        "role": "model",
+        "text": " Jessica"
+      },
+      {
+        "role": "model",
+        "text": " Schilder"
+      },
+      {
+        "role": "model",
+        "text": " voelt"
+      },
+      {
+        "role": "model",
+        "text": " zich"
+      },
+      {
+        "role": "model",
+        "text": " een beetje"
+      },
+      {
+        "role": "model",
+        "text": " Femke"
+      },
+      {
+        "role": "model",
+        "text": " Bol."
+      },
+      {
+        "role": "model",
+        "text": "\n- Mohamed"
+      },
+      {
+        "role": "model",
+        "text": " Salah"
+      },
+      {
+        "role": "model",
+        "text": " als brug"
+      },
+      {
+        "role": "model",
+        "text": " tussen"
+      },
+      {
+        "role": "model",
+        "text": " culturen."
+      },
+      {
+        "role": "model",
+        "text": "\n- ruzie"
+      },
+      {
+        "role": "model",
+        "text": " tussen"
+      },
+      {
+        "role": "model",
+        "text": " Meloni"
+      },
+      {
+        "role": "model",
+        "text": " en Trump."
+      },
+      {
+        "role": "model",
+        "text": "\n\nZit er"
+      },
+      {
+        "role": "model",
+        "text": " iets"
+      },
+      {
+        "role": "model",
+        "text": " bij waar"
+      },
+      {
+        "role": "model",
+        "text": " je meer"
+      },
+      {
+        "role": "model",
+        "text": " van wilt"
+      },
+      {
+        "role": "model",
+        "text": " weten?"
+      },
+      {
+        "role": "model",
+        "text": "Aangenaam, Robert!"
+      },
+      {
+        "role": "model",
+        "text": " Ik heb"
+      },
+      {
+        "role": "model",
+        "text": " het opgeslagen."
+      },
+      {
+        "role": "model",
+        "text": " Kan ik"
+      },
+      {
+        "role": "model",
+        "text": " je verder"
+      },
+      {
+        "role": "model",
+        "text": " nog helpen?"
+      }
+    ],
+    "tool_calls": [
+      {
+        "name": "get_news",
+        "args": {
+          "source": "NRC"
+        },
+        "result": "Het laatste nieuws van NRC: Dat Jetten excuses zou aanbieden voor de behandeling van de eerste generatie Molukkers stond niet in het draaiboek: ‘Bijna te laat, maar fijn dat het er is’ . Kogelstoter Jessica Schilder: ‘Ik voel me een beetje Femke Bol’ . De kern van het Joep Schreuder zijn . Nu Meloni en Trump openlijk ruziën, probeert Italië de brokken te lijmen . Mohamed Salah, de eerste Arabische stervoetballer, geldt als brug tussen culturen. ‘Hij snapt hoeveel impact zijn woorden hebben’ "
+      }
+    ],
+    "errors": [],
+    "last_handle": {
+      "present": true,
+      "prefix": "693609ed",
+      "length": 36
+    },
+    "last_consumed_index": null
+  },
+  "session2": {
+    "label": "session2",
+    "handles": [
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "72702ebc",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062467.603402
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "6e0259f3",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062471.8193102
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "c34e3438",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062472.7052505
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "5a2c5c9e",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062478.6436193
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "c967f3fd",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062479.7232745
+      },
+      {
+        "new_handle": {
+          "present": true,
+          "prefix": "83bd7fe2",
+          "length": 36
+        },
+        "resumable": true,
+        "last_consumed_client_message_index": null,
+        "t": 1782062481.5651321
+      }
+    ],
+    "go_away": null,
+    "turns": [
+      {
+        "role": "model",
+        "text": "Je favoriete"
+      },
+      {
+        "role": "model",
+        "text": " kleur"
+      },
+      {
+        "role": "model",
+        "text": " is paars,"
+      },
+      {
+        "role": "model",
+        "text": " en je"
+      },
+      {
+        "role": "model",
+        "text": " woont"
+      },
+      {
+        "role": "model",
+        "text": " in Utrecht."
+      },
+      {
+        "role": "model",
+        "text": " Klopt"
+      },
+      {
+        "role": "model",
+        "text": " dat?"
+      },
+      {
+        "role": "model",
+        "text": "Het lukt"
+      },
+      {
+        "role": "model",
+        "text": " me even"
+      },
+      {
+        "role": "model",
+        "text": " niet om"
+      },
+      {
+        "role": "model",
+        "text": " het nieuws"
+      },
+      {
+        "role": "model",
+        "text": " van Trouw"
+      },
+      {
+        "role": "model",
+        "text": " op te"
+      },
+      {
+        "role": "model",
+        "text": " halen."
+      },
+      {
+        "role": "model",
+        "text": " Zal"
+      },
+      {
+        "role": "model",
+        "text": " ik het"
+      },
+      {
+        "role": "model",
+        "text": " nog een"
+      },
+      {
+        "role": "model",
+        "text": " keer proberen,"
+      },
+      {
+        "role": "model",
+        "text": " of wil"
+      },
+      {
+        "role": "model",
+        "text": " je nieuws"
+      },
+      {
+        "role": "model",
+        "text": " van een"
+      },
+      {
+        "role": "model",
+        "text": " andere"
+      },
+      {
+        "role": "model",
+        "text": " bron?"
+      },
+      {
+        "role": "model",
+        "text": "Je vroeg"
+      },
+      {
+        "role": "model",
+        "text": " net"
+      },
+      {
+        "role": "model",
+        "text": " eerst"
+      },
+      {
+        "role": "model",
+        "text": " het nieuws"
+      },
+      {
+        "role": "model",
+        "text": " van NRC"
+      },
+      {
+        "role": "model",
+        "text": " op."
+      }
+    ],
+    "tool_calls": [
+      {
+        "name": "get_news",
+        "args": {
+          "source": "Trouw"
+        },
+        "result": "Ik kon geen nieuws ophalen van TROUW."
+      }
+    ],
+    "errors": [],
+    "last_handle": {
+      "present": true,
+      "prefix": "83bd7fe2",
+      "length": 36
+    },
+    "last_consumed_index": null
+  },
+  "assessment": {
+    "verdict": "PASS",
+    "recommendation": "Use built-in session_resumption; minimal custom code. Enable session_resumption in agent.py config.",
+    "has_resumption_handle": true,
+    "context_continuity": {
+      "remembered_color_paars": true,
+      "remembered_city_utrecht": true
+    },
+    "tool_state_continuity": {
+      "tool_called_again_in_s2": true,
+      "remembered_prior_source_nrc": true
+    },
+    "s1_handle_count": 6,
+    "s2_turns": [
+      {
+        "role": "model",
+        "text": "Je favoriete"
+      },
+      {
+        "role": "model",
+        "text": " kleur"
+      },
+      {
+        "role": "model",
+        "text": " is paars,"
+      },
+      {
+        "role": "model",
+        "text": " en je"
+      },
+      {
+        "role": "model",
+        "text": " woont"
+      },
+      {
+        "role": "model",
+        "text": " in Utrecht."
+      },
+      {
+        "role": "model",
+        "text": " Klopt"
+      },
+      {
+        "role": "model",
+        "text": " dat?"
+      },
+      {
+        "role": "model",
+        "text": "Het lukt"
+      },
+      {
+        "role": "model",
+        "text": " me even"
+      },
+      {
+        "role": "model",
+        "text": " niet om"
+      },
+      {
+        "role": "model",
+        "text": " het nieuws"
+      },
+      {
+        "role": "model",
+        "text": " van Trouw"
+      },
+      {
+        "role": "model",
+        "text": " op te"
+      },
+      {
+        "role": "model",
+        "text": " halen."
+      },
+      {
+        "role": "model",
+        "text": " Zal"
+      },
+      {
+        "role": "model",
+        "text": " ik het"
+      },
+      {
+        "role": "model",
+        "text": " nog een"
+      },
+      {
+        "role": "model",
+        "text": " keer proberen,"
+      },
+      {
+        "role": "model",
+        "text": " of wil"
+      },
+      {
+        "role": "model",
+        "text": " je nieuws"
+      },
+      {
+        "role": "model",
+        "text": " van een"
+      },
+      {
+        "role": "model",
+        "text": " andere"
+      },
+      {
+        "role": "model",
+        "text": " bron?"
+      },
+      {
+        "role": "model",
+        "text": "Je vroeg"
+      },
+      {
+        "role": "model",
+        "text": " net"
+      },
+      {
+        "role": "model",
+        "text": " eerst"
+      },
+      {
+        "role": "model",
+        "text": " het nieuws"
+      },
+      {
+        "role": "model",
+        "text": " van NRC"
+      },
+      {
+        "role": "model",
+        "text": " op."
+      }
+    ]
+  }
+}

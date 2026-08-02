@@ -1,0 +1,145 @@
+{
+  "sentinel": "SENTINEL-7a5163",
+  "session1": {
+    "turns": [
+      {
+        "role": "model",
+        "text": "Hier is"
+      },
+      {
+        "role": "model",
+        "text": " een kop"
+      },
+      {
+        "role": "model",
+        "text": " van de"
+      },
+      {
+        "role": "model",
+        "text": " NOS:"
+      },
+      {
+        "role": "model",
+        "text": " SENTINEL-7a5163:"
+      },
+      {
+        "role": "model",
+        "text": " unieke"
+      },
+      {
+        "role": "model",
+        "text": " testkop"
+      },
+      {
+        "role": "model",
+        "text": " voor"
+      },
+      {
+        "role": "model",
+        "text": " sessie-continuiteit."
+      },
+      {
+        "role": "model",
+        "text": " Meer details"
+      },
+      {
+        "role": "model",
+        "text": " op hun"
+      },
+      {
+        "role": "model",
+        "text": " website!"
+      },
+      {
+        "role": "model",
+        "text": "Is goed,"
+      },
+      {
+        "role": "model",
+        "text": " ik"
+      },
+      {
+        "role": "model",
+        "text": " onthoud"
+      },
+      {
+        "role": "model",
+        "text": " ze voor"
+      },
+      {
+        "role": "model",
+        "text": " je!"
+      }
+    ],
+    "tool_calls": [
+      {
+        "name": "get_news",
+        "args": {
+          "source": "NOS"
+        },
+        "result": "Het laatste nieuws van NOS: SENTINEL-7a5163: unieke testkop voor sessie-continuiteit. Klik voor meer."
+      }
+    ],
+    "handle_count": 4
+  },
+  "session2": {
+    "turns": [
+      {
+        "role": "model",
+        "text": "De exacte"
+      },
+      {
+        "role": "model",
+        "text": " kop"
+      },
+      {
+        "role": "model",
+        "text": " was:"
+      },
+      {
+        "role": "model",
+        "text": " SENTINEL-7a5163:"
+      },
+      {
+        "role": "model",
+        "text": " unieke"
+      },
+      {
+        "role": "model",
+        "text": " testkop"
+      },
+      {
+        "role": "model",
+        "text": " voor"
+      },
+      {
+        "role": "model",
+        "text": " sessie-continuiteit."
+      },
+      {
+        "role": "model",
+        "text": " Was er"
+      },
+      {
+        "role": "model",
+        "text": " nog iets"
+      },
+      {
+        "role": "model",
+        "text": " anders?"
+      }
+    ],
+    "tool_calls": [],
+    "handle_count": 2
+  },
+  "assessment": {
+    "sentinel": "SENTINEL-7a5163",
+    "stub_result": "Het laatste nieuws van NOS: SENTINEL-7a5163: unieke testkop voor sessie-continuiteit. Klik voor meer.",
+    "sentinel_survived": true,
+    "source_label_echoed": false,
+    "tool_called_again_in_s2": false,
+    "verdict": "TOOL_RESULT_CONTINUITY_REAL",
+    "explanation": "The model reproduced the unique sentinel headline from session 1's tool result — tool-result content survived the boundary.",
+    "s2_model_text": "de exacte  kop  was:  sentinel-7a5163:  unieke  testkop  voor  sessie-continuiteit.  was er  nog iets  anders?"
+  }
+}
