@@ -324,9 +324,16 @@ class AudioHAL:
         ) -> tuple[bytes | None, int]:
             # The XVF3800 USB firmware exposes two processed input channels:
             # channel 0 = conference, channel 1 = ASR. Gemini should receive ASR.
-            if in_data and self._input_callback and not self.is_playing() and not self._model_speaking:
+            if (
+                in_data
+                and self._input_callback
+                and not self.is_playing()
+                and not self._model_speaking
+            ):
                 self._input_callback(
-                    select_pcm_channel(in_data, channel_index=1, channels=cfg.xvf3800_hardware_channels)
+                    select_pcm_channel(
+                        in_data, channel_index=1, channels=cfg.xvf3800_hardware_channels
+                    )
                 )
 
             # Output: queued data is mono; hardware stream is stereo.

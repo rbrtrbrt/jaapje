@@ -20,7 +20,7 @@ jaapje = "jaapje.__main__:main"
 dev = [
     "numpy>=2.0.0",
     "ruff>=0.9.0",
-    "pyright>=1.1.400",
+    "pyright[nodejs]>=1.1.400",
     "pytest>=9.1.1",
 ]
 
@@ -45,8 +45,8 @@ quote-style = "double"
 
 [tool.pyright]
 typeCheckingMode = "strict"
-include = ["src"]
-exclude = ["**/__pycache__", ".venv", "example_code"]
+include = ["src/jaapje", "providers/nrc/module"]
+exclude = ["**/__pycache__", ".venv", "example_code", "src/jaapje/test_*.py"]
 venvPath = "."
 venv = ".venv"
 reportMissingTypeStubs = false

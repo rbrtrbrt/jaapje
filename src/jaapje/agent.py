@@ -11,8 +11,7 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from .audio import AudioHAL
-from .audio import apply_gain
+from .audio import AudioHAL, apply_gain
 from .audio import downsample_24k_to_16k as downsample
 from .tools import ToolRegistry, declarations
 

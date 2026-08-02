@@ -27,7 +27,7 @@ tasks:
   typecheck:
     desc: Type-check with pyright
     cmds:
-      - uv run pyright .
+      - uv run pyright
 
   check:
     desc: Lint, type-check, and run tests

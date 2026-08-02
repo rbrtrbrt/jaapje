@@ -2,12 +2,28 @@
 
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any, Protocol, cast
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+
+class _SessionInput(Protocol):
+    name: str
+
+
+class _InferenceSession(Protocol):
+    def get_inputs(self) -> list[_SessionInput]: ...
+
+    def run(
+        self,
+        output_names: list[str] | None,
+        input_feed: Mapping[str, np.ndarray],
+    ) -> list[np.ndarray]: ...
+
 
 # 16kHz, 16-bit mono -- matches XVF3800 ASR channel and AudioHAL input
 WAKE_WORD_SAMPLE_RATE = 16000
@@ -190,7 +206,7 @@ class LiveKitWakeWordDetector(WakeWordDetector):
 
     def _predict(self, audio: np.ndarray) -> int:
         """Run the ONNX model, return highest-scoring keyword index."""
-        scores: dict[str, float] = self.model.predict(audio)  # type: ignore[union-attr]
+        scores = cast(dict[str, float], self.model.predict(audio))  # type: ignore[union-attr]
         best_idx = -1
         best_score = 0.0
         for idx, name in enumerate(self._model_names):
@@ -283,9 +299,9 @@ class CachedLiveKitWakeWordDetector(WakeWordDetector):
         # than the default all-cores setting on the Pi 4 for these small
         # models, because per-op parallelization overhead exceeds the compute
         # savings when three sessions share 4 cores).
-        self._mel_session: tuple[object, str] | None = None
-        self._embedding_session: tuple[object, str] | None = None
-        self._classifiers: list[tuple[object, str]] = []
+        self._mel_session: tuple[_InferenceSession, str] | None = None
+        self._embedding_session: tuple[_InferenceSession, str] | None = None
+        self._classifiers: list[tuple[_InferenceSession, str]] = []
 
         # Rolling embedding cache: newest at the right.  None until primed.
         self._embedding_cache: deque[np.ndarray] | None = None
@@ -310,13 +326,16 @@ class CachedLiveKitWakeWordDetector(WakeWordDetector):
                 "Generate it with: uv run python scripts/patch_mel_pinned.py"
             )
 
-        def _tuned_session(path: str | Path) -> tuple[object, str]:
-            opts = ort.SessionOptions()
+        def _tuned_session(path: str | Path) -> tuple[_InferenceSession, str]:
+            opts = cast(Any, ort.SessionOptions())
             opts.intra_op_num_threads = _ORT_THREADS
             opts.inter_op_num_threads = 1
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            sess = ort.InferenceSession(
-                str(path), sess_options=opts, providers=["CPUExecutionProvider"]
+            sess = cast(
+                _InferenceSession,
+                ort.InferenceSession(
+                    str(path), sess_options=opts, providers=["CPUExecutionProvider"]
+                ),
             )
             return sess, sess.get_inputs()[0].name
 
@@ -368,20 +387,20 @@ class CachedLiveKitWakeWordDetector(WakeWordDetector):
         assert self._mel_session is not None
         sess, input_name = self._mel_session
         inp = audio_f[np.newaxis].astype(np.float32)  # (1, samples)
-        out = sess.run(None, {input_name: inp})[0]  # type: ignore[union-attr]
+        out = sess.run(None, {input_name: inp})[0]
         if out.ndim == 4:
             out = out[0, 0]  # (1,1,T,32) -> (T,32)
         elif out.ndim == 3:
             out = out[0]  # (1,T,32) -> (T,32)
-        return out / 10.0 + 2.0  # post-processing, matches the library
+        return cast(np.ndarray, out / 10.0 + 2.0)  # post-processing, matches the library
 
     def _run_embedding(self, window: np.ndarray) -> np.ndarray:
         """Run the embedding session on one (76,32) mel window -> (96,)."""
         assert self._embedding_session is not None
         sess, input_name = self._embedding_session
         inp = window[np.newaxis, ..., np.newaxis].astype(np.float32)  # (1,76,32,1)
-        out = sess.run(None, {input_name: inp})[0]  # type: ignore[union-attr]
-        return out.squeeze(axis=(1, 2))[0]  # (1,1,1,96) -> (96,)
+        out = sess.run(None, {input_name: inp})[0]
+        return cast(np.ndarray, out.squeeze(axis=(1, 2))[0])  # (1,1,1,96) -> (96,)
 
     def _predict(self, audio: np.ndarray) -> int:
         """Run the front-end + classifier, reusing cached embeddings when primed."""
@@ -417,7 +436,7 @@ class CachedLiveKitWakeWordDetector(WakeWordDetector):
         best_score = 0.0
         scores: list[float] = []
         for idx, (sess, input_name) in enumerate(self._classifiers):
-            outputs = sess.run(None, {input_name: emb_input})  # type: ignore[union-attr]
+            outputs = sess.run(None, {input_name: emb_input})
             score = float(outputs[0][0, 0])
             scores.append(score)
             if score > best_score and score >= self._threshold:
