@@ -11,7 +11,8 @@ so the caller never sees it in normal operation.
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from typing import cast
 
 from curl_cffi import requests as cffi_requests
 
@@ -88,7 +89,11 @@ class Transport:
 
     @property
     def cookies(self) -> dict[str, str]:
-        return self._session.cookies.get_dict()
+        return cast(dict[str, str], self._session.cookies.get_dict())
+
+    def set_cookie(self, name: str, value: str, *, domain: str = ".nrc.nl") -> None:
+        """Set a provider cookie without exposing the underlying HTTP session."""
+        self._session.cookies.set(name, value, domain=domain)
 
     def _acquire_with_retry(self) -> None:
         """Acquire the rate limiter, sleeping + retrying on RateLimitError."""
@@ -111,6 +116,28 @@ class Transport:
             raise ServerError(f"NRC returned HTTP {response.status_code} for {url}")
         return response
 
+    def post(
+        self,
+        url: str,
+        *,
+        data: Mapping[str, str],
+        allow_redirects: bool = True,
+    ) -> cffi_requests.Response:
+        """Rate-limited form POST used by the NRC login flow."""
+        self._acquire_with_retry()
+        try:
+            response = self._session.post(
+                url,
+                data=dict(data),
+                timeout=self._timeout,
+                allow_redirects=allow_redirects,
+            )
+        except cffi_requests.RequestsError as exc:
+            raise NetworkError(f"Transport failure posting to {url}: {exc}") from exc
+        if 500 <= response.status_code < 600:
+            raise ServerError(f"NRC returned HTTP {response.status_code} for {url}")
+        return response
+
     def download(self, url: str, dest_path: str) -> None:
         """Download a binary file to ``dest_path`` (counts as one rate-limited request).
 
@@ -125,6 +152,7 @@ class Transport:
         if 500 <= response.status_code < 600:
             raise ServerError(f"NRC returned HTTP {response.status_code} for {url}")
         with open(dest_path, "wb") as fh:
-            for chunk in response.iter_content(chunk_size=65536):
+            chunks = cast(Iterable[bytes], response.iter_content(chunk_size=65536))
+            for chunk in chunks:
                 if chunk:
                     fh.write(chunk)

@@ -12,9 +12,10 @@ from __future__ import annotations
 import json
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from providers.nrc.module.auth import SessionManager
 from providers.nrc.module.exceptions import (
@@ -57,6 +58,8 @@ ARTICLE_ID_RE = re.compile(r"-a(\d+)(?:[/?#]|$)")
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "jaapje" / "nrc"
 
+JsonObject = dict[str, Any]
+
 
 @dataclass
 class EditionRef:
@@ -94,17 +97,18 @@ class NRCClient:
 
     # ------------------------------------------------------------------ list
 
-    def list_editions(self, *, title: str = "NRC", limit: int = 10) -> dict:
+    def list_editions(self, *, title: str = "NRC", limit: int = 10) -> JsonObject:
         """O1 — List recent Editions (public API, no auth)."""
         if limit < 1:
             raise ArgumentError("limit must be >= 1")
         response = self._transport.get(EDITIONS_API)
         try:
-            data = response.json()
+            data = cast(object, response.json())
         except ValueError as exc:
             raise DriftError(f"Editions API returned non-JSON: {exc}") from exc
         if not isinstance(data, list):
             raise DriftError("Editions API did not return a JSON array.")
+        items = cast(list[JsonObject], data)
         editions = [
             {
                 "title": title,
@@ -112,13 +116,13 @@ class NRCClient:
                 "display_title": item.get("title", ""),
                 "frontpage_image": item.get("frontpage", ""),
             }
-            for item in data[:limit]
+            for item in items[:limit]
         ]
         if not editions:
             raise DriftError("Editions API returned an empty array.")
         return {"editions": editions}
 
-    def list_sections(self, *, edition_date: str, title: str = "NRC") -> dict:
+    def list_sections(self, *, edition_date: str, title: str = "NRC") -> JsonObject:
         """O2 — List the Sections (katernen) of an Edition (public API)."""
         edition_data = self._fetch_edition(edition_date)
         sections = []
@@ -142,7 +146,7 @@ class NRCClient:
             "sections": sections,
         }
 
-    def list_articles(self, *, edition_date: str, section: str, title: str = "NRC") -> dict:
+    def list_articles(self, *, edition_date: str, section: str, title: str = "NRC") -> JsonObject:
         """O3 — List Articles in a Section of an Edition (public API)."""
         if section not in PRINT_KATEREN:
             raise ArgumentError(
@@ -156,14 +160,16 @@ class NRCClient:
         if not doc_ids:
             raise EmptyResultError(f"Section '{section}' is bare in edition {edition_date}.")
         id2type = self._build_article_type_lookup(edition_data)
-        articles: list[dict] = []
+        articles: list[JsonObject] = []
         seen_doc_ids: set[int] = set()
         for box in self._iter_boxes(edition_data):
             doc_id = box.get("document_id")
+            if not isinstance(doc_id, int):
+                continue
             if doc_id not in doc_ids or doc_id in seen_doc_ids:
                 continue
             seen_doc_ids.add(doc_id)
-            url = box.get("url", "")
+            url = str(box.get("url", ""))
             art_id = self._extract_article_id(url)
             if art_id is None:
                 continue
@@ -192,7 +198,7 @@ class NRCClient:
 
     # ------------------------------------------------------------------- get
 
-    def get(self, *, article_url: str) -> dict:
+    def get(self, *, article_url: str) -> JsonObject:
         """O4 — Get an Article's Body (text → Gemini TTS). Subscriber-gated."""
         article_id = self._extract_article_id(article_url)
         if article_id is None:
@@ -229,7 +235,7 @@ class NRCClient:
 
     # ------------------------------------------------------------------ play
 
-    def play(self, *, article_url: str) -> dict:
+    def play(self, *, article_url: str) -> JsonObject:
         """O5 — Get an Article's Luister-versie (progressive download-to-SSD)."""
         article_id = self._extract_article_id(article_url)
         if article_id is None:
@@ -265,29 +271,42 @@ class NRCClient:
 
     # --------------------------------------------------------------- search
 
-    def search(self, *, query: str, limit: int = 10) -> dict:
+    def search(self, *, query: str, limit: int = 10) -> JsonObject:
         """O6 — Search Articles by keyword (cookie-authenticated API)."""
         if not query or not query.strip():
             raise ArgumentError("Search query must be non-empty.")
         self._session.ensure_session()
         response = self._transport.get(SEARCH_API, params={"query": query.strip()})
         try:
-            data = response.json()
+            data = cast(object, response.json())
         except ValueError as exc:
             raise DriftError(f"Search API returned non-JSON: {exc}") from exc
-        hits = data.get("hits", [])
+        if not isinstance(data, dict):
+            raise DriftError("Search API did not return a JSON object.")
+        search_data = cast(JsonObject, data)
+        hits = search_data.get("hits", [])
         if not isinstance(hits, list):
             raise DriftError("Search API 'hits' is not a list.")
-        results = []
-        for hit in hits[:limit]:
-            source = hit.get("source", hit) if isinstance(hit, dict) else {}
+        results: list[JsonObject] = []
+        for hit_value in cast(list[object], hits[:limit]):
+            if not isinstance(hit_value, dict):
+                continue
+            hit = cast(JsonObject, hit_value)
+            source_value: object = hit.get("source", hit)
+            if not isinstance(source_value, dict):
+                continue
+            source = cast(JsonObject, source_value)
             aid = source.get("article_id") or source.get("object_id")
             art_id = f"a{aid}" if aid else None
-            url = source.get("url", "")
-            authors = source.get("authors") or []
+            url = str(source.get("url", ""))
+            authors_value: object = source.get("authors") or []
+            authors = cast(list[object], authors_value) if isinstance(authors_value, list) else []
             byline = [{"name": a, "url": ""} for a in authors if isinstance(a, str)]
-            headlines = source.get("all_headlines", [])
-            headline = headlines[0] if headlines else source.get("headline", "")
+            headlines_value: object = source.get("all_headlines", [])
+            headlines = (
+                cast(list[object], headlines_value) if isinstance(headlines_value, list) else []
+            )
+            headline = str(headlines[0]) if headlines else str(source.get("headline", ""))
             results.append(
                 {
                     "id": art_id or "",
@@ -302,25 +321,25 @@ class NRCClient:
             raise EmptyResultError(f"No articles found for '{query}'.")
         return {
             "query": query.strip(),
-            "total": data.get("total", len(results)),
+            "total": search_data.get("total", len(results)),
             "results": results,
         }
 
     # ------------------------------------------------------------- internals
 
-    def _fetch_edition(self, edition_date: str) -> dict:
+    def _fetch_edition(self, edition_date: str) -> JsonObject:
         year, month, day = self._parse_edition_date(edition_date)
         url = EDITION_DETAIL_API.format(year=year, month=month, day=day)
         response = self._transport.get(url)
         if response.status_code == 404:
             raise NotFoundError(f"No edition published on {edition_date}.")
         try:
-            data = response.json()
+            data = cast(object, response.json())
         except ValueError as exc:
             raise DriftError(f"Edition API returned non-JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise DriftError("Edition API did not return a JSON object.")
-        return data
+        return cast(JsonObject, data)
 
     @staticmethod
     def _parse_edition_date(edition_date: str) -> tuple[str, str, str]:
@@ -350,25 +369,25 @@ class NRCClient:
         return published[:10] if published else ""
 
     @staticmethod
-    def _find_section(edition_data: dict, section_name: str) -> dict | None:
+    def _find_section(edition_data: JsonObject, section_name: str) -> JsonObject | None:
         for sec in edition_data.get("sections", []):
             if sec.get("name") == section_name:
-                return sec
+                return cast(JsonObject, sec)
         return None
 
     @staticmethod
-    def _iter_boxes(edition_data: dict):
+    def _iter_boxes(edition_data: JsonObject) -> Iterator[JsonObject]:
         for page in edition_data.get("pages", []):
-            yield from page.get("boxes", [])
+            yield from cast(list[JsonObject], page.get("boxes", []))
 
     @staticmethod
-    def _build_article_type_lookup(edition_data: dict) -> dict[str, str]:
+    def _build_article_type_lookup(edition_data: JsonObject) -> dict[str, str]:
         lookup: dict[str, str] = {}
         for ph in edition_data.get("paperheadlines", []):
             item = ph.get("item", {})
             aid = item.get("article_id")
             if aid:
-                lookup[f"a{aid}"] = item.get("article_type", "")
+                lookup[f"a{aid}"] = str(item.get("article_type", ""))
         return lookup
 
     @staticmethod
@@ -393,7 +412,7 @@ class NRCClient:
 # --------------------------------------------------------------------- CLI
 
 
-def _error_envelope(exc: Exception) -> dict:
+def _error_envelope(exc: Exception) -> JsonObject:
     from providers.nrc.module.exceptions import NRCError
 
     if isinstance(exc, NRCError):

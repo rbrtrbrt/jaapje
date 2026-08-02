@@ -17,10 +17,9 @@ import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
+from typing import cast
 
-from curl_cffi import requests as cffi_requests
-
-from providers.nrc.module.exceptions import AuthError
+from providers.nrc.module.exceptions import AuthError, NetworkError, ServerError
 from providers.nrc.module.transport import Transport
 
 LOGIN_STATUS_URL = "https://www.nrc.nl/login-status"
@@ -65,7 +64,7 @@ class SessionManager:
         cookie = data.get(SESSION_COOKIE_NAME)
         if not cookie:
             return False
-        self._transport._session.cookies.set(SESSION_COOKIE_NAME, cookie, domain=".nrc.nl")  # noqa: SLF001
+        self._transport.set_cookie(SESSION_COOKIE_NAME, cookie)
         return True
 
     def save_cached(self) -> None:
@@ -85,7 +84,7 @@ class SessionManager:
         """
         response = self._transport.get(LOGIN_STATUS_URL)
         try:
-            data = response.json()
+            data = cast(object, response.json())
         except ValueError:
             self._login_state = "invalid"
             return False
@@ -117,21 +116,19 @@ class SessionManager:
             raise AuthError(
                 "Cannot re-authenticate: NRC_USERNAME/NRC_PASSWORD not set in the environment."
             )
-        session = self._transport._session  # noqa: SLF001
         try:
-            session.post(
+            self._transport.post(
                 CAS_LOGIN_URL,
                 data={
                     "email": self._username,
                     "password": self._password,
                     "service": NRC_LOGIN_RETURN,
                 },
-                timeout=self._transport._timeout,  # noqa: SLF001
                 allow_redirects=True,
             )
-        except cffi_requests.RequestsError as exc:
+        except (NetworkError, ServerError) as exc:
             raise AuthError(f"CAS login transport failure: {exc}") from exc
-        if SESSION_COOKIE_NAME not in {c.name for c in session.cookies}:
+        if not self.has_cookie():
             raise AuthError("CAS login did not set the session cookie; credentials may be invalid.")
         self._login_state = "valid"
         self.save_cached()

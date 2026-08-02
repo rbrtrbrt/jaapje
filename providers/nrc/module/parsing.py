@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from selectolax.parser import HTMLParser
 
@@ -27,7 +27,7 @@ from providers.nrc.module.exceptions import DriftError
 class ArticleMetadata:
     headline: str = ""
     lead: str = ""
-    byline: list[dict[str, str]] = field(default_factory=list)
+    byline: list[dict[str, str]] = field(default_factory=lambda: list[dict[str, str]]())
     section: str = ""
     kicker: str = ""
     published_at: str = ""
@@ -53,11 +53,11 @@ def parse_jsonld(html: str) -> dict[str, Any]:
         if not raw or not raw.strip():
             continue
         try:
-            data = json.loads(raw)
+            data: object = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        items = data if isinstance(data, list) else [data]
-        blocks.extend(item for item in items if isinstance(item, dict))
+        items = cast(list[object], data) if isinstance(data, list) else [data]
+        blocks.extend(cast(dict[str, Any], item) for item in items if isinstance(item, dict))
 
     article = next(
         (
@@ -77,17 +77,29 @@ def parse_jsonld(html: str) -> dict[str, Any]:
 
 def extract_metadata(jsonld: dict[str, Any]) -> ArticleMetadata:
     """Map JSON-LD fields to :class:`ArticleMetadata`."""
-    authors_raw = jsonld.get("author", [])
-    if isinstance(authors_raw, dict):
-        authors_raw = [authors_raw]
-    byline = [
-        {"name": a.get("name", ""), "url": a.get("url", "")}
-        for a in authors_raw
-        if isinstance(a, dict)
-    ]
-    keywords = jsonld.get("keywords", [])
-    if isinstance(keywords, str):
-        keywords = [keywords]
+    authors_value: object = jsonld.get("author", [])
+    if isinstance(authors_value, dict):
+        authors_raw = [cast(dict[str, Any], authors_value)]
+    elif isinstance(authors_value, list):
+        authors_raw = [
+            cast(dict[str, Any], author)
+            for author in cast(list[object], authors_value)
+            if isinstance(author, dict)
+        ]
+    else:
+        authors_raw = []
+    byline = [{"name": str(a.get("name", "")), "url": str(a.get("url", ""))} for a in authors_raw]
+    keywords_value: object = jsonld.get("keywords", [])
+    if isinstance(keywords_value, str):
+        keywords = [keywords_value]
+    elif isinstance(keywords_value, list):
+        keywords = [
+            keyword for keyword in cast(list[object], keywords_value) if isinstance(keyword, str)
+        ]
+    else:
+        keywords = []
+    accessible_value: object = jsonld.get("isAccessibleForFree")
+    accessible = accessible_value if isinstance(accessible_value, bool) else None
     return ArticleMetadata(
         headline=str(jsonld.get("headline", "")),
         lead=str(jsonld.get("description", "")),
@@ -96,7 +108,7 @@ def extract_metadata(jsonld: dict[str, Any]) -> ArticleMetadata:
         kicker=keywords[0] if keywords else "",
         published_at=str(jsonld.get("datePublished", "")),
         modified_at=str(jsonld.get("dateModified", "")),
-        is_accessible_for_free=jsonld.get("isAccessibleForFree"),
+        is_accessible_for_free=accessible,
     )
 
 
