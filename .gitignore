@@ -10,6 +10,10 @@ uv.lock
 .env.*
 !.env.example
 
+# Provider recon auth state (session cookies — never commit)
+providers/**/recon/auth-state.json
+providers/**/recon/*auth*.json
+
 # Python
 __pycache__/
 *.py[cod]
