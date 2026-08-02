@@ -1,13 +1,13 @@
 # Spike Execution Plan
 
-**Created**: 2026-06-14
+**Created**: 2026-06-14  
 **Context**: PRD #1 shipping phases (R18), current open spike issues
 
 ## Dependency Graph
 
 ```
 Phase 0 (Skeleton)
-  ├── #7  Porcupine wake word          ← FOUNDATIONAL (nothing works without it)
+  ├── #7  LiveKit wake word          ← FOUNDATIONAL (nothing works without it)
   ├── #3  Gemini Live session resumption
   ├── #22 AEC barge-in                 ← enables interruptible UX
   └── #11 Hardware buttons             ← can run parallel to #22
@@ -46,6 +46,7 @@ Phase 4 (Phone) is an independent track that can run in parallel once #3 clears.
 Blocks: Everything (Phase 0 gate).
 
 Acceptance criteria:
+
 - False-positive and false-negative rates measured in noisy home environment
 - Latency from spoken wake word to activation signal documented
 - Baseline measured for success metric R6 (wake word recognition rate)
@@ -62,6 +63,7 @@ Rationale for first: The wake word is the entire activation mechanism. If Porcup
 Blocks: Agent session lifecycle design, all downstream conversation features.
 
 Acceptance criteria:
+
 - `GoAway` event payload captured and understood
 - Context continuity across session boundaries tested
 - Tool-call state continuity assessed
@@ -78,6 +80,7 @@ Rationale for second: After the wake word activates the device, the Gemini sessi
 Blocks: Removal of software turn-gating, natural conversation flow.
 
 Acceptance criteria:
+
 - User interrupts Jaapje mid-speech with a new command
 - No false self-interruptions (speaker output mistaken for user speech)
 - DSP configuration persists across reboots and USB re-plugs
@@ -96,6 +99,7 @@ Blocks: Tactile UX for pause/play, volume, hang-up.
 Can run parallel to #22 (different hardware subsystem — GPIO vs USB audio DSP).
 
 Acceptance criteria:
+
 - Button presses (short/long) detected reliably
 - Rotary encoder direction and speed detected without missing steps
 - Debounce strategy validated
@@ -110,6 +114,7 @@ Acceptance criteria:
 Blocks: Radio pause/seek, consistent controls across all audio types.
 
 Acceptance criteria:
+
 - Live NPO stream captured and buffered to SSD while playing
 - Pause, resume, and seek within buffered stream working
 - Latency and SSD space consumption documented
@@ -128,6 +133,7 @@ Blocks: Phase 2 (Books) and Phase 3 (Newspapers).
 Start as soon as #3 clears — this is the highest-uncertainty technical spike and the foundation for two shipping phases.
 
 Acceptance criteria:
+
 - Prototype Python module for Passend Lezen: list audiobooks, download one
 - Agent Browser crawl → generate → run pipeline validated end-to-end
 - Authentication persistence confirmed
@@ -145,6 +151,7 @@ Rationale: If Agent Browser can't reliably automate Passend Lezen, the books fea
 Depends on: #12 (Agent Browser foundation).
 
 Acceptance criteria:
+
 - Login to NRC.nl and Trouw.nl via Agent Browser with session persistence
 - Headline elements and article body elements identified with stable refs
 - Anti-bot detection results documented (CAPTCHA, 429, Cloudflare)
@@ -161,6 +168,7 @@ Blocks: Phone call audio routing.
 Independent track — can start any time Pi hardware is available. Not on the critical path for Phases 0-3.
 
 Acceptance criteria:
+
 - 24-hour HFP connection uptime documented
 - Call audio quality assessed (bidirectional, echo, distortion)
 - Reconnection behavior after phone reboot tested
@@ -177,6 +185,7 @@ Blocks: Mobile data fallback reliability.
 Timeboxed to 1 hour. Can be done any time phone hardware is available.
 
 Acceptance criteria:
+
 - USB tethering enabled headlessly on target Android phone
 - Persistence across phone reboots tested (or auto-trigger on USB connection)
 - Commands, phone model, Android version, quirks documented
@@ -190,6 +199,7 @@ Acceptance criteria:
 Does not block any shipping phase. Build incrementally alongside all other work.
 
 Acceptance criteria:
+
 - Minimal single-page admin panel showing live device state
 - Responsive while Gemini Live session runs in parallel
 - Architecture decision: same asyncio loop vs separate thread/process
@@ -197,14 +207,14 @@ Acceptance criteria:
 
 ## Parallelization Opportunities
 
-| Track | Spikes | Timing |
-|-------|--------|--------|
-| **Core** | #7 → #3 → #22 | Must be sequential (each validates the previous) |
-| **Hardware** | #11 | Parallel with #22 |
-| **Content foundation** | #12 → #4 | Start #12 as soon as #3 clears; #4 follows |
-| **Phone** | #5, #6 | Start any time Pi + phone hardware available |
-| **Radio** | #9 | Start after #3 clears |
-| **Admin** | #13 | Incremental, any time |
+| Track                  | Spikes        | Timing                                           |
+| ---------------------- | ------------- | ------------------------------------------------ |
+| **Core**               | #7 → #3 → #22 | Must be sequential (each validates the previous) |
+| **Hardware**           | #11           | Parallel with #22                                |
+| **Content foundation** | #12 → #4      | Start #12 as soon as #3 clears; #4 follows       |
+| **Phone**              | #5, #6        | Start any time Pi + phone hardware available     |
+| **Radio**              | #9            | Start after #3 clears                            |
+| **Admin**              | #13           | Incremental, any time                            |
 
 ## Next Action
 

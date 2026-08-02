@@ -1,0 +1,457 @@
+# Spike #22 — AEC Barge-in: Execution Plan
+
+**Created**: 2026-08-02
+**Context**: Spike #22 in [spike-execution-plan.md](spike-execution-plan.md); hardware
+facts in [xvf3800-notes.md](xvf3800-notes.md)
+**Status**: Plan — not yet started
+
+## 1. What "done" means, in user terms
+
+Jaapje is for a 92-year-old daily user. The technical goal (hardware AEC) is a
+means, not the end. The end is:
+
+> Jaapje's user can start speaking at any moment — including while Jaapje is
+> talking — and be heard, without ever being interrupted by Jaapje's own voice,
+> and without a caregiver having to touch anything after a power cut.
+
+Three things fall out of that framing, and they drive every decision below.
+
+**1.1 The failure modes are not symmetric.** These two bugs are not equally bad:
+
+| Failure | User experience | Severity |
+|---|---|---|
+| **False self-interrupt** — Jaapje hears its own speaker, thinks the user spoke, cuts itself off | Jaapje stutters, truncates sentences, talks over itself, seems broken. Erodes trust in the device. | **Unacceptable** |
+| **Missed barge-in** — user speaks, Jaapje keeps talking | User waits for a gap, then repeats. Mildly annoying. | Tolerable — it is today's behaviour |
+
+A missed barge-in is the *status quo* ([AGENTS.md:49](../AGENTS.md#L49)); a false
+self-interrupt is a **regression** from it. So every tuning decision, threshold
+and fallback in this plan is biased toward "if unsure, don't interrupt." We are
+willing to trade a meaningful share of barge-in sensitivity for near-zero false
+interrupts.
+
+**1.2 The user must never be asked to configure anything.** Control parameters
+may or may not survive a power cycle (see §6 — genuinely unresolved). Whatever
+the answer, the device must come up correct after an unattended power cut. If
+that needs a re-apply-on-boot step, it goes in `setup-pi.sh`/systemd, never in a
+caregiver's hands.
+
+**1.3 A degraded AEC must degrade to today's behaviour, not to broken.** If the
+DSP misbehaves at 3am, Jaapje should quietly become turn-gated again, not start
+interrupting itself. This is why §8's fallback ladder exists and why the
+software gate is *retired in stages*, not deleted in one commit.
+
+## 2. Success criteria
+
+Mapped from spike #22's acceptance criteria in
+[spike-execution-plan.md](spike-execution-plan.md#L80-L85), made measurable:
+
+| # | Criterion | Target | How measured |
+|---|---|---|---|
+| C1 | No false self-interrupts | **0** in 30 min of continuous Jaapje speech in a quiet room | §4 harness, `false_interrupts` counter |
+| C2 | Residual echo on the ASR channel | Echo energy during playback ≤ noise floor + 6 dB | §4 harness, energy ratio |
+| C3 | Barge-in works | ≥ 80% of interruption attempts detected within 1.5 s | §4 harness, scripted utterances |
+| C4 | Survives power cycle | Config verified correct after 3 unattended cold boots | §6 |
+| C5 | Survives USB re-plug | Same, after 3 re-plugs | §6 |
+| C6 | Graceful degradation | Induced AEC failure falls back to turn-gating, no self-interrupts | §8 |
+
+C1 is the gate. **If C1 cannot be met, we do not ship barge-in** — we take a
+lower rung of the §8 ladder instead. C3 is negotiable; C1 is not.
+
+## 3. Current state
+
+- **Hardware**: ReSpeaker XVF3800 USB 4-Mic Array, speaker on the **JST**
+  connector. 3.5mm jack unused. PCM2704 DAC disconnected (was present but never
+  driving a speaker during the earlier failed attempt — so it is *not* the
+  explanation for that failure).
+- **Firmware**: `respeaker_xvf3800_usb_dfu_firmware_v2.0.9.bin`, flashed by
+  [scripts/setup-pi.sh:84-107](../scripts/setup-pi.sh#L84-L107).
+- **Control utility**: **not currently installed** — `xvf_host` appears nowhere
+  in the repo or setup script. Obtaining it is step B1.
+
+### 3.1 What the earlier attempt already established
+
+From [issue #22](../../issues/22). This is hard-won evidence and it makes
+several otherwise-obvious steps redundant — read before starting.
+
+- A scratch script `xvf3800_init.py` was used to set DSP parameters. It is **not
+  in this repo** — verified against all five branches (local and remote, freshly
+  fetched), stashes, dangling/unreachable objects, and untracked files, plus a
+  filesystem search of the dev Mac. This is precisely the "not reproducible"
+  failure, and it is why B2 (commit the baseline) and one-change-at-a-time
+  discipline are non-negotiable below.
+
+  🔎 **Recovery lead — check the Pi before anything else.** The script was most
+  likely written directly on the Raspberry Pi and never made it into version
+  control. If it's still on the Pi's filesystem, it names the exact parameters
+  and values that once produced the "louder than default" state:
+
+  ```
+  ssh <pi> 'find ~ /opt /usr/local -iname "*xvf*" -o -iname "*init*.py" 2>/dev/null | head -50'
+  ssh <pi> 'ls -la ~; grep -rl "AUDIO_MGR\|xvf_host\|SAVE_CONFIGURATION" ~ 2>/dev/null | head'
+  ```
+
+  Also worth checking on the Pi: shell history (`~/.bash_history`,
+  `~/.zsh_history`) for the `xvf_host`/`dfu-util` invocations actually run, and
+  any `xvf_host` binary already installed there — which would partly satisfy B1.
+  **If recovered, commit it immediately** (even unmodified, as a historical
+  artifact) before experimenting further. A recovered script would meaningfully
+  shortcut Phase C by naming a known-interesting region of the parameter space.
+- **`I2S_DAC_DSP_ENABLE` was already tried**, together with
+  `AUDIO_MGR_FAR_END_DSP_ENABLE` (a parameter that did *not* surface in the
+  research pass — add it to [xvf3800-notes.md](xvf3800-notes.md)) and AGC
+  settings. That combination produced a "louder than default" output state
+  once. So the cheap-win hypothesis in B4 has already been spent.
+- **`SAVE_CONFIGURATION` exists as a command and did *not* persist across USB
+  re-plug.** This is direct evidence on §7's open question — persistence is a
+  real problem, not a hypothetical one, and the D2a (apply-on-boot) branch is
+  the likely path.
+- **AGC / ASR gain settings muted the speaker path entirely** in later attempts.
+  A known, reachable failure mode: some gain combinations kill output. Any
+  tuning sweep needs an "is there still sound at all?" check after each change,
+  or you will chase an AEC ghost that is actually a dead output path.
+- Consequently the earlier session ended with turn-gating as a workaround —
+  today's [audio.py:327](../src/jaapje/audio.py#L327) behaviour.
+
+**What this evidence does not tell us**: whether the reference signal was ever
+reaching the AEC at all. No tap-based verification (B3) was done. That remains
+the unanswered question and the reason B3 is the pivot of this plan.
+- **Software gate**: [audio.py:327](../src/jaapje/audio.py#L327) drops mic audio
+  entirely while `is_playing() or _model_speaking`.
+- **Barge-in machinery already exists and is unused.** `agent.py` already
+  handles `sc.interrupted` by calling `clear_playback()`
+  ([agent.py:234-236](../src/jaapje/agent.py#L234-L236)), and Gemini Live does
+  its own VAD-based interruption detection server-side. We are not building
+  barge-in — **we are un-starving it of input.** The whole integration in §7 is
+  essentially relaxing one `and` clause, which is why the risk lives in the DSP
+  work, not the app code.
+- **Playback is mono-duplicated to stereo** before hitting the device
+  ([audio.py:91-102](../src/jaapje/audio.py#L91-L102)), so the left channel —
+  the one the AEC uses as reference — does carry signal by construction.
+
+## 4. Phase A — Build the measurement harness first
+
+**Rationale**: AEC failures are silent and all look identical (audio works, echo
+isn't cancelled). Every step after this one needs a pass/fail signal, and
+"listen and judge by ear" won't distinguish "reference missing" from "reference
+misaligned" from "gain wrong". Build the ruler before doing any tuning.
+
+**A1. Echo-floor probe** (`scripts/aec_probe.py`)
+
+The key measurement is deliberately simple: **with nobody speaking, play audio
+and record what the ASR channel delivers.** That channel is exactly what Gemini
+would hear. If AEC works, it should be near-silent during playback.
+
+1. Bypass the software gate (direct PyAudio full-duplex, reusing
+   `select_pcm_channel(..., channel_index=1, ...)` from
+   [audio.py:77](../src/jaapje/audio.py#L77)).
+2. Record 5 s of room silence → **noise floor** (dBFS RMS).
+3. Play 30 s of representative TTS at normal listening volume while recording
+   the ASR channel → **echo floor**.
+4. Report `echo_floor - noise_floor` in dB, plus a per-second time series.
+
+Interpretation: **≤ 6 dB** = AEC working (C2 met). **> 20 dB** = essentially no
+cancellation. **6–20 dB** = partial; likely a tuning problem (§5), not a routing
+problem.
+
+The time series matters as much as the average — a high first 2–3 s that decays
+is the convergence behaviour described in
+[xvf3800-notes.md](xvf3800-notes.md#L207-L219), not a failure.
+
+**A2. False-interrupt counter** — run Jaapje with the gate disabled, no human
+speaking, 30 min of continuous speech; count `sc.interrupted` events and
+non-empty `input_transcription`. This is C1's measurement and it needs no new
+infrastructure beyond a log grep.
+
+**A3. Barge-in success probe** — script fixed utterances ("Jaapje, stop") at
+known offsets during playback; measure detection rate and latency. This is C3.
+
+**Deliverable**: three repeatable commands, each printing a number. Everything
+downstream is "change one thing, re-run, compare."
+
+## 5. Phase B — Control plane, then the decisive fork
+
+**B1. Obtain and verify `xvf_host`.**
+
+Get the `rpi_64bit` build from
+[Seeed's repo](https://github.com/respeaker/reSpeaker_XVF3800_USB_4MIC_ARRAY)
+(`git clone` or release ZIP — **not** GitHub's "save as" on a raw blob, which
+corrupts binaries). Verify with `xvf_host VERSION` (expect something like
+`VERSION 2 0 x`, over USB, VID `0x2886`/PID `0x001A`).
+
+- **Fails to connect** → try `sudo` (USB permissions), then a udev rule, then
+  the Python fallback `xvf_host.py` (pyusb), then raw pyusb control transfers.
+  Four independent paths to the same command set
+  ([xvf3800-notes.md](xvf3800-notes.md#L108-L118)) — this is unlikely to be a
+  hard blocker.
+- **All four fail** → the firmware may not expose USB control. Escalate to §8
+  rung 4 and re-examine firmware choice.
+
+**B2. Capture a baseline.** `xvf_host --dump-params > docs/xvf3800-baseline.txt`,
+commit it. This is the "known good audio, unknown AEC" reference point and makes
+every later change a reviewable diff. Also run `--list-commands` and commit that
+— it settles empirically which parameters this specific firmware actually
+exposes, replacing several of the doc's uncertain claims.
+
+**B3. THE DECISIVE TEST — is the AEC receiving a reference at all?**
+
+This single test splits the whole plan and should be run before any tuning.
+
+```
+xvf_host AUDIO_MGR_OP_R 12 0     # route the AEC's actual reference to the right channel
+# play TTS, simultaneously arecord, then inspect the right channel
+xvf_host AUDIO_MGR_OP_R <baseline value>   # restore
+```
+
+Category 12 is "amplified reference with gain + system delay" — explicitly the
+signal handed to the echo-canceller cores
+([xvf3800-notes.md](xvf3800-notes.md#L191-L199)). Whatever is on that channel is
+precisely what the AEC has to work with.
+
+| Outcome | Meaning | Go to |
+|---|---|---|
+| **B3-a: Clear audio, healthy level** | Reference is arriving. Any remaining echo is a *tuning* problem. | §5 Phase C |
+| **B3-b: Silence** | AEC is cancelling against nothing. Explains total AEC failure. **Most likely root cause of the earlier session's failure.** | §5 B4 |
+| **B3-c: Distorted / clipped** | Reference present but unusable; AEC can't converge on a clipped signal. | Reduce playback gain (`output_gain`, [audio.py:115](../src/jaapje/audio.py#L115)) and/or `AUDIO_MGR_REF_GAIN`; re-test |
+| **B3-d: Command rejected / mux unsupported** | This firmware doesn't expose the debug tap. | Fall back to indirect diagnosis via `I2S_INACTIVE` and A1's echo floor; §5 B4 |
+
+**B4. If the reference is missing (B3-b) — the JST question.**
+
+The open hardware question from [xvf3800-notes.md](xvf3800-notes.md#L48-L58):
+does the JST speaker output carry a signal the audio manager knows about, or is
+it a fixed analog path off the onboard amp that the DSP never sees?
+
+Diagnostic sequence, cheapest first:
+
+1. **`I2S_DAC_DSP_ENABLE` and `AUDIO_MGR_FAR_END_DSP_ENABLE`** — these select
+   whether the incoming signal feeds the pipeline (i.e. becomes the reference).
+   ⚠️ **Both were already tried in the earlier session** (§3.1) without solving
+   it — so read their current values for information, but do not expect
+   toggling them to be the fix. If they are already enabled, that *strengthens*
+   the case that the reference is being lost somewhere physical (JST) rather
+   than disabled in software.
+2. **Check `I2S_INACTIVE`** — 0 = active, 1 = inactive. A direct read on whether
+   the internal path carries samples at all.
+3. **Compare taps 4 / 5 / 12** — if 4 (raw far-end) has signal but 12 (what the
+   AEC gets) doesn't, the reference is arriving and being lost *inside* the
+   chip's gain/delay stage → a gain or routing parameter, recoverable. If 4 is
+   also silent, playback never reaches the reference path at all.
+4. **Consult Seeed's XVF3800 hardware/pinout wiki page** (not covered by the
+   research pass) for the JST port's position in the signal chain.
+5. **Empirical cross-check**: temporarily move the speaker to the 3.5mm jack —
+   the path Seeed's own AEC documentation is written about. If AEC works on the
+   jack but not JST, the question is answered and becomes a hardware-config
+   decision rather than a mystery.
+
+Branches:
+
+- **JST is inside the DSP path** → normal tuning, go to Phase C.
+- **JST bypasses the DSP path** → decision point, escalate to the user. Options:
+  (a) move the speaker to the 3.5mm jack permanently — Seeed's documented,
+  supported configuration; (b) find the parameter that brings JST into the
+  reference path; (c) accept no hardware AEC and take §8 rung 3/4. **Option (a)
+  is the recommendation** unless there's a physical/enclosure reason the JST
+  connector was chosen — it converts an unknown into Seeed's own tested setup.
+
+## 6. Phase C — Tuning
+
+Only entered once B3 confirms a healthy reference. Change **one parameter at a
+time**, re-running A1 after each; record every step in a table in this doc.
+
+**C1. Convergence first, before touching anything.** Power-cycle, play 30 s of
+continuous audio, watch A1's time series. An unconverged AEC over-suppresses and
+mimics a broken one. Everything below assumes a converged filter.
+
+**C2. `AUDIO_MGR_SYS_DELAY` — the primary knob.** Aligns the reference with the
+mic path; Seeed's documented fix for output-path latency, ships at `12`. The
+JST/onboard-amp latency almost certainly differs from the 3.5mm jack this
+default was tuned for.
+
+⚠️ The specific range (`-64..256`) and alternate default (`-32`) found during
+research were **explicitly refuted** ([xvf3800-notes.md](xvf3800-notes.md#L288-L297)).
+Do not assume them. Read the live value, then sweep outward from it, using
+`--list-commands` output to establish the real bounds. Sweep coarse (±50% steps)
+to find the basin, then fine.
+
+⚠️ **After every gain/AGC change, verify sound still comes out at all.** The
+earlier session hit a state where AGC/ASR gain settings *muted the speaker path
+entirely* (§3.1) — which then looks exactly like catastrophic AEC failure in
+A1's echo-floor measurement (an echo floor of "silence" reads as a perfect
+score). Bake an audible-output check into the harness so a dead output path
+can never be mistaken for a great AEC result.
+
+**C3. Gain staging.** `AUDIO_MGR_REF_GAIN` (Seeed default `8.0`) and
+`AUDIO_MGR_MIC_GAIN` (`90`). XMOS's guidance is that mic peak should sit ~6 dB
+below reference. `AEC_FAR_EXTGAIN` communicates host-side volume attenuation to
+the AEC — relevant if we ever add software volume control, since the AEC
+otherwise won't know the reference no longer matches what's in the room.
+
+**C4. `PP_DTSENSITIVE`** — double-talk sensitivity, the knob for stronger
+suppression. Given §1.1's asymmetry, bias this toward suppression even at some
+cost to barge-in sensitivity.
+
+**Exit**: C2 met (≤ 6 dB). If stuck at 6–20 dB after a full sweep, that's
+*partial* AEC — still useful, but go to §8 rung 2 rather than rung 1.
+
+## 7. Phase D — Persistence
+
+The research left this unresolved (the "everything is volatile" claim was
+refuted 0-3, and the opposite isn't established either —
+[xvf3800-notes.md](xvf3800-notes.md#L120-L131)), **but the earlier session
+supplies real evidence: `SAVE_CONFIGURATION` did not persist across a USB
+re-plug** (§3.1). Treat D2a (apply-on-boot) as the expected path and D2b as the
+pleasant surprise. Still confirm, because "didn't persist" may have been a
+symptom of the command failing rather than of by-design volatility.
+
+**D1. Settle it empirically.** Set a distinctive non-default value,
+`--dump-params`, power-cycle, `--dump-params`, diff. Then repeat for USB re-plug
+(a different event that may behave differently — the chip may stay powered).
+Record the answer in [xvf3800-notes.md](xvf3800-notes.md) and delete the
+uncertainty.
+
+**D2a. If volatile** → apply-on-boot. Write the tuned config as an
+`--execute-command-list` file, committed to the repo, applied by a systemd unit
+ordered before the Jaapje service (and re-applied on USB re-plug via udev).
+Jaapje should verify at startup and log loudly if the config didn't take, rather
+than silently running with a wrong DSP config.
+
+**D2b. If persistent** → still commit the command-list file and still verify at
+startup. Config that lives only in a chip's RAM and nowhere in version control
+is unreproducible after a board swap.
+
+Either way the observable outcome is the same, which is the point: **C4/C5 are
+satisfied by the same artifact regardless of which branch is true**, so this
+phase is not blocked on the uncertainty.
+
+## 8. Phase E — Integration and the barge-in policy
+
+Only after C1/C2 pass. The code change is small; the *policy* is the design work.
+
+**E1. Relax the gate in stages, not at once.** Today:
+
+```python
+if in_data and self._input_callback and not self.is_playing() and not self._model_speaking:
+```
+
+Rather than deleting both conditions, introduce an explicit, testable policy
+object — `BargeInPolicy` — so the fallback rungs below are a config change, not
+a code rewrite, and so the behaviour is unit-testable without hardware.
+
+**E2. Keep a short blanking window.** Even with working AEC, do not send mic
+audio for the first ~150–250 ms of each playback burst. Rationale: the AEC sees
+a path change at each burst start and needs a moment; the beginning of Jaapje's
+own speech is the most likely false-interrupt trigger. Costs nothing the user
+notices (nobody interrupts within 200 ms of Jaapje starting), removes the
+highest-risk window. This is §1.1's asymmetry expressed in code.
+
+**E3. Prime convergence at startup.** The AEC needs seconds of live reference
+audio after boot, and the first interaction after a power cut is exactly when a
+caregiver isn't watching. Have Jaapje speak a short greeting on startup — it
+doubles as the convergence primer *and* as a user-friendly "I'm ready" signal.
+One action, two problems, no extra user-visible machinery.
+
+**E4. Retire the `turn_complete` sleep carefully.** The 0.5 s guard at
+[agent.py:232](../src/jaapje/agent.py#L232) exists to cover speaker decay. With
+AEC working it's redundant latency; without, it's protection. Tie it to the same
+policy object, and remove it only after C1 passes with it already at 0.
+
+**E5. Runtime safety net.** Track false-interrupt rate in the running device. If
+it exceeds a threshold in a rolling window, automatically drop a rung on the §8
+ladder and log it. This is C6, and it's what makes an unattended device safe to
+leave with hardware AEC enabled.
+
+## 9. The fallback ladder
+
+Each rung is shippable and strictly better than the one below. **We ship the
+highest rung that passes C1.** Being on a lower rung is an acceptable outcome of
+this spike, not a failure — the user-facing goal has routes that don't depend on
+the DSP.
+
+| Rung | Behaviour | Requires | User experience |
+|---|---|---|---|
+| **1** | Full barge-in; mic always live | C1+C2+C3 | Natural conversation. Interrupt any time. |
+| **2** | Barge-in with blanking window + conservative thresholds | C1, partial C2 | Interrupt any time except the first ~250 ms. Barely distinguishable from rung 1. |
+| **3** | Wake-word-only barge-in — mic live during playback but only the wake word interrupts | Working wake word (spike #7, done), partial AEC | "Jaapje, stop" always works. Not fully natural, but a reliable, learnable escape hatch. |
+| **4** | Today's turn-gating + UX mitigations | Nothing new | Must wait for Jaapje to finish — **plus** the mitigations below, which are worth doing regardless. |
+
+**Rung 4 mitigations — do these anyway, they're independent of AEC:**
+
+- **Physical stop button** (spike #11, already planned, runs parallel). For a
+  92-year-old this may honestly beat voice barge-in: it's tactile, unambiguous,
+  works when the room is noisy, and has zero false-trigger rate. **Worth
+  treating as a first-class interrupt mechanism, not a consolation prize.**
+- **Shorter model responses** — prompt Jaapje toward brief answers. Reduces the
+  window in which a user needs to interrupt at all, which is a real fix rather
+  than a workaround.
+- **Audible ready cue** — a short tone when Jaapje stops speaking and starts
+  listening, so the user knows when to talk instead of guessing.
+
+Note that rungs 3 and 4 depend on work that is already planned or done. Even the
+worst outcome of this spike leaves the user meaningfully better off.
+
+## 10. Decision tree
+
+```mermaid
+flowchart TD
+    A[Phase A: build harness] --> B1[B1: xvf_host connects?]
+    B1 -->|no, all 4 paths| R4[Rung 4 + mitigations]
+    B1 -->|yes| B3[B3: reference on tap 12?]
+    B3 -->|clear audio| C[Phase C: tuning]
+    B3 -->|clipped| CLIP[reduce gain] --> B3
+    B3 -->|silent| B4[B4: JST in DSP path?]
+    B4 -->|yes, param fix| C
+    B4 -->|no: move to 3.5mm jack| C
+    B4 -->|no: JST required| R3[Rung 3: wake-word barge-in]
+    C --> M{echo floor?}
+    M -->|<= 6 dB| D[Phase D: persistence]
+    M -->|6-20 dB| R2[Rung 2: blanking + conservative]
+    M -->|> 20 dB| R3
+    D --> E[Phase E: integration]
+    E --> C1{C1: zero false interrupts?}
+    C1 -->|yes| R1[Rung 1: full barge-in]
+    C1 -->|no| R2
+```
+
+## 11. Sequencing
+
+| Order | Phase | Why here | Blocking? |
+|---|---|---|---|
+| 0 | **Check the Pi for `xvf3800_init.py` + shell history** (§3.1) | Minutes of effort; may recover the lost good-state parameters and an installed `xvf_host` | No, but do it first |
+| 1 | A — harness | Everything downstream needs a pass/fail signal | Yes |
+| 2 | B1/B2 — control plane + baseline | Cheap, and B2 replaces doc uncertainty with facts | Yes |
+| 3 | **B3 — reference tap** | **Highest information per unit effort. Splits the plan.** | Yes |
+| 4 | B4 — JST investigation | Only if B3-b | Conditional |
+| 5 | C — tuning | Needs a confirmed reference | Yes |
+| 6 | D — persistence | Independent of C's outcome; can overlap | No |
+| 7 | E — integration | Needs C1/C2 | Yes |
+
+**If you only do one thing: run B3.** It is two commands and one recording, and
+it distinguishes "misconfigured" from "not wired the way we assume" — the
+question the earlier failed session never answered.
+
+## 12. Risks
+
+| Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|
+| JST bypasses the DSP reference path | Medium | High — no hardware AEC on current wiring | B4; move to 3.5mm jack (Seeed's documented setup) |
+| Refuted `SYS_DELAY` values get used as fact | Medium | Medium — wasted sweep, false conclusions | §6 C2 warning; read live values via `--list-commands` |
+| Tuning overfits to a quiet room | Medium | Medium — regressions in real use | Validate in the actual room, with TV/radio noise, before shipping |
+| AEC works but Gemini's VAD still false-triggers on residual | Medium | High — C1 fails despite good C2 | Rung 2 blanking window; E5 runtime safety net |
+| Config lost on power cut, unattended | **High** — `SAVE_CONFIGURATION` already observed not persisting (§3.1) | High — silent degradation | D1 settles it; D2a apply-on-boot is the expected path |
+| Gain/AGC change silently mutes the speaker path | **Observed in the earlier session** (§3.1) | High — reads as perfect AEC in A1 | Audible-output check after every change (§6 C3) |
+| Tuning done via uncommitted scratch script, not reproducible | **Already happened once** (§3.1) | High — good state found then lost | B2 baseline committed; command-list file in version control (D2) |
+| Firmware update changes parameter semantics | Low | Medium | Baseline committed (B2); pin firmware version |
+
+## 13. Open questions to resolve as you go
+
+Fold answers back into [xvf3800-notes.md](xvf3800-notes.md) as they're settled —
+several of these are currently marked uncertain there and this spike is the
+natural opportunity to close them.
+
+1. Is the JST speaker output inside the audio-manager signal path? (B3/B4)
+2. Do control parameters survive power cycle and USB re-plug? (D1)
+3. What is `AUDIO_MGR_SYS_DELAY`'s real range/default on this firmware, and what
+   value matches the JST output chain? (B2/C2)
+4. Does `I2S_DAC_DSP_ENABLE` affect the reference path in USB configuration?
+   (B4 — *medium*-confidence claim, worth confirming or killing)
+5. Does Gemini Live's VAD tolerate the residual echo level we achieve, or does
+   it need a cleaner signal than C2's threshold assumes? (E, C1)

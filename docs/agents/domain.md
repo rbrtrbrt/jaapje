@@ -4,27 +4,23 @@ How the engineering skills should consume this repo's domain documentation when 
 
 ## Before exploring, read these
 
-- **`CONTEXT.md`** at the repo root, or
-- **`CONTEXT-MAP.md`** at the repo root if it exists — it points at one `CONTEXT.md` per context. Read each one relevant to the topic.
-- **`docs/adr/`** — read ADRs that touch the area you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for context-scoped decisions.
-
-If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront.
+- **`AGENTS.md`** — its "Architecture" section is this repo's domain glossary and architecture doc combined. There is no separate `CONTEXT.md`; that content was folded into `AGENTS.md`.
+- **`docs/adr/`** — read ADRs that touch the area you're about to work in.
 
 ## File structure
 
-Single-context repo:
+Single-context repo, with the domain doc folded into `AGENTS.md` rather than kept separate:
 
 ```
 /
-├── CONTEXT.md
-├── docs/adr/
-│   └── ...
+├── AGENTS.md      ← domain glossary + architecture (no separate CONTEXT.md)
+├── docs/adr/      ← architectural decision records
 └── src/
 ```
 
-## Use the glossary's vocabulary
+## Use AGENTS.md's vocabulary
 
-When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `CONTEXT.md`. Don't drift to synonyms the glossary explicitly avoids.
+When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `AGENTS.md`'s Architecture section (e.g. `AudioHAL`, `JaapjeAgent`, `ToolRegistry`, the wake word detector names). Don't drift to synonyms the doc doesn't use.
 
 ## Flag ADR conflicts
 
