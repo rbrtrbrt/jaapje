@@ -163,6 +163,12 @@ class AudioHAL:
         with self._play_buffer_lock:
             return len(self._play_buffer) > 0
 
+    def seconds_since_playback_start(self) -> float | None:
+        """Seconds since the current (or most recently ended) playback burst
+        began, or None if nothing has played yet. See ``_playback_state``."""
+        _, elapsed = self._playback_state()
+        return elapsed
+
     def _playback_state(self) -> tuple[bool, float | None]:
         """Atomic snapshot of (is_playing, seconds since the current burst started).
 

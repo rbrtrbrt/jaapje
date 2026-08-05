@@ -250,7 +250,11 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                             await asyncio.sleep(guard)
                         agent.hal.set_model_speaking(False)
                     if sc.interrupted:
-                        logger.info("[Jaapje] Onderbroken")
+                        elapsed = agent.hal.seconds_since_playback_start()
+                        if elapsed is None:
+                            logger.info("[Jaapje] Onderbroken")
+                        else:
+                            logger.info("[Jaapje] Onderbroken (%.2fs in burst)", elapsed)
                         agent.hal.set_model_speaking(False)
                         agent.hal.clear_playback()
 

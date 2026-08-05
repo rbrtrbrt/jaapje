@@ -300,6 +300,46 @@ saved to flash, so this doesn't persist across a power cycle either way.
 other two untried knobs (`PP_ATTNS_MODE`, `PP_FMIN_SPEINDEX`), were not
 tried this session.
 
+### 0.6 Precise onset-timing re-measurement — false triggers cluster at burst
+start, but not exclusively, and onset timing alone doesn't separate them from
+real barge-ins (2026-08-05)
+
+Robert's live impression during §0.5 was that the hiccups clustered right at
+the start of Jaapje's answers. §0.5 itself has no timing instrumentation to
+check this, so `AudioHAL.seconds_since_playback_start()` (a new public
+accessor over the existing `_playback_state()`) and a one-line change to
+`agent.py`'s `sc.interrupted` handler were added to log elapsed burst time on
+every interrupt — `task check` stays green, no new test seam existed for
+`agent.py`'s free functions (none of them have pytest coverage yet) so this
+wasn't TDD'd, just a small, low-risk logging addition.
+
+Re-ran §0.5's exact configuration (`--barge-in-rung full`, VAD default,
+`PP_DTSENSITIVE=10`) live with Robert for ~3:30. **14 `Onderbroken` events.**
+Robert reviewed all 14 against their neighbouring ASR transcriptions and
+confirmed: **3 were his own genuine barge-ins** (#1, #2, #10 — all,
+notably, also under 1 second into their burst), **10 were not his** (false
+triggers), and **1 was ambiguous, leaning not-his** (#12).
+
+Of the 10 confirmed-false triggers: **7 (70%) fired under 1 second into the
+playback burst**; **3 (30%) fired well into sustained playback** (10.21s,
+16.51s, and 10.45s in — the same three events that looked like "later,
+maybe-real" outliers before Robert's correction). So onset-clustering is
+real and is the dominant pattern, but — matching §0.2's original finding —
+it is not the *whole* story; a nonzero share of false triggers still occur
+deep into a sustained burst, not just at the transient onset.
+
+**More importantly: onset timing alone does not distinguish false triggers
+from Robert's own real barge-ins.** All three of his confirmed genuine
+interruptions were themselves under 1 second into the burst (0.35s, 0.59s,
+0.49s) — indistinguishable, by this signal alone, from 7 of the 10 false
+ones. **This means a short blanking window would suppress some of Robert's
+real, wanted interruptions along with the false ones it catches** — not a
+free win, a tradeoff, and one that still leaves ~30% of false triggers
+untouched (the 10+ second ones). This sharpens, rather than reverses, §0.3's
+"combining VAD tuning with a blanking window" candidate below: worth trying,
+but do not expect it to clear C1 on its own, and expect some cost to
+legitimate barge-in responsiveness.
+
 ## 1. What "done" means, in user terms
 
 Jaapje is for a 92-year-old daily user. The technical goal (hardware AEC) is a
