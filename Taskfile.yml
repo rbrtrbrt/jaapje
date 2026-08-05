@@ -43,7 +43,7 @@ tasks:
       - uv run pytest -q
 
   start:
-    desc: Start the Jaapje agent (--input-device N to select mic)
+    desc: Start the Jaapje agent (--input-device XVF3800 to select mic by name)
     aliases: [agent, run]
     cmds:
       - uv run python -m jaapje {{.CLI_ARGS}}

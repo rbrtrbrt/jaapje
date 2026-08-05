@@ -38,12 +38,22 @@ class JaapjeAgent:
         api_key: str,
         personality_prompt: str = PERSONALITY_PROMPT,
         model: str = "gemini-3.1-flash-live-preview",
+        vad_start_sensitivity: types.StartSensitivity = types.StartSensitivity.START_SENSITIVITY_LOW,
+        vad_prefix_padding_ms: int = 400,
     ) -> None:
         self.hal = hal
         self.registry = registry
         self.api_key = api_key
         self.personality_prompt = personality_prompt
         self.model = model
+        # Gemini's own server-side VAD, not the XVF3800's DSP — C1's 2026-08-05
+        # measurement found hardware AEC alone insufficient because brief
+        # residual-echo blips still clear Gemini's default VAD threshold and
+        # get committed as "user started speaking". LOW sensitivity + a
+        # padding window requires speech-like audio to persist longer before
+        # that commitment happens, which real words do and echo blips don't.
+        self.vad_start_sensitivity = vad_start_sensitivity
+        self.vad_prefix_padding_ms = vad_prefix_padding_ms
         self._loop: asyncio.AbstractEventLoop | None = None
         self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
 
@@ -116,6 +126,10 @@ class JaapjeAgent:
             output_audio_transcription=types.AudioTranscriptionConfig(),
             realtime_input_config=types.RealtimeInputConfig(
                 turn_coverage=types.TurnCoverage.TURN_INCLUDES_ONLY_ACTIVITY,
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=self.vad_start_sensitivity,
+                    prefix_padding_ms=self.vad_prefix_padding_ms,
+                ),
             ),
         )
 
@@ -228,7 +242,11 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         print(f"🤖 Jaapje: {model_text}")
                     if sc.turn_complete:
                         logger.debug("[Jaapje] Turn complete")
-                        await asyncio.sleep(0.5)
+                        # §8 E4 — covers speaker decay under turn-gating; redundant
+                        # latency once AEC handles it, so the policy controls it.
+                        guard = agent.hal.barge_in_policy.turn_complete_guard_seconds()
+                        if guard > 0:
+                            await asyncio.sleep(guard)
                         agent.hal.set_model_speaking(False)
                     if sc.interrupted:
                         logger.info("[Jaapje] Onderbroken")

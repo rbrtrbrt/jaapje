@@ -8,6 +8,8 @@ from typing import Any
 
 import pyaudio
 
+from .barge_in import BargeInPolicy, BargeInRung
+
 CHANNELS = 1
 XVF3800_HARDWARE_CHANNELS = 2
 INPUT_SAMPLE_RATE = 16000  # Respeaker mic supports 16kHz (or 48kHz with alt firmware)
@@ -88,6 +90,19 @@ def select_pcm_channel(data: bytes, channel_index: int, channels: int) -> bytes:
     return bytes(result[:out])
 
 
+def find_device_index(pa: pyaudio.PyAudio, name_fragment: str) -> int:
+    """Index of the first device whose name contains ``name_fragment`` (case-insensitive).
+
+    ALSA card numbers are not stable across a USB re-plug (observed moving 2 -> 1
+    on the XVF3800), so device selection must go by name, never a hardcoded index.
+    """
+    for index in range(pa.get_device_count()):
+        info = pa.get_device_info_by_index(index)
+        if name_fragment.lower() in str(info["name"]).lower():
+            return index
+    raise ValueError(f"No audio device matching {name_fragment!r}")
+
+
 def mono_to_stereo(data: bytes) -> bytes:
     """Duplicate 16-bit mono PCM into stereo PCM for XVF3800 hardware playback."""
     if not data:
@@ -118,8 +133,16 @@ class AudioConfig:
 class AudioHAL:
     """Cross-platform audio capture and playback via PyAudio."""
 
-    def __init__(self, config: AudioConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: AudioConfig | None = None,
+        barge_in_policy: BargeInPolicy | None = None,
+    ) -> None:
         self.config = config or AudioConfig()
+        # TURN_GATED (today's behaviour) is the default so that constructing an
+        # AudioHAL without an explicit policy can never silently start allowing
+        # self-interrupts — see spike-22-aec-plan.md §1.3.
+        self.barge_in_policy = barge_in_policy or BargeInPolicy(rung=BargeInRung.TURN_GATED)
         self._pa: pyaudio.PyAudio | None = None
         self._input_stream: pyaudio.Stream | None = None
         self._output_stream: pyaudio.Stream | None = None
@@ -127,6 +150,7 @@ class AudioHAL:
         self._play_buffer_lock = threading.Lock()
         self._play_idle_timeout: float = 0.5
         self._play_last_enqueue: float = 0.0
+        self._playback_started_at: float | None = None
         self._input_device_index: int | None = None
         self._output_device_index: int | None = None
         self._input_callback: Callable[[bytes], None] | None = None
@@ -138,6 +162,19 @@ class AudioHAL:
     def is_playing(self) -> bool:
         with self._play_buffer_lock:
             return len(self._play_buffer) > 0
+
+    def _playback_state(self) -> tuple[bool, float | None]:
+        """Atomic snapshot of (is_playing, seconds since the current burst started).
+
+        A single locked read, rather than composing ``is_playing()`` with a
+        separate timestamp read, so the two can't observe different moments.
+        """
+        with self._play_buffer_lock:
+            playing = len(self._play_buffer) > 0
+            started_at = self._playback_started_at
+        if started_at is None:
+            return playing, None
+        return playing, time.time() - started_at
 
     def _same_device(self) -> bool:
         """True when input and output share the same physical device (requires full-duplex)."""
@@ -175,6 +212,10 @@ class AudioHAL:
     def set_output_device(self, device_index: int | None) -> None:
         """Set a specific output device by index. None = default."""
         self._output_device_index = device_index
+
+    def find_device(self, name_fragment: str) -> int:
+        """Resolve a device index by (fragment of) its name. See ``find_device_index``."""
+        return find_device_index(self._ensure_initialized(), name_fragment)
 
     def list_devices(self) -> list[dict[str, Any]]:
         pa = self._ensure_initialized()
@@ -245,6 +286,11 @@ class AudioHAL:
 
     def enqueue_audio(self, pcm_data: bytes) -> None:
         with self._play_buffer_lock:
+            if not self._play_buffer:
+                # §8 E2 — the buffer was empty, so this is the start of a new
+                # playback burst (silence -> audio), the moment the blanking
+                # window measures from.
+                self._playback_started_at = time.time()
             self._play_buffer.extend(pcm_data)
             self._play_last_enqueue = time.time()
         self._ensure_output_stream()
@@ -252,6 +298,7 @@ class AudioHAL:
     def clear_playback(self) -> None:
         with self._play_buffer_lock:
             self._play_buffer.clear()
+            self._playback_started_at = None
 
     def flush_audio(self, timeout: float = 2.0) -> None:
         deadline = time.time() + timeout
@@ -324,11 +371,15 @@ class AudioHAL:
         ) -> tuple[bytes | None, int]:
             # The XVF3800 USB firmware exposes two processed input channels:
             # channel 0 = conference, channel 1 = ASR. Gemini should receive ASR.
+            playing, seconds_since_playback_start = self._playback_state()
             if (
                 in_data
                 and self._input_callback
-                and not self.is_playing()
-                and not self._model_speaking
+                and self.barge_in_policy.should_forward_mic_audio(
+                    is_playing=playing,
+                    model_speaking=self._model_speaking,
+                    seconds_since_playback_start=seconds_since_playback_start,
+                )
             ):
                 self._input_callback(
                     select_pcm_channel(

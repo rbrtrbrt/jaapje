@@ -27,6 +27,13 @@ ok()   { echo -e "\033[1;32m${TIMESTAMP}\033[0m ✓ $*"; }
 warn() { echo -e "\033[1;33m${TIMESTAMP}\033[0m ⚠ $*"; }
 die()  { echo -e "\033[1;31m${TIMESTAMP}\033[0m ✗ $*"; exit 1; }
 
+# The ALSA card index is not stable across a USB re-plug (observed moving
+# 2 -> 1 on this board), so every step below resolves it by name instead of
+# hardcoding a number. Echoes empty if the device isn't currently enumerated.
+find_xvf3800_card() {
+    arecord -l 2>/dev/null | sed -n 's/^card \([0-9]*\): .*XVF3800.*/\1/p' | head -1
+}
+
 # ---------------------------------------------------------------------------
 # Check that we can sudo
 # ---------------------------------------------------------------------------
@@ -88,7 +95,8 @@ XVF3800_FW_FILE="/tmp/xvf3800_firmware.bin"
 XVF3800_VIDPID="2886:001a"
 
 # Check if firmware already flashed (mic captures audio)
-if arecord -D hw:2,0 -f S16_LE -r 16000 -c 2 -d 1 /tmp/_mic_test.wav 2>/dev/null; then
+XVF3800_CARD="$(find_xvf3800_card)"
+if [ -n "${XVF3800_CARD}" ] && arecord -D "hw:${XVF3800_CARD},0" -f S16_LE -r 16000 -c 2 -d 1 /tmp/_mic_test.wav 2>/dev/null; then
     ok "Respeaker mic already captures audio — firmware OK"
 else
     log "Respeaker mic not capturing — checking DFU device..."
@@ -110,8 +118,11 @@ else
         ok "Firmware flashed — waiting for device to restart..."
         sleep 3
 
-        # Verify capture works after flash
-        if arecord -D hw:2,0 -f S16_LE -r 16000 -c 2 -d 2 /tmp/_mic_test.wav 2>/dev/null; then
+        # Verify capture works after flash. Re-resolve the card number — a
+        # fresh enumeration after DFU may not land on the same index.
+        XVF3800_CARD="$(find_xvf3800_card)"
+        if [ -n "${XVF3800_CARD}" ] \
+                && arecord -D "hw:${XVF3800_CARD},0" -f S16_LE -r 16000 -c 2 -d 2 /tmp/_mic_test.wav 2>/dev/null; then
             ok "Respeaker mic now captures audio"
         else
             warn "Mic still not capturing after flash — may need power cycle or different firmware"
@@ -125,7 +136,10 @@ fi
 
 # Seeed documents low Linux speaker output as an ALSA mixer issue.
 # PCM,1 is the mono speaker output; PCM,0 is stereo/headphone. Max both.
-if amixer -c 2 sset PCM,0 60,60 >/dev/null 2>&1 && amixer -c 2 sset PCM,1 60 >/dev/null 2>&1; then
+XVF3800_CARD="$(find_xvf3800_card)"
+if [ -n "${XVF3800_CARD}" ] \
+        && amixer -c "${XVF3800_CARD}" sset PCM,0 60,60 >/dev/null 2>&1 \
+        && amixer -c "${XVF3800_CARD}" sset PCM,1 60 >/dev/null 2>&1; then
     ok "Respeaker PCM playback volumes set to 100%"
     sudo alsactl store >/dev/null 2>&1 || warn "Could not persist ALSA mixer levels"
 else
@@ -341,8 +355,8 @@ log "==========================================="
 log ""
 
 log "Audio devices:"
-log "  Capture (mic):  $(arecord -l 2>/dev/null | grep 'card [0-9]' | head -1 || echo 'check arecord -l')"
-log "  Playback (DAC): $(aplay -l 2>/dev/null | grep 'USB Audio DAC' | head -1 || echo 'check aplay -l')"
+log "  Capture (mic):     $(arecord -l 2>/dev/null | grep 'card [0-9]' | head -1 || echo 'check arecord -l')"
+log "  Playback (speaker): $(aplay -l 2>/dev/null | grep 'XVF3800' | head -1 || echo 'check aplay -l')"
 log ""
 
 log "To list all audio devices and their indices:"
@@ -351,7 +365,8 @@ log ""
 
 log "To start the agent (Respeaker mic + speaker):"
 log "  cd ${REPO_DIR}"
-log "  uv run python -m jaapje --input-device 2 --output-device 2"
+log "  uv run python -m jaapje --input-device XVF3800 --output-device XVF3800"
+log "  (selects by name — the ALSA card index moves across a USB re-plug)"
 log ""
 
 if [ -f ".env" ] && ! grep -q '^GEMINI_API_KEY=[A-Za-z0-9]' .env 2>/dev/null; then

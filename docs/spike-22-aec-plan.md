@@ -4,8 +4,13 @@
 **Context**: Spike #22 in [spike-execution-plan.md](spike-execution-plan.md); hardware
 facts in [xvf3800-notes.md](xvf3800-notes.md)
 **Status**: 2026-08-05 — **hardware AEC works** (C2 and C5 pass). Phase A is
-partial: only A1 was built. Phase C was not needed. Phase E not started, so
-barge-in remains unavailable and C1/C3 are unmeasured.
+partial: only A1 was built. Phase C was not needed. **Phase E is built and
+wired in** (`BargeInPolicy`, §8 E1/E2/E4). Three live C1 measurements — rung 1
+FULL (§0.1), rung 2 BLANKED at 1500ms (§0.2), and FULL with Gemini's own VAD
+sensitivity tuned down (§0.3) — **all fail C1**: each reduces the
+false-self-interrupt rate but none reaches zero. **Rung 4 (TURN_GATED)
+ships**, unchanged from today's behaviour; barge-in remains unavailable. C3
+remains unmeasured (moot while no rung passes C1).
 
 ## 0. Results (2026-08-05)
 
@@ -44,9 +49,9 @@ C3). No hardware change was needed — the speaker stays on JST.
 
 **Still open — read this before assuming the spike is finished:**
 
-- **C1 and C3 unmeasured.** Both need Phase E's integration. C1 is the gate
-  (§2), so *hardware AEC working is necessary but not sufficient* to ship
-  barge-in.
+- **C1 measured and failed for every rung tried so far (§0.1-§0.3).** Hardware
+  AEC working is necessary but not sufficient to ship barge-in — confirmed,
+  not just theorised. C3 is moot until some rung passes C1.
 - **Phase A is partial.** §4 promised "three repeatable commands"; only A1
   (`echo-floor`) exists, plus the B3/B4 probes. A2 (false-interrupt counter)
   and A3 (barge-in success rate) both require the software gate to be relaxed
@@ -69,6 +74,104 @@ C3). No hardware change was needed — the speaker stays on JST.
 - **A1 does not use TTS.** §4 asks for "representative TTS"; the probe defaults
   to `recordings/noise/noise_tv_01.wav` because no offline TTS exists in this
   repo. Pass `--source` to use something closer to Jaapje's actual voice.
+
+### 0.1 Phase E, C1 measurement — rung 1 (FULL) fails (2026-08-05)
+
+`BargeInPolicy` (§8 E1/E2/E4) is built, unit-tested, and wired into
+`AudioHAL._start_full_duplex` and `agent.py`, replacing the raw
+`not is_playing() and not model_speaking` gate. `AudioHAL` defaults to the
+`TURN_GATED` rung (today's exact behaviour) unless a caller explicitly opts
+into another rung, so this change alone did not alter production behaviour.
+`__main__.py` gained `--barge-in-rung` and `--blanking-window-ms` to select a
+rung for measurement.
+
+**A2, run live with Robert in the room, `--barge-in-rung full`:** a ~3.5
+minute session produced **9 false self-interrupts** in two rapid clusters (4
+in 12s, 5 in 10s), each starting immediately after Jaapje began speaking. The
+`sc.interrupted` events line up with ASR transcriptions of incoherent
+multi-language fragments — "scheiße fand.", "précise", "是 啊 。", "des
+achats", "Zucker", "200" — which Robert confirmed he never said. Two genuine,
+coherent Dutch utterances during the same session were *not* followed by an
+interrupt. This is Jaapje's own residual echo being hallucinated by Gemini's
+ASR into false "user spoke" events — §12's flagged risk ("AEC works but
+Gemini's VAD still false-triggers on residual") materialising in practice.
+
+**Conclusion: rung 1 (FULL) fails C1 decisively — do not ship it.** 9
+failures in 3.5 minutes settles C1 for this rung; the full 30-minute protocol
+wasn't needed to reach that conclusion. The failures cluster right after each
+restart of Jaapje's speech, which is exactly what §8 E2's blanking window
+targets — so **rung 2 (BLANKED) is the next measurement**, not a rerun of
+rung 1 with more data. The fragments quoted above are the complete set of
+anomalous transcriptions from that run — there were no others.
+
+### 0.2 Phase E, C1 measurement — rung 2 (BLANKED, 1500ms) also fails (2026-08-05)
+
+Re-tested with `--barge-in-rung blanked --blanking-window-ms 1500` — a
+window far more generous than §8 E2's original 150-250ms suggestion, on
+Robert's instinct that usability wouldn't suffer much even at that length.
+**5 false interrupts in ~7 minutes**, again paired with incoherent
+transcriptions Robert confirmed he never said ("Marco", "Sí, hombre", "Is it
+bad?", "E come lei?", "khana tika"). One fired **53 seconds** into playback —
+long past any plausible blanking window — which falsifies the "it's only an
+onset problem" hypothesis: residual-echo false triggers happen throughout
+sustained playback, not just at burst restarts, so **no blanking-window
+duration fixes this on its own.**
+
+One of the false triggers had a real, user-visible consequence: it fed a
+hallucinated fragment to Gemini as if it were genuine speech, and the model
+answered a question that was never asked ("hoe laat het was" / what time it
+was). Robert had to explicitly correct it ("Ik vroeg niet hoe laat het
+was..."). This is not just a log curiosity — a shipped rung 1 or 2 would
+visibly malfunction for the user, which is exactly what C1 exists to catch
+before shipping.
+
+**New root-cause framing, refining §12's flagged risk:** measured by RMS
+energy (§4's A1 metric), the residual sits at/below the noise floor (−0.23
+to +1.35 dB margin — see §0). But the residual is not generic noise; it is
+Jaapje's own speech, attenuated and acoustically smeared, so it retains
+genuine speech-shaped spectral structure. A neural VAD/ASR is built to
+detect exactly that structure regardless of level — so "cancelled to the
+noise floor" (a level metric) does not imply "invisible to a speech
+classifier" (a structural one). **A1's RMS-based measurement cannot predict
+C1** — they are measuring different things. This also means a simple
+amplitude-based noise gate cannot help (see §0.3): there is no amplitude gap
+between the residual and genuine quiet/distant speech to threshold on.
+
+### 0.3 An untried lever found outside the AEC/DSP scope — Gemini's own VAD tuning
+
+`google-genai`'s `RealtimeInputConfig.automatic_activity_detection` exposes
+`start_of_speech_sensitivity` (`LOW`/`HIGH`) and `prefix_padding_ms` (how
+long speech-like audio must persist before Gemini commits to "user started
+speaking"). Neither this plan nor xvf3800-notes.md considered this, since
+it's server-side VAD tuning on the Gemini Live session, not an AEC/DSP
+parameter — but it directly targets the actual failure mechanism: false
+triggers are short-lived echo artifacts, and real speech persists longer.
+This is a **duration-based gate**, which works here where an amplitude gate
+does not (§0.2).
+
+Wired into `agent.py`'s `LiveConnectConfig` (`JaapjeAgent.vad_start_sensitivity`
+/ `vad_prefix_padding_ms`, exposed via `--vad-start-sensitivity` /
+`--vad-prefix-padding-ms`), defaulting to `LOW` / `400`. Tested with
+`--barge-in-rung full --vad-start-sensitivity low --vad-prefix-padding-ms
+400`: **5 false interrupts in ~3 minutes** — a lower rate than the untuned
+FULL baseline (9 in ~3.5 min) but, again tightly clustered with incoherent
+multi-language transcriptions, still clearly nonzero. **VAD tuning alone
+does not pass C1 either.**
+
+**Conclusion after three measurements (FULL, BLANKED 1500ms, FULL+VAD-tuned):
+none pass C1.** Each mitigation reduces the false-interrupt rate but none
+eliminates it, and the mechanism (structured speech-shaped residual fooling
+a speech classifier, at any point during sustained playback) is not fixed by
+any single lever tried so far. **Rung 4 (TURN_GATED) ships** — it is
+already `AudioHAL`'s default, so this requires no further code change.
+Candidates for a future session, not attempted today: combining VAD tuning
+with a blanking window (they target different parts of the problem —
+duration-gating in general vs. specifically the onset transient); Phase C's
+still-untuned AGC/ASR-gain leftovers (`PP_AGCGAIN`/`PP_AGCMAXGAIN`/
+`AEC_ASROUTGAIN`, flagged in §0 and configs/xvf3800-aec.txt as unvetted,
+which directly affect the residual's absolute level reaching Gemini); rung 3
+(wake-word-only barge-in), which needs `wake_word.py` wired into the live
+audio callback first — a separate spike, not a Phase E task.
 
 ## 1. What "done" means, in user terms
 

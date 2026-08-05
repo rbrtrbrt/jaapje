@@ -9,9 +9,11 @@ import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
+from google.genai import types
 
 from .agent import JaapjeAgent
 from .audio import AudioHAL
+from .barge_in import BargeInPolicy, BargeInRung
 from .tools import create_registry
 
 logger = logging.getLogger("jaapje")
@@ -20,12 +22,57 @@ ENV_PATH = Path(__file__).parent.parent.parent / ".env"
 PERSONALITY_PATH = Path(__file__).parent.parent.parent / "personality.txt"
 
 
+def resolve_device(hal: AudioHAL, value: str) -> int:
+    """Accept a device index or a name fragment (e.g. "XVF3800") and resolve to an index."""
+    try:
+        return int(value)
+    except ValueError:
+        return hal.find_device(value)
+
+
 async def main_async() -> None:
     load_dotenv(ENV_PATH)
 
     parser = argparse.ArgumentParser(description="Jaapje — voice-first AI assistant")
-    parser.add_argument("--input-device", type=int, default=None, help="Audio input device index")
-    parser.add_argument("--output-device", type=int, default=None, help="Audio output device index")
+    parser.add_argument(
+        "--input-device",
+        default=None,
+        help="Audio input device index, or a name fragment (e.g. XVF3800) — "
+        "prefer the name, since ALSA card indices shift across a USB re-plug",
+    )
+    parser.add_argument(
+        "--output-device",
+        default=None,
+        help="Audio output device index, or a name fragment (e.g. XVF3800)",
+    )
+    parser.add_argument(
+        "--barge-in-rung",
+        choices=[rung.value for rung in BargeInRung],
+        default=BargeInRung.TURN_GATED.value,
+        help="Spike #22 §9 fallback ladder rung (default: turn_gated, today's "
+        "behaviour — mic gated off while Jaapje plays or speaks)",
+    )
+    parser.add_argument(
+        "--blanking-window-ms",
+        type=float,
+        default=200.0,
+        help="§8 E2 — ms of mic audio dropped at the start of each playback "
+        "burst under the 'blanked' rung",
+    )
+    parser.add_argument(
+        "--vad-start-sensitivity",
+        choices=["low", "high"],
+        default="low",
+        help="Gemini's own server-side VAD sensitivity for committing to "
+        "'user started speaking' (default: low, to resist residual-echo blips)",
+    )
+    parser.add_argument(
+        "--vad-prefix-padding-ms",
+        type=int,
+        default=400,
+        help="ms of speech-like audio Gemini's VAD requires before committing "
+        "to start-of-speech",
+    )
     args = parser.parse_args()
 
     level = logging.DEBUG if os.getenv("JAAPJE_DEBUG") else logging.INFO
@@ -36,18 +83,33 @@ async def main_async() -> None:
         logger.error("GEMINI_API_KEY is niet ingesteld in .env")
         sys.exit(1)
 
-    hal = AudioHAL()
+    barge_in_policy = BargeInPolicy(
+        rung=BargeInRung(args.barge_in_rung),
+        blanking_window_seconds=args.blanking_window_ms / 1000.0,
+    )
+    hal = AudioHAL(barge_in_policy=barge_in_policy)
+    logger.info("[Jaapje] Barge-in rung: %s", barge_in_policy.rung.value)
     personality = PERSONALITY_PATH.read_text(encoding="utf-8")
 
+    vad_sensitivity = (
+        types.StartSensitivity.START_SENSITIVITY_LOW
+        if args.vad_start_sensitivity == "low"
+        else types.StartSensitivity.START_SENSITIVITY_HIGH
+    )
     agent = JaapjeAgent(
-        hal=hal, registry=create_registry(), api_key=api_key, personality_prompt=personality
+        hal=hal,
+        registry=create_registry(),
+        api_key=api_key,
+        personality_prompt=personality,
+        vad_start_sensitivity=vad_sensitivity,
+        vad_prefix_padding_ms=args.vad_prefix_padding_ms,
     )
     agent.print_devices()
 
     if args.input_device is not None:
-        agent.set_input_device(args.input_device)
+        agent.set_input_device(resolve_device(hal, args.input_device))
     if args.output_device is not None:
-        agent.set_output_device(args.output_device)
+        agent.set_output_device(resolve_device(hal, args.output_device))
 
     loop = asyncio.get_running_loop()
 

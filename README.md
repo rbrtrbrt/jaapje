@@ -31,10 +31,10 @@ Requires Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and [`task`](https://
 ```bash
 task setup                      # uv sync --dev
 cp .env.example .env            # then fill in GEMINI_API_KEY
-task start                      # or: task start -- --input-device N
+task start                      # or: task start -- --input-device XVF3800
 ```
 
-On first run, `jaapje` prints available audio devices — pass `--input-device`/`--output-device` if the wrong mic/speaker is picked by default.
+On first run, `jaapje` prints available audio devices — pass `--input-device`/`--output-device` (an index, or a name fragment like `XVF3800`) if the wrong mic/speaker is picked by default. Prefer the name: ALSA device indices shift across a USB re-plug.
 
 ### Raspberry Pi setup
 
