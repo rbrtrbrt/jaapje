@@ -5,12 +5,14 @@
 facts in [xvf3800-notes.md](xvf3800-notes.md)
 **Status**: 2026-08-05 — **hardware AEC works** (C2 and C5 pass). Phase A is
 partial: only A1 was built. Phase C was not needed. **Phase E is built and
-wired in** (`BargeInPolicy`, §8 E1/E2/E4). Five live C1 measurements — rung 1
+wired in** (`BargeInPolicy`, §8 E1/E2/E4). Six live C1 measurements — rung 1
 FULL (§0.1), rung 2 BLANKED at 1500ms (§0.2), FULL with Gemini's own VAD
 sensitivity tuned down (§0.3), and that same VAD-tuned FULL with the
-XVF3800's `PP_DTSENSITIVE` near-end speech detector (§0.5) or `PP_ATTNS_MODE`
-(§0.7) enabled — **all fail C1**:
-each reduces the false-self-interrupt rate but none reaches zero. **Rung 4
+XVF3800's `PP_DTSENSITIVE` near-end speech detector (§0.5), `PP_ATTNS_MODE`
+(§0.7), or `PP_FMIN_SPEINDEX=3000` (§0.8) — **all fail C1** (the last one
+markedly worse than baseline, not just insufficient): each of the first two
+knobs reduces the false-self-interrupt rate somewhat but none reaches zero,
+and `PP_FMIN_SPEINDEX=3000` roughly doubled or tripled it instead. **Rung 4
 (TURN_GATED) ships**, unchanged from today's behaviour; barge-in remains
 unavailable. C3 remains unmeasured (moot while no rung passes C1). A
 speexdsp-based software-AEC second stage is also built and code-level
@@ -18,7 +20,7 @@ validated; its own offline probe measurement was null, diagnosed (§0.4) as a
 capture-loop timing artifact rather than the approach being ruled out —
 still untried against production's callback-based audio path. **This
 remains an open investigation — no rung tried so far ships barge-in, and
-untried levers remain (§0.3, §0.4, `PP_FMIN_SPEINDEX`).**
+untried levers remain (§0.3, §0.4).**
 
 ## 0. Results (2026-08-05)
 
@@ -62,26 +64,27 @@ C3). No hardware change was needed — the speaker stays on JST.
 
 **Still open — read this before assuming the spike is finished:**
 
-- **C1 has been measured, for five configurations, and failed all five
-  (§0.1-§0.3, §0.5, §0.7) — it is not "unmeasured."** Rung 1 (FULL), rung 2
-  (BLANKED at 1500ms), FULL with Gemini's own VAD sensitivity tuned down,
-  and that same VAD-tuned FULL with either `PP_DTSENSITIVE`'s near-end
-  speech detector or `PP_ATTNS_MODE` enabled were each tested live with
-  Robert in the room and each produced false self-interrupts confirmed
-  against real transcripts — real, hardware-measured data, not a
+- **C1 has been measured, for six configurations, and failed all six
+  (§0.1-§0.3, §0.5, §0.7, §0.8) — it is not "unmeasured."** Rung 1 (FULL),
+  rung 2 (BLANKED at 1500ms), FULL with Gemini's own VAD sensitivity tuned
+  down, and that same VAD-tuned FULL with `PP_DTSENSITIVE`'s near-end
+  speech detector, `PP_ATTNS_MODE`, or `PP_FMIN_SPEINDEX=3000` were each
+  tested live with Robert in the room and each produced false
+  self-interrupts confirmed against real transcripts (the last one
+  markedly more of them, not fewer) — real, hardware-measured data, not a
   theoretical gap. C1 is the gate (§2): hardware AEC working is necessary
   but not sufficient to ship barge-in. **C3 remains genuinely unmeasured**,
   moot until some configuration passes C1. This is not a closed
   investigation — untried levers remain open: §0.3's candidate list, §0.4's
   software-AEC diagnosis, and the rest of the firmware-knob space
-  (`PP_DTSENSITIVE=11..15`, `PP_FMIN_SPEINDEX` — see
-  `xvf_host --list-commands`; §0.5/§0.7 only tried `PP_DTSENSITIVE=10` and
-  `PP_ATTNS_MODE=1` individually, never combined).
+  (`PP_DTSENSITIVE=11..15`, other `PP_FMIN_SPEINDEX` values, especially
+  below the `1300` baseline — see `xvf_host --list-commands`; §0.5/§0.7/§0.8
+  each tried one value in isolation, never combined).
 - **Phase A is still partial as a *harness*, though A2's measurement now has
   real data.** §4 promised three repeatable commands; only A1 (`echo-floor`)
   exists as a script, plus the B3/B4 probes and now `software-aec`. A2
-  (false-interrupt counting) was run live five times against Phase E's
-  rungs (§0.1-§0.3, §0.5, §0.7) rather than as a scripted, repeatable command — a real
+  (false-interrupt counting) was run live six times against Phase E's
+  rungs (§0.1-§0.3, §0.5, §0.7, §0.8) rather than as a scripted, repeatable command — a real
   gap in *tooling*, but it no longer means C1 is unmeasured. A3 (barge-in
   success rate, C3) is still genuinely untouched.
 - **C4 untested.** Only the USB re-plug (C5) was verified. A cold boot was
@@ -380,6 +383,53 @@ rate sample). As with §0.5, this comparison across differently-timed live
 conversations is noisy — read as suggestive, not decisive. Reverted live to
 `0` after the test; nothing saved to flash. `PP_FMIN_SPEINDEX` remains
 untried.
+
+### 0.8 Phase E, C1 re-measurement — `PP_FMIN_SPEINDEX=3000` tried, makes C1
+markedly worse (2026-08-05)
+
+`PP_FMIN_SPEINDEX` (baseline `1300`; `docs/xvf3800-commands.txt`): "In case
+of double talk, frequencies below SPEINDEX are more suppressed than
+frequencies above SPEINDEX... needs to be tuned for a specific device." No
+prior baseline for this board. Tried in isolation (`PP_DTSENSITIVE` and
+`PP_ATTNS_MODE` both at their baseline `0`). Chose `3000` (more than double
+the default) to bias toward suppressing a wider frequency range, matching
+§1.1's "if unsure, don't interrupt" asymmetry — an exploratory first probe,
+not a swept-and-optimised value; the firmware docs' own "needs to be tuned"
+warning means one trial cannot characterise this knob the way a binary
+switch like `PP_ATTNS_MODE` can.
+
+Sanity-checked with `task aec-probe -- echo-floor` first — echo margin 0.60
+dB, `CANCELLING`, consistent with baseline; nothing broke. Two live attempts
+produced no usable data (empty sessions, same as seen with `PP_ATTNS_MODE`
+in §0.7) before a real conversation happened — after the second empty
+attempt, Robert asked for an audible chime through the XVF3800, and explicit
+confirmation before starting, ahead of every subsequent live session (now
+standard practice for anyone picking this up). Building that chime also
+surfaced a real bug, since fixed: `AudioHAL.record()`/`play()` never passed
+`input_device_index`/`output_device_index` to PyAudio, so
+`set_input_device()`/`set_output_device()` silently had no effect on those
+two methods — only the streaming paths (`_ensure_output_stream`,
+`_start_full_duplex`) respected device selection.
+
+Third attempt, ~3:48 (matching §0.7's duration almost exactly): **24
+`Onderbroken` events** — markedly more than any other configuration tried
+this session (11-14 for the others). Robert confirmed **4 as his own
+genuine barge-ins** (out of 24) and **20 as not his**. Of the 20
+confirmed-false: 19 fired under 1 second into the burst, 1 fired at 4.30s —
+again onset-clustered, and again indistinguishable from real barge-ins by
+timing alone (3 of his 4 genuine interruptions were also under 1 second).
+
+**Conclusion: `PP_FMIN_SPEINDEX=3000` does not clear C1 and is a clear
+regression** — roughly 2-3x the false-interrupt rate of every other
+configuration tried this session, in a comparable time window. Reverted
+live to `1300` (the documented baseline) immediately after the test;
+nothing saved to flash. This doesn't rule out `PP_FMIN_SPEINDEX` as a lever
+entirely — the firmware's own guidance is that it needs per-device tuning,
+and `3000` was one untested guess in a `[0..7999]` range, tried in the
+direction §1.1's bias suggested rather than the direction that turned out
+to help. A value *below* `1300`, or values much closer to the default,
+remain untried; on this session's evidence, this knob is not obviously a
+promising direction relative to `PP_ATTNS_MODE`.
 
 ## 1. What "done" means, in user terms
 
