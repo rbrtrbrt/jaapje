@@ -1,7 +1,11 @@
-"""Spike #22 Phase A — measuring whether the XVF3800's hardware AEC is working.
+"""Spike #22 — measuring, and now also running, software echo cancellation.
 
-Diagnostic only. Nothing here runs in the voice path; it exists so that
-``scripts/aec_probe.py`` can turn "does AEC work?" into a number and a verdict.
+Most of this module (``rms_dbfs`` through ``apply_software_aec``) is
+diagnostic only, existing so that ``scripts/aec_probe.py`` can turn "does AEC
+work?" into a number and a verdict; nothing there runs in the voice path.
+``StreamingEchoCanceller`` is the exception: it *does* run live, wired into
+``AudioHAL._start_full_duplex`` behind ``--software-aec`` (see
+``docs/spike-22-aec-plan.md``, "Where this session left off").
 """
 
 from __future__ import annotations

@@ -89,7 +89,10 @@ async def main_async() -> None:
         "audio callback, using the exact mono chunk about to be played as "
         "the far reference — a second-stage cleanup on top of hardware AEC "
         "(streaming, unlike scripts/aec_probe.py's offline probe; unproven "
-        "live as of 2026-08-05, see docs/spike-22-aec-plan.md)",
+        "live as of 2026-08-05, see docs/spike-22-aec-plan.md). Only cancels "
+        "echo on mic audio that the barge-in rung would forward anyway, so "
+        "it has no effect under the default 'turn_gated' rung — pair with "
+        "--barge-in-rung full to actually exercise it",
     )
     args = parser.parse_args()
 

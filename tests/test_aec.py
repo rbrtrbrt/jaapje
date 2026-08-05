@@ -112,8 +112,8 @@ class FakeCanceller:
     """Records each (near, far) frame it's given and echoes ``near`` back.
 
     A real speexdsp.EchoCanceller does real cancellation; this only exists to
-    verify apply_software_aec's framing/delegation, independent of whether
-    the algorithm behind it works.
+    verify apply_software_aec's and StreamingEchoCanceller's framing/
+    delegation, independent of whether the algorithm behind it works.
     """
 
     def __init__(self) -> None:
