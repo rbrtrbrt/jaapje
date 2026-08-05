@@ -88,11 +88,20 @@ async def main_async() -> None:
         help="Run a persistent speexdsp echo canceller in the production "
         "audio callback, using the exact mono chunk about to be played as "
         "the far reference — a second-stage cleanup on top of hardware AEC "
-        "(streaming, unlike scripts/aec_probe.py's offline probe; unproven "
-        "live as of 2026-08-05, see docs/spike-22-aec-plan.md). Only cancels "
-        "echo on mic audio that the barge-in rung would forward anyway, so "
-        "it has no effect under the default 'turn_gated' rung — pair with "
-        "--barge-in-rung full to actually exercise it",
+        "(streaming, unlike scripts/aec_probe.py's offline probe; §0.9 "
+        "measured it live, still fails C1, see docs/spike-22-aec-plan.md). "
+        "Only cancels echo on mic audio that the barge-in rung would "
+        "forward anyway, so it has no effect under the default 'turn_gated' "
+        "rung — pair with --barge-in-rung full to actually exercise it",
+    )
+    parser.add_argument(
+        "--software-aec-filter-length",
+        type=int,
+        default=SOFTWARE_AEC_FILTER_LENGTH,
+        help="speexdsp echo tail length, samples at 16kHz (default 2048 = "
+        "128ms) — needs to cover the room's real echo path (speaker delay + "
+        "reverb tail); too short and the filter can't model the echo no "
+        "matter how well it adapts. Only meaningful with --software-aec",
     )
     args = parser.parse_args()
 
@@ -113,7 +122,11 @@ async def main_async() -> None:
         canceller = cast(
             SoftwareEchoCanceller,
             SpeexEchoCanceller.create(
-                SOFTWARE_AEC_FRAME_SIZE, SOFTWARE_AEC_FILTER_LENGTH, PLAYBACK_HARDWARE_RATE, 1, 1
+                SOFTWARE_AEC_FRAME_SIZE,
+                args.software_aec_filter_length,
+                PLAYBACK_HARDWARE_RATE,
+                1,
+                1,
             ),
         )
         software_aec = StreamingEchoCanceller(
@@ -121,7 +134,10 @@ async def main_async() -> None:
         )
     hal = AudioHAL(barge_in_policy=barge_in_policy, software_aec=software_aec)
     logger.info("[Jaapje] Barge-in rung: %s", barge_in_policy.rung.value)
-    logger.info("[Jaapje] Software AEC: %s", "enabled" if software_aec else "disabled")
+    logger.info(
+        "[Jaapje] Software AEC: %s",
+        f"enabled (filter_length={args.software_aec_filter_length})" if software_aec else "disabled",
+    )
     personality = PERSONALITY_PATH.read_text(encoding="utf-8")
 
     vad_sensitivity = (
