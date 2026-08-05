@@ -3,7 +3,49 @@
 **Created**: 2026-08-02
 **Context**: Spike #22 in [spike-execution-plan.md](spike-execution-plan.md); hardware
 facts in [xvf3800-notes.md](xvf3800-notes.md)
-**Status**: Plan — not yet started
+**Status**: Phases A–D done 2026-08-05 — **hardware AEC works**. Phase E (barge-in
+integration) not started.
+
+## 0. Results (2026-08-05)
+
+**Root cause: `I2S_DAC_DSP_ENABLE` was set to `1`, which starves the echo
+canceller of its reference.** On this board `1` means "take the far-end
+reference from I2S", and nothing feeds I2S here — so the AEC was cancelling
+against digital silence. The abandoned 2026-08-03 session set it to `1` and
+saved it to flash, which is why every later attempt failed. Setting it to `0`
+routes the USB playback stream to the reference path.
+
+| Measurement | Before | After |
+|---|---|---|
+| Reference at the SHF cores (mux cat 12) | −120.00 dBFS (digital silence) | −9.20 dBFS |
+| Echo margin over noise floor, 30 s playback | +15.40 dB | **−0.23 dB** |
+| §2 C2 (≤ 6 dB) | fail | **pass** |
+| §2 C5 (survives USB re-plug) | — | **pass** |
+
+Residual echo now sits *at* the room noise floor, with audible output confirmed
+by ear (so this is genuine cancellation, not the muted-speaker artefact of §6
+C3). No hardware change was needed — the speaker stays on JST.
+
+**What this changes in the plan below:**
+
+- §3.1's "`SAVE_CONFIGURATION` did not persist" is **withdrawn** — parameters
+  do persist to flash; that observation was confounded by a firmware re-flash.
+  §7 takes branch **D2b**, not D2a.
+- §5 B4's JST hypothesis is **not** what was wrong. §12's "JST bypasses the DSP
+  reference path" risk did not materialise.
+- §6 Phase C was **not needed** to reach C2. `AUDIO_MGR_SYS_DELAY` is untouched
+  at its default of 12.
+- The lost tuning script of §3.1 was recovered from the Pi's shell history —
+  it was Seeed's own `xvf_host.py`, not an `xvf3800_init.py`. The leftover
+  `PP_AGCGAIN 10`, `PP_AGCMAXGAIN 10` and `AEC_ASROUTGAIN 5` it wrote are still
+  in flash and are **untuned relative to a working reference path** — the first
+  thing Phase C should look at.
+
+**Still open**: C1 (zero false self-interrupts) and C3 (barge-in detection) are
+unmeasured, because they need Phase E's integration. C4 (cold boot) is
+untested; only C5 (USB re-plug) was verified. Separately, the ALSA card index
+moved from 2 to 1 across the re-plug — anything hardcoding `hw:2,0` or
+`--input-device 2` is fragile in exactly the way §1.2 forbids.
 
 ## 1. What "done" means, in user terms
 

@@ -5,12 +5,13 @@
 # Does the following (each step skips if already done):
 #   1. Format and mount the 128GB SSD (/dev/sda → ext4 → /mnt/ssd)
 #   2. Flash XVF3800 firmware if mic capture is broken
-#   3. Set and persist XVF3800 ALSA PCM volumes (speaker amp output)
-#   4. Install system packages (portaudio19-dev, python3-dev, libasound2-dev, dfu-util)
-#   5. Install uv (Python package manager)
-#   6. Create .env from .env.example (prompts for GEMINI_API_KEY if missing)
-#   7. Install Python dependencies via uv sync
-#   8. Test audio devices (Respeaker mic array + speaker)
+#   3. Install XVF3800 control plane (udev rule + xvf_host) and apply AEC config
+#   4. Set and persist XVF3800 ALSA PCM volumes (speaker amp output)
+#   5. Install system packages (portaudio19-dev, python3-dev, libasound2-dev, dfu-util)
+#   6. Install uv (Python package manager)
+#   7. Create .env from .env.example (prompts for GEMINI_API_KEY if missing)
+#   8. Install Python dependencies via uv sync
+#   9. Test audio devices (Respeaker mic array + speaker)
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -133,6 +134,67 @@ fi
 rm -f /tmp/_mic_test.wav
 
 ok "=== XVF3800 firmware complete ==="
+
+# ---------------------------------------------------------------------------
+# 2b. XVF3800 DSP control plane + AEC configuration
+# ---------------------------------------------------------------------------
+log "=== Step 2b: XVF3800 AEC configuration ==="
+
+XVF3800_TOOLS="${REPO_DIR}/tools/xvf3800"
+XVF3800_REPO="https://github.com/respeaker/reSpeaker_XVF3800_USB_4MIC_ARRAY.git"
+XVF3800_AEC_CONFIG="${REPO_DIR}/configs/xvf3800-aec.txt"
+
+# Unprivileged access to the USB control interface. Without this the node is
+# root-only, so neither this script's config step nor any apply-on-boot unit
+# can reach the DSP. The user must be in 'plugdev'.
+if [ ! -f /etc/udev/rules.d/99-xvf3800.rules ]; then
+    log "Installing udev rule for XVF3800 control access..."
+    sudo cp "${REPO_DIR}/scripts/99-xvf3800.rules" /etc/udev/rules.d/ \
+        && sudo udevadm control --reload-rules \
+        && sudo udevadm trigger \
+        && ok "udev rule installed" \
+        || warn "Could not install udev rule — xvf_host will need sudo"
+fi
+
+# xvf_host is a vendor binary; fetched rather than committed.
+if [ ! -x "${XVF3800_TOOLS}/xvf_host" ]; then
+    log "Fetching xvf_host control utility..."
+    _xvf_tmp="$(mktemp -d)"
+    if git clone --depth 1 "${XVF3800_REPO}" "${_xvf_tmp}/repo" >/dev/null 2>&1; then
+        mkdir -p "${XVF3800_TOOLS}"
+        cp "${_xvf_tmp}"/repo/host_control/rpi_64bit/* "${XVF3800_TOOLS}/"
+        chmod +x "${XVF3800_TOOLS}/xvf_host"
+        ok "xvf_host installed to tools/xvf3800/"
+    else
+        warn "Could not fetch xvf_host — skipping AEC configuration"
+    fi
+    rm -rf "${_xvf_tmp}"
+fi
+
+# Apply the tuned AEC configuration and save it to the chip's flash.
+#
+# The saved config survives reboots and USB re-plugs, so this is a
+# reproducibility measure rather than a correctness one — EXCEPT after a
+# firmware re-flash, which resets it. Since step 2 above may have just
+# re-flashed, always re-apply here.
+#
+# I2S_DAC_DSP_ENABLE=0 is the critical line: at 1 the DSP takes its echo
+# reference from I2S, which nothing drives on this board, and the AEC
+# cancels against silence. See docs/xvf3800-notes.md.
+if [ -x "${XVF3800_TOOLS}/xvf_host" ]; then
+    if LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" VERSION >/dev/null 2>&1; then
+        LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
+            --execute-command-list "${XVF3800_AEC_CONFIG}" >/dev/null 2>&1 \
+            && LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
+                SAVE_CONFIGURATION 1 >/dev/null 2>&1 \
+            && ok "AEC configuration applied and saved to flash" \
+            || warn "Could not apply AEC configuration"
+    else
+        warn "xvf_host cannot reach the device — check the udev rule, then re-run"
+    fi
+fi
+
+ok "=== XVF3800 AEC configuration complete ==="
 
 # ---------------------------------------------------------------------------
 # 3. Install system packages

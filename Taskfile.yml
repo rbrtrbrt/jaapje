@@ -53,6 +53,11 @@ tasks:
     cmds:
       - uv run python -m jaapje.test_audio
 
+  aec-probe:
+    desc: "Measure XVF3800 echo cancellation (echo-floor | reference-tap | compare-taps)"
+    cmds:
+      - uv run python scripts/aec_probe.py {{.CLI_ARGS}}
+
   test-wake-word:
     desc: Run wake word benchmark (with stub detector by default)
     cmds:

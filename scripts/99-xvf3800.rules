@@ -1,0 +1,10 @@
+# ReSpeaker XVF3800 USB 4-Mic Array — unprivileged control-plane access.
+#
+# xvf_host talks to the DSP over USB vendor control transfers, which need write
+# access to the raw USB device node. Without this rule the node is root-only and
+# every parameter read/write needs sudo — unusable from the jaapje service and
+# from an apply-on-boot unit (spike #22, §7 D2a).
+#
+# Install:  sudo cp scripts/99-xvf3800.rules /etc/udev/rules.d/
+#           sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2886", ATTRS{idProduct}=="001a", MODE="0660", GROUP="plugdev"

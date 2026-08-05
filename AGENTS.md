@@ -19,6 +19,7 @@ task typecheck                                # pyright, strict: src/jaapje + pr
 task test                                     # hermetic pytest suite
 task check                                    # lint + typecheck + pytest + test-audio — run before committing
 task test-audio                               # AudioHAL smoke test: list devices, record 3s, play a tone
+task aec-probe                                # XVF3800 echo-floor measurement (needs the hardware)
 task test-wake-word                           # wake word accuracy/latency benchmark (stub detector by default)
 task record-wake-word -- --label jaapje --speaker <name>
 task record-noise -- --category tv
@@ -49,7 +50,9 @@ Run `task check` (lint + typecheck + pytest + audio smoke test). For wake-word c
 - Mic capture: PyAudio C-thread callback → thread-safe push into an `asyncio.Queue` (bridged via `asyncio.run_coroutine_threadsafe`) → `_audio_sender` task in `agent.py` → `session.send_realtime_input()`.
 - Playback: Gemini `inline_data` (24kHz) → `_play_inline()` in `agent.py` → `downsample_24k_to_16k()` → `apply_gain()` → `hal.enqueue_audio()` → a byte buffer drained by a PyAudio output-stream callback (`_ensure_output_stream`), padding with silence rather than blocking.
 - `AudioConfig` sample rates matter: mic input and hardware playback are both 16kHz; Gemini's native output is 24kHz, hence the downsample step on every response chunk.
-- When input and output device indices are equal, `AudioHAL` switches to a single full-duplex stream (`_start_full_duplex`) instead of two streams. That path also demultiplexes the XVF3800's 2-channel USB input, taking channel 1 (the ASR channel, channel 0 is "conference"), and gates mic capture off while `is_playing()` or `_model_speaking` is true — a software echo-avoidance heuristic, not true AEC (real AEC is expected from the XVF3800 DSP on actual hardware, not implemented here).
+- When input and output device indices are equal, `AudioHAL` switches to a single full-duplex stream (`_start_full_duplex`) instead of two streams. That path also demultiplexes the XVF3800's 2-channel USB input, taking channel 1 (the ASR channel, channel 0 is "conference"), and gates mic capture off while `is_playing()` or `_model_speaking` is true — a software echo-avoidance heuristic, not true AEC.
+
+**Hardware AEC now works on the device** (spike #22, 2026-08-05): residual echo measures at the room noise floor once `I2S_DAC_DSP_ENABLE` is `0`. The fix lives in `configs/xvf3800-aec.txt`, applied and saved to the chip's flash by `setup-pi.sh`. The software gate above has **not** been relaxed yet — that is Phase E of [spike-22-aec-plan.md](docs/spike-22-aec-plan.md), and until it happens barge-in is still unavailable. `src/jaapje/aec.py` + `scripts/aec_probe.py` are the measurement harness; they are diagnostic-only and never run in the voice path.
 
 **Gemini session lifecycle** (`agent.py`):
 
