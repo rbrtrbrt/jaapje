@@ -10,7 +10,13 @@ FULL (§0.1), rung 2 BLANKED at 1500ms (§0.2), and FULL with Gemini's own VAD
 sensitivity tuned down (§0.3) — **all fail C1**: each reduces the
 false-self-interrupt rate but none reaches zero. **Rung 4 (TURN_GATED)
 ships**, unchanged from today's behaviour; barge-in remains unavailable. C3
-remains unmeasured (moot while no rung passes C1).
+remains unmeasured (moot while no rung passes C1). A speexdsp-based
+software-AEC second stage is also built and code-level validated; its own
+offline probe measurement was null, diagnosed (§0.4) as a capture-loop
+timing artifact rather than the approach being ruled out — still untried
+against production's callback-based audio path. **This remains an open
+investigation — no rung tried so far ships barge-in, and untried levers
+remain (§0.3, §0.4).**
 
 ## 0. Results (2026-08-05)
 
@@ -46,16 +52,33 @@ C3). No hardware change was needed — the speaker stays on JST.
   `PP_AGCGAIN 10`, `PP_AGCMAXGAIN 10` and `AEC_ASROUTGAIN 5` it wrote are still
   in flash and are **untuned relative to a working reference path** — the first
   thing Phase C should look at.
+- The ALSA card-index fragility noted below (at the time of writing) is now
+  **fixed**: `setup-pi.sh` (`find_xvf3800_card`), `audio.py`
+  (`find_device_index`/`AudioHAL.find_device`), and `__main__.py`'s
+  `--input-device`/`--output-device` all resolve the XVF3800 by name now, not
+  a hardcoded index.
 
 **Still open — read this before assuming the spike is finished:**
 
-- **C1 and C3 unmeasured.** Both need Phase E's integration. C1 is the gate
-  (§2), so *hardware AEC working is necessary but not sufficient* to ship
-  barge-in.
-- **Phase A is partial.** §4 promised "three repeatable commands"; only A1
-  (`echo-floor`) exists, plus the B3/B4 probes. A2 (false-interrupt counter)
-  and A3 (barge-in success rate) both require the software gate to be relaxed
-  before they measure anything, so they belong with Phase E.
+- **C1 has been measured, for three configurations, and failed all three
+  (§0.1-§0.3) — it is not "unmeasured."** Rung 1 (FULL), rung 2 (BLANKED at
+  1500ms), and FULL with Gemini's own VAD sensitivity tuned down were each
+  tested live with Robert in the room and each produced false self-interrupts
+  confirmed against real transcripts — real, hardware-measured data, not a
+  theoretical gap. C1 is the gate (§2): hardware AEC working is necessary but
+  not sufficient to ship barge-in. **C3 remains genuinely unmeasured**, moot
+  until some configuration passes C1. This is not a closed investigation —
+  untried levers remain open: §0.3's candidate list, §0.4's software-AEC
+  diagnosis, and single-parameter firmware knobs never tried
+  (`PP_DTSENSITIVE`'s near-end speech detector, `PP_ATTNS_MODE`,
+  `PP_FMIN_SPEINDEX` — see `xvf_host --list-commands`).
+- **Phase A is still partial as a *harness*, though A2's measurement now has
+  real data.** §4 promised three repeatable commands; only A1 (`echo-floor`)
+  exists as a script, plus the B3/B4 probes and now `software-aec`. A2
+  (false-interrupt counting) was run live three times against Phase E's
+  rungs (§0.1-§0.3) rather than as a scripted, repeatable command — a real
+  gap in *tooling*, but it no longer means C1 is unmeasured. A3 (barge-in
+  success rate, C3) is still genuinely untouched.
 - **C4 untested.** Only the USB re-plug (C5) was verified. A cold boot was
   never run, and §7 D1 explicitly warns these are different events.
 - **No startup verification.** §7 D2b asks to "verify at startup and log
@@ -67,10 +90,6 @@ C3). No hardware change was needed — the speaker stays on JST.
   reproducing the state that was actually verified — not because they are
   known good. Re-measuring with Seeed's defaults restored is Phase C's first
   job.
-- **The ALSA card index is not stable.** It moved from 2 to 1 across the
-  re-plug. `setup-pi.sh` hardcodes `hw:2,0` and the documented `task start`
-  invocation uses `--input-device 2`; both are fragile in exactly the way §1.2
-  forbids. `aec_probe.py` selects by name instead.
 - **A1 does not use TTS.** §4 asks for "representative TTS"; the probe defaults
   to `recordings/noise/noise_tv_01.wav` because no offline TTS exists in this
   repo. Pass `--source` to use something closer to Jaapje's actual voice.
