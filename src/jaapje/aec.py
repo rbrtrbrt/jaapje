@@ -161,3 +161,46 @@ def apply_software_aec(
         end = start + frame_bytes
         chunks.append(canceller.process(near_pcm[start:end], far_pcm[start:end]))
     return b"".join(chunks)
+
+
+class StreamingEchoCanceller:
+    """Runs near/far PCM through a persistent canceller, one arbitrary-sized
+    chunk at a time.
+
+    ``apply_software_aec`` needs the whole recording up front; a live
+    ``stream_callback`` (``AudioHAL._start_full_duplex``) delivers PCM one
+    small chunk per callback and needs the same ``EchoCanceller`` instance —
+    and any partial-frame remainder — held across calls instead of restarted
+    each time.
+    """
+
+    def __init__(self, canceller: EchoCanceller, *, frame_bytes: int) -> None:
+        self._canceller = canceller
+        self._frame_bytes = frame_bytes
+        self._near_pending = bytearray()
+        self._far_pending = bytearray()
+
+    def process(self, near_chunk: bytes, far_chunk: bytes) -> bytes:
+        """Cancel echo from one chunk.
+
+        Returns cleaned PCM for however many whole frames are now available
+        (zero or more); any trailing partial frame is buffered for the next
+        call rather than dropped.
+        """
+        if len(near_chunk) != len(far_chunk):
+            raise ValueError(
+                f"near_chunk ({len(near_chunk)} bytes) and far_chunk ({len(far_chunk)} bytes) "
+                "must be the same length"
+            )
+        self._near_pending.extend(near_chunk)
+        self._far_pending.extend(far_chunk)
+
+        frame_bytes = self._frame_bytes
+        out = bytearray()
+        while len(self._near_pending) >= frame_bytes:
+            near_frame = bytes(self._near_pending[:frame_bytes])
+            far_frame = bytes(self._far_pending[:frame_bytes])
+            del self._near_pending[:frame_bytes]
+            del self._far_pending[:frame_bytes]
+            out.extend(self._canceller.process(near_frame, far_frame))
+        return bytes(out)

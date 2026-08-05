@@ -7,12 +7,16 @@ import os
 import signal
 import sys
 from pathlib import Path
+from typing import cast
 
 from dotenv import load_dotenv
 from google.genai import types
+from speexdsp import EchoCanceller as SpeexEchoCanceller
 
+from .aec import EchoCanceller as SoftwareEchoCanceller
+from .aec import StreamingEchoCanceller
 from .agent import JaapjeAgent, VadConfig
-from .audio import AudioHAL
+from .audio import PLAYBACK_HARDWARE_RATE, SAMPLE_WIDTH, AudioHAL
 from .barge_in import BargeInPolicy, BargeInRung
 from .tools import create_registry
 
@@ -20,6 +24,11 @@ logger = logging.getLogger("jaapje")
 
 ENV_PATH = Path(__file__).parent.parent.parent / ".env"
 PERSONALITY_PATH = Path(__file__).parent.parent.parent / "personality.txt"
+
+SOFTWARE_AEC_FRAME_SIZE = 256
+"""speexdsp frame size, samples — matches scripts/aec_probe.py's default."""
+SOFTWARE_AEC_FILTER_LENGTH = 2048
+"""speexdsp echo tail length, samples — matches scripts/aec_probe.py's default."""
 
 
 def resolve_device(hal: AudioHAL, value: str) -> int:
@@ -73,6 +82,15 @@ async def main_async() -> None:
         help="ms of speech-like audio Gemini's VAD requires before committing "
         "to start-of-speech",
     )
+    parser.add_argument(
+        "--software-aec",
+        action="store_true",
+        help="Run a persistent speexdsp echo canceller in the production "
+        "audio callback, using the exact mono chunk about to be played as "
+        "the far reference — a second-stage cleanup on top of hardware AEC "
+        "(streaming, unlike scripts/aec_probe.py's offline probe; unproven "
+        "live as of 2026-08-05, see docs/spike-22-aec-plan.md)",
+    )
     args = parser.parse_args()
 
     level = logging.DEBUG if os.getenv("JAAPJE_DEBUG") else logging.INFO
@@ -87,8 +105,20 @@ async def main_async() -> None:
         rung=BargeInRung(args.barge_in_rung),
         blanking_window_seconds=args.blanking_window_ms / 1000.0,
     )
-    hal = AudioHAL(barge_in_policy=barge_in_policy)
+    software_aec = None
+    if args.software_aec:
+        canceller = cast(
+            SoftwareEchoCanceller,
+            SpeexEchoCanceller.create(
+                SOFTWARE_AEC_FRAME_SIZE, SOFTWARE_AEC_FILTER_LENGTH, PLAYBACK_HARDWARE_RATE, 1, 1
+            ),
+        )
+        software_aec = StreamingEchoCanceller(
+            canceller, frame_bytes=SOFTWARE_AEC_FRAME_SIZE * SAMPLE_WIDTH
+        )
+    hal = AudioHAL(barge_in_policy=barge_in_policy, software_aec=software_aec)
     logger.info("[Jaapje] Barge-in rung: %s", barge_in_policy.rung.value)
+    logger.info("[Jaapje] Software AEC: %s", "enabled" if software_aec else "disabled")
     personality = PERSONALITY_PATH.read_text(encoding="utf-8")
 
     vad_sensitivity = (

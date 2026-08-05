@@ -8,6 +8,7 @@ from typing import Any
 
 import pyaudio
 
+from .aec import StreamingEchoCanceller
 from .barge_in import BargeInPolicy, BargeInRung
 
 CHANNELS = 1
@@ -137,12 +138,16 @@ class AudioHAL:
         self,
         config: AudioConfig | None = None,
         barge_in_policy: BargeInPolicy | None = None,
+        software_aec: StreamingEchoCanceller | None = None,
     ) -> None:
         self.config = config or AudioConfig()
         # TURN_GATED (today's behaviour) is the default so that constructing an
         # AudioHAL without an explicit policy can never silently start allowing
         # self-interrupts — see spike-22-aec-plan.md §1.3.
         self.barge_in_policy = barge_in_policy or BargeInPolicy(rung=BargeInRung.TURN_GATED)
+        # None (the default) leaves the full-duplex callback's forwarded mic
+        # audio untouched — software AEC is opt-in via --software-aec.
+        self.software_aec = software_aec
         self._pa: pyaudio.PyAudio | None = None
         self._input_stream: pyaudio.Stream | None = None
         self._output_stream: pyaudio.Stream | None = None
@@ -370,6 +375,7 @@ class AudioHAL:
             cfg.frames_per_buffer * cfg.sample_width * cfg.xvf3800_hardware_channels
         )
         silence = b"\x00" * hardware_chunk_size
+        mono_silence = b"\x00" * mono_chunk_size
 
         def _callback(
             in_data: bytes | None,
@@ -377,9 +383,24 @@ class AudioHAL:
             _time_info: Mapping[str, float],
             _status: int,
         ) -> tuple[bytes | None, int]:
+            playing, seconds_since_playback_start = self._playback_state()
+
+            # Output: queued data is mono; hardware stream is stereo. Read here
+            # (rather than at return time) because software AEC's "far"
+            # reference is this exact mono chunk — the PCM about to hit the
+            # speaker this callback, before mono_to_stereo.
+            with self._play_buffer_lock:
+                if len(self._play_buffer) >= mono_chunk_size:
+                    mono: bytes | None = bytes(self._play_buffer[:mono_chunk_size])
+                    del self._play_buffer[:mono_chunk_size]
+                elif len(self._play_buffer) > 0:
+                    mono = bytes(self._play_buffer) + mono_silence[len(self._play_buffer) :]
+                    self._play_buffer.clear()
+                else:
+                    mono = None
+
             # The XVF3800 USB firmware exposes two processed input channels:
             # channel 0 = conference, channel 1 = ASR. Gemini should receive ASR.
-            playing, seconds_since_playback_start = self._playback_state()
             if (
                 in_data
                 and self._input_callback
@@ -389,25 +410,15 @@ class AudioHAL:
                     seconds_since_playback_start=seconds_since_playback_start,
                 )
             ):
-                self._input_callback(
-                    select_pcm_channel(
-                        in_data, channel_index=1, channels=cfg.xvf3800_hardware_channels
-                    )
+                near = select_pcm_channel(
+                    in_data, channel_index=1, channels=cfg.xvf3800_hardware_channels
                 )
+                if self.software_aec is not None:
+                    near = self.software_aec.process(near, mono if mono is not None else mono_silence)
+                self._input_callback(near)
 
-            # Output: queued data is mono; hardware stream is stereo.
-            with self._play_buffer_lock:
-                if len(self._play_buffer) >= mono_chunk_size:
-                    data = bytes(self._play_buffer[:mono_chunk_size])
-                    del self._play_buffer[:mono_chunk_size]
-                    return (mono_to_stereo(data), pyaudio.paContinue)
-
-                if len(self._play_buffer) > 0:
-                    mono_silence = b"\x00" * mono_chunk_size
-                    padded_mono = bytes(self._play_buffer) + mono_silence[len(self._play_buffer) :]
-                    self._play_buffer.clear()
-                    return (mono_to_stereo(padded_mono), pyaudio.paContinue)
-
+            if mono is not None:
+                return (mono_to_stereo(mono), pyaudio.paContinue)
             return (silence, pyaudio.paContinue)
 
         self._output_stream = pa.open(

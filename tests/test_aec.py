@@ -18,6 +18,7 @@ from jaapje.aec import (
     EchoFloorReport,
     EchoVerdict,
     OutputCheck,
+    StreamingEchoCanceller,
     apply_software_aec,
     classify_echo_floor,
     measure_echo_floor,
@@ -181,3 +182,99 @@ class TestConvergenceIsNotFailure:
     def test_a_steady_echo_is_not_convergence(self) -> None:
         report = self.make_report((-12.0, -12.0, -13.0, -12.0, -12.0, -13.0, -12.0))
         assert report.looks_like_convergence is False
+
+
+class TestStreamingEchoCanceller:
+    """The production wrapper around a persistent EchoCanceller.
+
+    ``apply_software_aec`` needs the whole near/far recording up front, but
+    ``AudioHAL._start_full_duplex``'s PyAudio callback delivers near/far PCM
+    one small, fixed-size-but-arbitrary chunk at a time and must hold a
+    single canceller instance (and any partial-frame remainder) across many
+    calls. See docs/spike-22-aec-plan.md, "Where this session left off."
+    """
+
+    def test_a_chunk_smaller_than_one_frame_is_buffered_not_processed(self) -> None:
+        canceller = FakeCanceller()
+        streaming = StreamingEchoCanceller(canceller, frame_bytes=8)
+        near = square_wave(100, samples=2)  # 4 bytes
+        far = square_wave(200, samples=2)
+
+        out = streaming.process(near, far)
+
+        assert canceller.calls == []
+        assert out == b""
+
+    def test_a_second_chunk_completing_a_frame_processes_the_buffered_remainder(
+        self,
+    ) -> None:
+        canceller = FakeCanceller()
+        streaming = StreamingEchoCanceller(canceller, frame_bytes=8)
+        near1, far1 = square_wave(100, samples=2), square_wave(200, samples=2)
+        near2, far2 = square_wave(150, samples=2), square_wave(250, samples=2)
+        streaming.process(near1, far1)
+
+        out = streaming.process(near2, far2)
+
+        assert len(canceller.calls) == 1
+        assert canceller.calls[0] == (near1 + near2, far1 + far2)
+        assert out == near1 + near2  # FakeCanceller echoes near verbatim
+
+    def test_multiple_whole_frames_in_one_chunk_are_all_processed(self) -> None:
+        canceller = FakeCanceller()
+        streaming = StreamingEchoCanceller(canceller, frame_bytes=8)
+        near = square_wave(100, samples=8)  # 16 bytes = 2 frames
+        far = square_wave(200, samples=8)
+
+        out = streaming.process(near, far)
+
+        assert len(canceller.calls) == 2
+        assert out == near
+
+    def test_a_leftover_partial_frame_stays_buffered_for_the_next_call(self) -> None:
+        canceller = FakeCanceller()
+        streaming = StreamingEchoCanceller(canceller, frame_bytes=8)
+        near = square_wave(100, samples=10)  # 20 bytes = 2 frames + 4 leftover
+        far = square_wave(200, samples=10)
+
+        out = streaming.process(near, far)
+
+        assert len(canceller.calls) == 2
+        assert out == near[:16]  # the trailing 4 bytes are buffered, not lost
+
+        near2, far2 = square_wave(300, samples=2), square_wave(400, samples=2)
+        out2 = streaming.process(near2, far2)
+
+        assert len(canceller.calls) == 3
+        assert canceller.calls[2] == (near[16:] + near2, far[16:] + far2)
+        assert out2 == near[16:] + near2
+
+    def test_near_and_far_chunks_must_be_the_same_length(self) -> None:
+        canceller = FakeCanceller()
+        streaming = StreamingEchoCanceller(canceller, frame_bytes=8)
+        near = square_wave(100, samples=4)
+        far = square_wave(200, samples=2)
+        with pytest.raises(ValueError):
+            streaming.process(near, far)
+
+    def test_arbitrary_chunking_matches_the_batch_result(self) -> None:
+        """Feeding the same near/far PCM through many small, odd-sized
+        streaming calls must land on the same frame boundaries — and so the
+        same result — as running it through ``apply_software_aec`` once."""
+        canceller_batch = FakeCanceller()
+        canceller_stream = FakeCanceller()
+        near = square_wave(321, samples=40)  # 80 bytes = 5 frames of 16
+        far = square_wave(654, samples=40)
+
+        batch_out = apply_software_aec(near, far, canceller_batch, frame_bytes=16)
+
+        streaming = StreamingEchoCanceller(canceller_stream, frame_bytes=16)
+        stream_out = bytearray()
+        chunk = 6  # deliberately does not divide the frame size
+        for start in range(0, len(near), chunk):
+            stream_out += streaming.process(
+                near[start : start + chunk], far[start : start + chunk]
+            )
+
+        assert bytes(stream_out) == batch_out
+        assert canceller_stream.calls == canceller_batch.calls
