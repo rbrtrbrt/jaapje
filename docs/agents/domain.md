@@ -14,10 +14,18 @@ Single-context repo, with the domain doc folded into `AGENTS.md` rather than kep
 ```
 /
 ├── AGENTS.md      ← domain glossary + architecture (no separate CONTEXT.md)
+├── configs/       ← device/model configuration applied by scripts/setup-pi.sh
 ├── docs/adr/      ← architectural decision records
 ├── providers/nrc/ ← standalone NRC Provider Binding: docs, module, tests
-└── src/
+├── scripts/       ← provisioning and hardware-diagnostic entry points
+├── src/
+└── tests/         ← hermetic unit tests for src/jaapje
 ```
+
+Note the two kinds of "test" in this repo: `tests/` holds hermetic pytest unit
+tests, while `src/jaapje/test_*.py` are argparse-driven interactive harnesses
+that talk to real hardware. `providers/nrc/tests/` holds that binding's own
+contract tests.
 
 ## Use AGENTS.md's vocabulary
 

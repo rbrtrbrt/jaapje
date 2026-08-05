@@ -88,10 +88,16 @@ control commands**, not firmware rebuilds.
     `control_ret_t error 65, SERVICER_WRONG_COMMAND_ID`, yielding only ~34
     parameters. Treat its output as a fragment, not a full dump, and read the
     parameters you care about individually.
-  - `xvf_host --execute-command-list <file>.txt` — replay a saved sequence
-    of commands, i.e. a scriptable way to apply/restore a full tuned
-    configuration without touching firmware. *(high confidence, verbatim
-    match to primary docs)*
+  - `xvf_host --execute-command-list <file>.txt` — replay a saved sequence of
+    commands. ⚠️ **Do not use it for a list of this length.** Two measured
+    limitations: it **rejects comment lines** (`Command # does not exist`), and
+    it **overruns the device's control queue** part-way through — reproducibly
+    at around the twelfth write, failing with `control_ret_t error 68,
+    SERVICER_QUEUE_FULL` and aborting, which leaves the DSP half-configured.
+    `setup-pi.sh` therefore applies `configs/xvf3800-aec.txt` one command at a
+    time with a short pause, which also lets that file carry comments and lets
+    a failure name the command that failed. `xvf_host` does exit non-zero (68)
+    on the error, so it is at least detectable.
 - **Direct-from-Python alternative (USB only):** the USB device can also be
   driven straight from Python via `pyusb` vendor control transfers
   (`usb.core.Device.ctrl_transfer` with `CTRL_TYPE_VENDOR` /
@@ -121,6 +127,33 @@ correctness one.
 
 ⚠️ **A firmware re-flash resets saved configuration.** Re-apply the command
 list after any `dfu-util` run.
+
+### About `configs/xvf3800-aec.txt`
+
+`--execute-command-list` **rejects comment lines** (`Command # does not exist`),
+so the file is bare commands and its documentation lives here.
+
+Its purpose is to reproduce *exactly the device state under which C2 was
+measured* — not to express an idealised configuration. That distinction
+matters, because the state includes parameters nobody has vetted:
+
+- **The fix**: `I2S_DAC_DSP_ENABLE 0`. Everything else is context.
+- **Asserted defaults**: `AUDIO_MGR_SYS_DELAY 12`, `REF_GAIN 8.0`,
+  `MIC_GAIN 90`, `SHF_BYPASS 0`, `PP_ECHOONOFF 1`, `PP_DTSENSITIVE 0`, and both
+  output muxes. These were already at these values and were *not* tuned; they
+  are pinned so a re-flashed or replacement board lands in the same state.
+  `AUDIO_MGR_OP_R 7 3` in particular must not be left at the category-0
+  silence Seeed's table calls the right-channel default, or the app loses its
+  ASR feed.
+- ⚠️ **Unvetted leftovers**: `PP_AGCONOFF 1`, `PP_AGCMAXGAIN 10.0`,
+  `PP_AGCGAIN 10.0`, `AEC_ASROUTGAIN 5.0`. These were written by the abandoned
+  2026-08-03 session while chasing output volume, and they were live during the
+  passing C2 measurement. They are included **because omitting them would make
+  the file reproduce a state that was never measured** — not because they are
+  known good. Seeed's defaults are `64.0` / `2.0` / `1.0`. Re-measuring with
+  those restored is the first job of spike #22 §6 Phase C; `AEC_ASROUTGAIN`
+  needs care, since lowering it makes the ASR feed quieter and may affect
+  recognition.
 
 ---
 

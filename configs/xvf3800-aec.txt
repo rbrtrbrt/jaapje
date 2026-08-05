@@ -1,10 +1,43 @@
+# XVF3800 AEC configuration — spike #22, verified 2026-08-05 on firmware 2.0.9.
+#
+# Applied line-by-line by scripts/setup-pi.sh, NOT via `xvf_host
+# --execute-command-list`: batch mode overruns the device's control queue
+# part-way through a list this long (SERVICER_QUEUE_FULL, reproducible at
+# roughly the twelfth write) and aborts. Paced application also means comments
+# like this one are possible, which batch mode rejects.
+#
+# This file reproduces the exact device state under which C2 was measured
+# (residual echo at the room noise floor), not an idealised configuration.
+# See docs/xvf3800-notes.md for why that distinction matters.
+
+# --- The fix. Everything else below is context. ------------------------------
+# At 1, the DSP takes its far-end echo reference from I2S. Nothing drives I2S
+# on this board, so the echo canceller cancels against digital silence. This
+# single line is why hardware AEC never worked before 2026-08-05.
 I2S_DAC_DSP_ENABLE 0
+
+# --- Asserted defaults: already correct, pinned so a re-flashed or -----------
+# --- replacement board lands in the same state. Not tuned. -------------------
 AUDIO_MGR_FAR_END_DSP_ENABLE 1
-AUDIO_MGR_OP_L 8 0
-AUDIO_MGR_OP_R 7 3
-AUDIO_MGR_SYS_DELAY 12
-AUDIO_MGR_REF_GAIN 8.0
-AUDIO_MGR_MIC_GAIN 90
 SHF_BYPASS 0
 PP_ECHOONOFF 1
 PP_DTSENSITIVE 0
+AUDIO_MGR_SYS_DELAY 12
+AUDIO_MGR_REF_GAIN 8.0
+AUDIO_MGR_MIC_GAIN 90
+AUDIO_MGR_OP_L 8 0
+# Must not be left at the category-0 silence Seeed's table calls the
+# right-channel default, or the app loses its ASR feed.
+AUDIO_MGR_OP_R 7 3
+
+# --- Unvetted leftovers from the abandoned 2026-08-03 session. ---------------
+# Written while chasing output volume, and live during the passing C2
+# measurement. Included because omitting them would make this file reproduce a
+# state that was never measured — NOT because they are known good.
+# Seeed's defaults are 64.0 / 2.0 / 1.0. Re-measuring with those restored is
+# the first job of spike #22 §6 Phase C; lowering AEC_ASROUTGAIN makes the ASR
+# feed quieter and may affect recognition, so change it with a measurement.
+PP_AGCONOFF 1
+PP_AGCMAXGAIN 10.0
+PP_AGCGAIN 10.0
+AEC_ASROUTGAIN 5.0

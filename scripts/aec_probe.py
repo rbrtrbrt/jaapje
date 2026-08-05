@@ -6,7 +6,7 @@ cancelled. Judging by ear cannot separate "reference missing" from "reference
 misaligned" from "gain wrong", so this builds the measurement before any tuning
 happens. See ``docs/spike-22-aec-plan.md`` §4.
 
-Two probes:
+Three probes:
 
 ``echo-floor``
     A1. Records the silent room, then records the ASR channel while audio plays.
@@ -19,9 +19,16 @@ Two probes:
     Silence there means the AEC is cancelling against nothing — a routing
     problem no amount of tuning will fix.
 
-Both probes ask whether sound was audible. That question is not optional
+``compare-taps``
+    B4. Walks the whole reference path (categories 4/5/10/12) with mic taps as
+    a methodology control, to locate *where* a missing reference goes missing.
+
+The probes ask whether sound was audible. That question is not optional
 politeness: a muted speaker and a perfect AEC produce identical readings, and
 the earlier spike session lost time to exactly that ambiguity (§6 C3).
+
+§4's A2 (false-interrupt counter) and A3 (barge-in success rate) are NOT here —
+both need the software gate relaxed to mean anything, which is Phase E.
 """
 
 from __future__ import annotations
@@ -33,39 +40,50 @@ import subprocess
 import sys
 import time
 import wave
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pyaudio
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "src"))
-
-from jaapje.aec import (  # noqa: E402
+from jaapje.aec import (
+    CANCELLING_MARGIN_DB,
     EchoVerdict,
     OutputCheck,
     measure_echo_floor,
     rms_dbfs,
 )
-from jaapje.audio import (  # noqa: E402
+from jaapje.audio import (
     XVF3800_HARDWARE_CHANNELS,
     apply_gain,
     mono_to_stereo,
     select_pcm_channel,
 )
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 SAMPLE_RATE = 16000
 FRAMES_PER_BUFFER = 1024
-ASR_CHANNEL = 1
-"""XVF3800 USB capture: channel 0 is the conference mix, channel 1 the ASR feed."""
+
+RIGHT_CHANNEL = 1
+"""The capture channel these probes read.
+
+Normally it carries the ASR feed (``AUDIO_MGR_OP_R 7 3``), but every mux probe
+below re-points it at an internal signal — so it is named for the channel, not
+for what usually flows through it.
+"""
 
 DEFAULT_SOURCE = REPO_ROOT / "recordings" / "noise" / "noise_tv_01.wav"
+"""§4 asks for "representative TTS"; no offline TTS exists in this repo, so this
+stands in — broadband speech-band content, which is what the AEC has to face."""
 
 REFERENCE_TAP_MUX = (12, 0)
 """Amplified far-end reference with system delay — what the SHF cores are handed."""
 
 SILENT_TAP_DBFS = -90.0
 """Above this a capture channel is carrying something; below it, it is dead."""
+
+CLIPPING_DBFS = -3.0
+"""A reference this hot is clipped, and the AEC cannot converge on it (B3-c)."""
 
 
 # ── device access ────────────────────────────────────────────────────────────
@@ -171,6 +189,28 @@ def read_mux(binary: Path, command: str) -> tuple[int, int]:
     return category, int(fields[-1])
 
 
+@contextlib.contextmanager
+def borrowed_right_channel(binary: Path) -> Iterator[Callable[[int, int], None]]:
+    """Re-point the right output channel at internal signals, then put it back.
+
+    The app reads its ASR feed off this channel, so leaving it re-routed breaks
+    speech recognition until the next power cycle. Yields a function that
+    selects a (category, source) pair; the baseline is restored on the way out
+    whether or not the body succeeded.
+    """
+    baseline = read_mux(binary, "AUDIO_MGR_OP_R")
+    print(f"Baseline AUDIO_MGR_OP_R = {baseline[0]} {baseline[1]} (restored afterwards)")
+
+    def select(category: int, source: int) -> None:
+        xvf_host(binary, "AUDIO_MGR_OP_R", str(category), str(source))
+
+    try:
+        yield select
+    finally:
+        select(*baseline)
+        print("Restored AUDIO_MGR_OP_R.")
+
+
 # ── the operator's ear ───────────────────────────────────────────────────────
 
 
@@ -213,11 +253,11 @@ def cmd_echo_floor(args: argparse.Namespace) -> int:
 
         with duplex_stream(pa, device) as stream:
             print(f"\nRecording {args.quiet_seconds:.0f}s of room silence — please stay quiet...")
-            noise_pcm = capture(stream, args.quiet_seconds, ASR_CHANNEL)
+            noise_pcm = capture(stream, args.quiet_seconds, RIGHT_CHANNEL)
 
             print(f"Playing {args.play_seconds:.0f}s of audio, recording the ASR channel...")
             echo_pcm = play_and_capture(
-                stream, source, args.play_seconds, ASR_CHANNEL, args.gain
+                stream, source, args.play_seconds, RIGHT_CHANNEL, args.gain
             )
     finally:
         pa.terminate()
@@ -244,24 +284,18 @@ def cmd_echo_floor(args: argparse.Namespace) -> int:
 def cmd_reference_tap(args: argparse.Namespace) -> int:
     """B3 — is the echo canceller receiving a reference signal at all?"""
     source = load_source(args.source)
-    binary = args.xvf_host
-
-    baseline = read_mux(binary, "AUDIO_MGR_OP_R")
-    print(f"Baseline AUDIO_MGR_OP_R = {baseline[0]} {baseline[1]} (restored afterwards)")
-
     pa = pyaudio.PyAudio()
     try:
         device = args.device_index if args.device_index is not None else find_device(pa, args.device)
-        xvf_host(binary, "AUDIO_MGR_OP_R", str(REFERENCE_TAP_MUX[0]), str(REFERENCE_TAP_MUX[1]))
-        print("Routed the AEC's own reference (category 12) to the right capture channel.")
-        try:
+        with borrowed_right_channel(args.xvf_host) as select_mux:
+            select_mux(*REFERENCE_TAP_MUX)
+            print("Routed the AEC's own reference (category 12) to the right capture channel.")
             with duplex_stream(pa, device) as stream:
                 print(f"Playing {args.play_seconds:.0f}s while recording that channel...")
-                tap_pcm = play_and_capture(stream, source, args.play_seconds, 1, args.gain)
-                quiet_pcm = capture(stream, 2.0, 1)
-        finally:
-            xvf_host(binary, "AUDIO_MGR_OP_R", str(baseline[0]), str(baseline[1]))
-            print("Restored AUDIO_MGR_OP_R.")
+                tap_pcm = play_and_capture(
+                    stream, source, args.play_seconds, RIGHT_CHANNEL, args.gain
+                )
+                quiet_pcm = capture(stream, 2.0, RIGHT_CHANNEL)
     finally:
         pa.terminate()
 
@@ -273,15 +307,14 @@ def cmd_reference_tap(args: argparse.Namespace) -> int:
     print(f"  same channel (silent)      {quiet_level:7.2f} dBFS")
     print(f"  difference                 {margin:7.2f} dB")
 
-    check = ask_output_check(args.assume_output)
-    if check is OutputCheck.NOT_AUDIBLE:
+    if ask_output_check(args.assume_output) is OutputCheck.NOT_AUDIBLE:
         print("\n  Nothing was audible — fix the output path before reading this result.")
         return 1
-    if margin < 6.0:
+    if margin < CANCELLING_MARGIN_DB:
         print("\n  B3-b: SILENT. The AEC is cancelling against nothing.")
         print("  This is a routing/wiring problem — go to §5 B4 (the JST question).")
         return 1
-    if tap_level > -3.0:
+    if tap_level > CLIPPING_DBFS:
         print("\n  B3-c: CLIPPED. Reference present but unusable; reduce playback gain.")
         return 1
     print("\n  B3-a: reference is arriving. Remaining echo is a tuning problem — §6 Phase C.")
@@ -305,24 +338,21 @@ reference path, and nothing else in the survey means anything.
 
 def cmd_compare_taps(args: argparse.Namespace) -> int:
     source = load_source(args.source)
-    binary = args.xvf_host
-    baseline = read_mux(binary, "AUDIO_MGR_OP_R")
-    print(f"Baseline AUDIO_MGR_OP_R = {baseline[0]} {baseline[1]}\n")
-
     levels: dict[tuple[int, int], float] = {}
     pa = pyaudio.PyAudio()
     try:
         device = args.device_index if args.device_index is not None else find_device(pa, args.device)
-        try:
-            for (category, src), label in TAP_SURVEY:
-                xvf_host(binary, "AUDIO_MGR_OP_R", str(category), str(src))
+        with borrowed_right_channel(args.xvf_host) as select_mux:
+            print()
+            for route, label in TAP_SURVEY:
+                select_mux(*route)
                 with duplex_stream(pa, device) as stream:
-                    pcm = play_and_capture(stream, source, args.play_seconds, 1, args.gain)
-                levels[(category, src)] = rms_dbfs(pcm)
-                print(f"  cat {category:>2} src {src}  {levels[(category, src)]:7.2f} dBFS  {label}")
-        finally:
-            xvf_host(binary, "AUDIO_MGR_OP_R", str(baseline[0]), str(baseline[1]))
-            print("\nRestored AUDIO_MGR_OP_R.")
+                    pcm = play_and_capture(
+                        stream, source, args.play_seconds, RIGHT_CHANNEL, args.gain
+                    )
+                levels[route] = rms_dbfs(pcm)
+                print(f"  cat {route[0]:>2} src {route[1]}  {levels[route]:7.2f} dBFS  {label}")
+            print()
     finally:
         pa.terminate()
 
@@ -364,7 +394,7 @@ def main() -> int:
         default=Path(os.environ.get("XVF_HOST", "tools/xvf3800/xvf_host")),
     )
 
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0], parents=[common])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     echo = sub.add_parser(
         "echo-floor",

@@ -3,8 +3,9 @@
 **Created**: 2026-08-02
 **Context**: Spike #22 in [spike-execution-plan.md](spike-execution-plan.md); hardware
 facts in [xvf3800-notes.md](xvf3800-notes.md)
-**Status**: Phases A–D done 2026-08-05 — **hardware AEC works**. Phase E (barge-in
-integration) not started.
+**Status**: 2026-08-05 — **hardware AEC works** (C2 and C5 pass). Phase A is
+partial: only A1 was built. Phase C was not needed. Phase E not started, so
+barge-in remains unavailable and C1/C3 are unmeasured.
 
 ## 0. Results (2026-08-05)
 
@@ -41,11 +42,33 @@ C3). No hardware change was needed — the speaker stays on JST.
   in flash and are **untuned relative to a working reference path** — the first
   thing Phase C should look at.
 
-**Still open**: C1 (zero false self-interrupts) and C3 (barge-in detection) are
-unmeasured, because they need Phase E's integration. C4 (cold boot) is
-untested; only C5 (USB re-plug) was verified. Separately, the ALSA card index
-moved from 2 to 1 across the re-plug — anything hardcoding `hw:2,0` or
-`--input-device 2` is fragile in exactly the way §1.2 forbids.
+**Still open — read this before assuming the spike is finished:**
+
+- **C1 and C3 unmeasured.** Both need Phase E's integration. C1 is the gate
+  (§2), so *hardware AEC working is necessary but not sufficient* to ship
+  barge-in.
+- **Phase A is partial.** §4 promised "three repeatable commands"; only A1
+  (`echo-floor`) exists, plus the B3/B4 probes. A2 (false-interrupt counter)
+  and A3 (barge-in success rate) both require the software gate to be relaxed
+  before they measure anything, so they belong with Phase E.
+- **C4 untested.** Only the USB re-plug (C5) was verified. A cold boot was
+  never run, and §7 D1 explicitly warns these are different events.
+- **No startup verification.** §7 D2b asks to "verify at startup and log
+  loudly if the config didn't take". Nothing in `src/jaapje/` reads DSP config;
+  `setup-pi.sh` applies it at provisioning time only.
+- **The AGC leftovers are still in flash and untuned.** `PP_AGCGAIN 10`,
+  `PP_AGCMAXGAIN 10`, `AEC_ASROUTGAIN 5` were live during the passing
+  measurement, so `configs/xvf3800-aec.txt` pins them to keep the file
+  reproducing the state that was actually verified — not because they are
+  known good. Re-measuring with Seeed's defaults restored is Phase C's first
+  job.
+- **The ALSA card index is not stable.** It moved from 2 to 1 across the
+  re-plug. `setup-pi.sh` hardcodes `hw:2,0` and the documented `task start`
+  invocation uses `--input-device 2`; both are fragile in exactly the way §1.2
+  forbids. `aec_probe.py` selects by name instead.
+- **A1 does not use TTS.** §4 asks for "representative TTS"; the probe defaults
+  to `recordings/noise/noise_tv_01.wav` because no offline TTS exists in this
+  repo. Pass `--source` to use something closer to Jaapje's actual voice.
 
 ## 1. What "done" means, in user terms
 

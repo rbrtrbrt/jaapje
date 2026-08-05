@@ -3,15 +3,16 @@
 # setup-pi.sh — Idempotent setup script for Jaapje on Raspberry Pi
 # ---------------------------------------------------------------------------
 # Does the following (each step skips if already done):
-#   1. Format and mount the 128GB SSD (/dev/sda → ext4 → /mnt/ssd)
-#   2. Flash XVF3800 firmware if mic capture is broken
-#   3. Install XVF3800 control plane (udev rule + xvf_host) and apply AEC config
-#   4. Set and persist XVF3800 ALSA PCM volumes (speaker amp output)
-#   5. Install system packages (portaudio19-dev, python3-dev, libasound2-dev, dfu-util)
-#   6. Install uv (Python package manager)
-#   7. Create .env from .env.example (prompts for GEMINI_API_KEY if missing)
-#   8. Install Python dependencies via uv sync
-#   9. Test audio devices (Respeaker mic array + speaker)
+#   1.  Format and mount the 128GB SSD (/dev/sda → ext4 → /mnt/ssd)
+#   2.  Flash XVF3800 firmware if mic capture is broken, then set and persist
+#       its ALSA PCM volumes (speaker amp output)
+#   2b. Install the XVF3800 control plane (udev rule + xvf_host) and apply the
+#       AEC configuration — must follow 2, since a re-flash resets it
+#   3.  Install system packages (portaudio19-dev, python3-dev, libasound2-dev, dfu-util)
+#   4.  Install uv (Python package manager)
+#   5.  Create .env from .env.example (prompts for GEMINI_API_KEY if missing)
+#   6.  Install Python dependencies via uv sync
+#   7.  Test audio devices (Respeaker mic array + speaker)
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -183,12 +184,45 @@ fi
 # cancels against silence. See docs/xvf3800-notes.md.
 if [ -x "${XVF3800_TOOLS}/xvf_host" ]; then
     if LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" VERSION >/dev/null 2>&1; then
-        LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
-            --execute-command-list "${XVF3800_AEC_CONFIG}" >/dev/null 2>&1 \
-            && LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
+        # Applied one command at a time rather than via --execute-command-list.
+        # That batch mode overruns the device's control queue part-way through
+        # a list this long (SERVICER_QUEUE_FULL, reproducible at ~12 writes) and
+        # aborts, which would leave the DSP half-configured and unsaved.
+        # Pacing the writes also lets us name the command that failed, and lets
+        # the config file carry comments.
+        _aec_failed=0
+        while IFS= read -r _cmd || [ -n "${_cmd}" ]; do
+            case "${_cmd}" in ''|\#*) continue ;; esac
+            # shellcheck disable=SC2086 -- each line is a command plus its args
+            if ! LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
+                    ${_cmd} >/dev/null 2>&1; then
+                warn "AEC config command failed: ${_cmd}"
+                _aec_failed=1
+            fi
+            sleep 0.15
+        done < "${XVF3800_AEC_CONFIG}"
+
+        if [ "${_aec_failed}" -eq 0 ]; then
+            LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
                 SAVE_CONFIGURATION 1 >/dev/null 2>&1 \
-            && ok "AEC configuration applied and saved to flash" \
-            || warn "Could not apply AEC configuration"
+                && ok "AEC configuration applied and saved to flash" \
+                || warn "AEC configuration applied but could not be saved to flash"
+        else
+            warn "AEC configuration incomplete — NOT saving to flash"
+            warn "Echo cancellation may not work; see docs/xvf3800-notes.md"
+        fi
+
+        # The one parameter the whole spike turns on: at 1 the DSP takes its
+        # echo reference from I2S, which nothing drives here, and cancels
+        # against silence.
+        _i2s="$(LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
+                 I2S_DAC_DSP_ENABLE 2>/dev/null \
+                 | awk '/^I2S_DAC_DSP_ENABLE/ {print $NF}')"
+        if [ "${_i2s}" = "0" ]; then
+            ok "Verified I2S_DAC_DSP_ENABLE=0 (AEC reference path is live)"
+        else
+            warn "I2S_DAC_DSP_ENABLE is not 0 — hardware AEC will NOT work"
+        fi
     else
         warn "xvf_host cannot reach the device — check the udev rule, then re-run"
     fi

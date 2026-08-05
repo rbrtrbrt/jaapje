@@ -2,8 +2,11 @@
 #
 # xvf_host talks to the DSP over USB vendor control transfers, which need write
 # access to the raw USB device node. Without this rule the node is root-only and
-# every parameter read/write needs sudo — unusable from the jaapje service and
-# from an apply-on-boot unit (spike #22, §7 D2a).
+# every parameter read/write needs sudo, which setup-pi.sh's config step and any
+# future unprivileged tooling cannot do.
+#
+# Parameters persist in the chip's flash, so no apply-on-boot unit is currently
+# needed (spike #22 takes branch D2b, not D2a).
 #
 # Install:  sudo cp scripts/99-xvf3800.rules /etc/udev/rules.d/
 #           sudo udevadm control --reload-rules && sudo udevadm trigger
