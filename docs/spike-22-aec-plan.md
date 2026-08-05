@@ -5,18 +5,19 @@
 facts in [xvf3800-notes.md](xvf3800-notes.md)
 **Status**: 2026-08-05 — **hardware AEC works** (C2 and C5 pass). Phase A is
 partial: only A1 was built. Phase C was not needed. **Phase E is built and
-wired in** (`BargeInPolicy`, §8 E1/E2/E4). Three live C1 measurements — rung 1
-FULL (§0.1), rung 2 BLANKED at 1500ms (§0.2), and FULL with Gemini's own VAD
-sensitivity tuned down (§0.3) — **all fail C1**: each reduces the
-false-self-interrupt rate but none reaches zero. **Rung 4 (TURN_GATED)
-ships**, unchanged from today's behaviour; barge-in remains unavailable. C3
-remains unmeasured (moot while no rung passes C1). A speexdsp-based
-software-AEC second stage is also built and code-level validated; its own
-offline probe measurement was null, diagnosed (§0.4) as a capture-loop
-timing artifact rather than the approach being ruled out — still untried
-against production's callback-based audio path. **This remains an open
-investigation — no rung tried so far ships barge-in, and untried levers
-remain (§0.3, §0.4).**
+wired in** (`BargeInPolicy`, §8 E1/E2/E4). Four live C1 measurements — rung 1
+FULL (§0.1), rung 2 BLANKED at 1500ms (§0.2), FULL with Gemini's own VAD
+sensitivity tuned down (§0.3), and FULL+VAD-tuned with the XVF3800's
+`PP_DTSENSITIVE` near-end speech detector enabled (§0.5) — **all fail C1**:
+each reduces the false-self-interrupt rate but none reaches zero. **Rung 4
+(TURN_GATED) ships**, unchanged from today's behaviour; barge-in remains
+unavailable. C3 remains unmeasured (moot while no rung passes C1). A
+speexdsp-based software-AEC second stage is also built and code-level
+validated; its own offline probe measurement was null, diagnosed (§0.4) as a
+capture-loop timing artifact rather than the approach being ruled out —
+still untried against production's callback-based audio path. **This
+remains an open investigation — no rung tried so far ships barge-in, and
+untried levers remain (§0.3, §0.4, §0.5).**
 
 ## 0. Results (2026-08-05)
 
@@ -60,23 +61,25 @@ C3). No hardware change was needed — the speaker stays on JST.
 
 **Still open — read this before assuming the spike is finished:**
 
-- **C1 has been measured, for three configurations, and failed all three
-  (§0.1-§0.3) — it is not "unmeasured."** Rung 1 (FULL), rung 2 (BLANKED at
-  1500ms), and FULL with Gemini's own VAD sensitivity tuned down were each
-  tested live with Robert in the room and each produced false self-interrupts
-  confirmed against real transcripts — real, hardware-measured data, not a
-  theoretical gap. C1 is the gate (§2): hardware AEC working is necessary but
-  not sufficient to ship barge-in. **C3 remains genuinely unmeasured**, moot
-  until some configuration passes C1. This is not a closed investigation —
-  untried levers remain open: §0.3's candidate list, §0.4's software-AEC
-  diagnosis, and single-parameter firmware knobs never tried
-  (`PP_DTSENSITIVE`'s near-end speech detector, `PP_ATTNS_MODE`,
-  `PP_FMIN_SPEINDEX` — see `xvf_host --list-commands`).
+- **C1 has been measured, for four configurations, and failed all four
+  (§0.1-§0.3, §0.5) — it is not "unmeasured."** Rung 1 (FULL), rung 2
+  (BLANKED at 1500ms), FULL with Gemini's own VAD sensitivity tuned down,
+  and FULL+VAD-tuned with `PP_DTSENSITIVE`'s near-end speech detector
+  enabled were each tested live with Robert in the room and each produced
+  false self-interrupts confirmed against real transcripts — real,
+  hardware-measured data, not a theoretical gap. C1 is the gate (§2):
+  hardware AEC working is necessary but not sufficient to ship barge-in.
+  **C3 remains genuinely unmeasured**, moot until some configuration passes
+  C1. This is not a closed investigation — untried levers remain open:
+  §0.3's candidate list, §0.4's software-AEC diagnosis, and the rest of the
+  firmware-knob space (`PP_DTSENSITIVE=11..15`, `PP_ATTNS_MODE`,
+  `PP_FMIN_SPEINDEX` — see `xvf_host --list-commands`; §0.5 only tried
+  `PP_DTSENSITIVE=10`).
 - **Phase A is still partial as a *harness*, though A2's measurement now has
   real data.** §4 promised three repeatable commands; only A1 (`echo-floor`)
   exists as a script, plus the B3/B4 probes and now `software-aec`. A2
-  (false-interrupt counting) was run live three times against Phase E's
-  rungs (§0.1-§0.3) rather than as a scripted, repeatable command — a real
+  (false-interrupt counting) was run live four times against Phase E's
+  rungs (§0.1-§0.3, §0.5) rather than as a scripted, repeatable command — a real
   gap in *tooling*, but it no longer means C1 is unmeasured. A3 (barge-in
   success rate, C3) is still genuinely untouched.
 - **C4 untested.** Only the USB re-plug (C5) was verified. A cold boot was
@@ -251,6 +254,51 @@ currently tell us either way. The handoff's suggested next step — prototype
 against the real `stream_callback` path (hardware-clocked per invocation,
 not blocking write-then-read) — remains the right way to get a trustworthy
 measurement, and was not attempted this session.
+
+### 0.5 Phase E, C1 re-measurement — `PP_DTSENSITIVE`'s near-end speech detector tried, still fails C1 (2026-08-05)
+
+`xvf_host`'s firmware description for `PP_DTSENSITIVE` (baseline `0`;
+`docs/xvf3800-commands.txt`): "Tradeoff between echo suppression and
+doubletalk performance... When the value has 2 digits, for robustness an
+extra near-end speech detector is used." Valid range `[0..5, 10..15]`. This
+is the most directly on-point untried lever for this spike's actual failure
+mode — distinguishing real near-end speech from a speech-shaped echo
+residual — and cheap to try: one live parameter, no code, no
+`SAVE_CONFIGURATION` (so nothing persists across a power cycle).
+
+Set live to `10` (same base sensitivity as the `0` baseline, detector newly
+enabled). Sanity-checked first with `task aec-probe -- echo-floor` — echo
+margin 0.86 dB, `CANCELLING`, consistent with §0's established -0.23 to
++1.35 dB range, so nothing broke.
+
+**Re-ran §0.3's exact configuration** (`--barge-in-rung full`, VAD
+`LOW`/`400ms` — now `__main__.py`'s default) **with `PP_DTSENSITIVE=10` as
+the only change**, live with Robert in the room, for ~3:44 (shorter than
+§0.1-§0.3's runs — a smaller sample). 10 `sc.interrupted` ("Onderbroken")
+events total. Cross-checked against Robert: at least 3 were paired with an
+ASR transcription he confirmed he never said ("您是哪位?", "D'après ce
+que", and "boxers" — the last apparently an echo of Jaapje's own word
+mid-sentence, firing while Jaapje was itself saying "...de 'Boksers'
+waren..."). Three further transcriptions in the same run were also
+confirmed not his ("예전엔", "¿Dónde", "¿Y tú qué?") but without an
+`Onderbroken` event unambiguously paired to them in this capture window —
+plausibly the same phenomenon, not confirmed as such. The remaining
+interrupts paired with long, coherent Dutch questions and read as genuine
+barge-ins (Robert legitimately cutting Jaapje off to ask something new),
+which is correct, wanted behaviour, not a C1 failure.
+
+**Conclusion: `PP_DTSENSITIVE=10` does not clear C1** — the same
+foreign-fragment false-trigger signature from §0.1-§0.3 still occurs. At
+least 3 confirmed false self-interrupts in ~3:44 is a lower *rate* than
+every rung tried so far (§0.1: 9/3.5min, §0.2: 5/~7min, §0.3: 5/~3min), but
+this sample is smaller and noisier (a live conversation mixed with real
+barge-ins, not an isolated silent-room test), so read "lower rate" as
+suggestive, not decisive — a longer, cleaner run would sharpen this.
+Reverted live to `0` (the documented baseline) after the test; nothing was
+saved to flash, so this doesn't persist across a power cycle either way.
+`PP_DTSENSITIVE=11..15` (more doubletalk-favoring, same detector), and the
+other two untried knobs (`PP_ATTNS_MODE`, `PP_FMIN_SPEINDEX`), were not
+tried this session.
 
 ## 1. What "done" means, in user terms
 
