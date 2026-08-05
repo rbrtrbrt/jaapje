@@ -5,22 +5,27 @@
 facts in [xvf3800-notes.md](xvf3800-notes.md)
 **Status**: 2026-08-05 — **hardware AEC works** (C2 and C5 pass). Phase A is
 partial: only A1 was built. Phase C was not needed. **Phase E is built and
-wired in** (`BargeInPolicy`, §8 E1/E2/E4). Seven live C1 measurements — rung 1
+wired in** (`BargeInPolicy`, §8 E1/E2/E4). Eight live C1 measurements — rung 1
 FULL (§0.1), rung 2 BLANKED at 1500ms (§0.2), FULL with Gemini's own VAD
 sensitivity tuned down (§0.3), that same VAD-tuned FULL with the
 XVF3800's `PP_DTSENSITIVE` near-end speech detector (§0.5), `PP_ATTNS_MODE`
-(§0.7), or `PP_FMIN_SPEINDEX=3000` (§0.8), and FULL with the new streaming
-software-AEC second stage in isolation, no firmware knob (§0.9) — **all fail
-C1** (§0.8 markedly worse than baseline, not just insufficient): each of the
-two firmware knobs in §0.5/§0.7 reduces the false-self-interrupt rate
-somewhat but none reaches zero, `PP_FMIN_SPEINDEX=3000` roughly doubled or
-tripled it instead, and streaming software AEC (§0.9) produced the fewest
-*confirmed* false interrupts of any configuration this session (2, plus 2
-unconfirmed) but still nonzero. **Rung 4 (TURN_GATED) ships**, unchanged from
-today's behaviour; barge-in remains unavailable. C3 remains unmeasured (moot
-while no rung passes C1). **This remains an open investigation — no rung
-tried so far ships barge-in, and untried levers remain (§0.3, combining §0.9
-with a firmware knob).**
+(§0.7), or `PP_FMIN_SPEINDEX=3000` (§0.8), FULL with the new streaming
+software-AEC second stage in isolation, no firmware knob (§0.9), and that
+same software AEC with a 4x longer echo tail (§0.10) — **all fail C1** (§0.8
+markedly worse than baseline, not just insufficient): each of the two
+firmware knobs in §0.5/§0.7 reduces the false-self-interrupt rate somewhat
+but none reaches zero, `PP_FMIN_SPEINDEX=3000` roughly doubled or tripled it
+instead, streaming software AEC at the default filter length (§0.9) produced
+the fewest *confirmed* false interrupts of any configuration this session (2,
+plus 2 unconfirmed) but still nonzero, and lengthening the filter (§0.10)
+made it worse again (5/5 confirmed false) rather than better. **Rung 4
+(TURN_GATED) ships**, unchanged from today's behaviour; barge-in remains
+unavailable. C3 remains unmeasured (moot while no rung passes C1). **This
+remains an open investigation — no rung tried so far ships barge-in, and
+untried levers remain (§0.3, combining §0.9 with a firmware knob, a
+`filter_length` below the 2048 default, the residual-echo-suppression
+preprocessor pairing §0.10 notes the vendored speexdsp binding doesn't
+expose).**
 
 ## 0. Results (2026-08-05)
 
@@ -64,30 +69,34 @@ C3). No hardware change was needed — the speaker stays on JST.
 
 **Still open — read this before assuming the spike is finished:**
 
-- **C1 has been measured, for seven configurations, and failed all seven
-  (§0.1-§0.3, §0.5, §0.7, §0.8, §0.9) — it is not "unmeasured."** Rung 1
-  (FULL), rung 2 (BLANKED at 1500ms), FULL with Gemini's own VAD sensitivity
-  tuned down, that same VAD-tuned FULL with `PP_DTSENSITIVE`'s near-end
-  speech detector, `PP_ATTNS_MODE`, or `PP_FMIN_SPEINDEX=3000`, and FULL with
-  the streaming software-AEC second stage (no firmware knob) were each
-  tested live with Robert in the room and each produced false
-  self-interrupts confirmed against real transcripts (§0.8 markedly more of
-  them, not fewer; §0.9 fewer *confirmed* false interrupts than any prior
-  configuration, but still nonzero) — real, hardware-measured data, not a
-  theoretical gap. C1 is the gate (§2): hardware AEC working is necessary
-  but not sufficient to ship barge-in. **C3 remains genuinely unmeasured**,
-  moot until some configuration passes C1. This is not a closed
-  investigation — untried levers remain open: §0.3's candidate list,
-  combining §0.9's software AEC with a firmware knob (not yet tried
-  together), and the rest of the firmware-knob space (`PP_DTSENSITIVE=11..15`,
+- **C1 has been measured, for eight configurations, and failed all eight
+  (§0.1-§0.3, §0.5, §0.7, §0.8, §0.9, §0.10) — it is not "unmeasured."** Rung
+  1 (FULL), rung 2 (BLANKED at 1500ms), FULL with Gemini's own VAD
+  sensitivity tuned down, that same VAD-tuned FULL with `PP_DTSENSITIVE`'s
+  near-end speech detector, `PP_ATTNS_MODE`, or `PP_FMIN_SPEINDEX=3000`, and
+  FULL with the streaming software-AEC second stage at two different
+  `filter_length` values (no firmware knob) were each tested live with
+  Robert in the room and each produced false self-interrupts confirmed
+  against real transcripts (§0.8 markedly more of them, not fewer; §0.9
+  fewer *confirmed* false interrupts than any prior configuration, but still
+  nonzero; §0.10 — a 4x longer filter — markedly more again, the opposite of
+  the predicted direction) — real, hardware-measured data, not a theoretical
+  gap. C1 is the gate (§2): hardware AEC working is necessary but not
+  sufficient to ship barge-in. **C3 remains genuinely unmeasured**, moot
+  until some configuration passes C1. This is not a closed investigation —
+  untried levers remain open: §0.3's candidate list, combining §0.9's
+  software AEC with a firmware knob (not yet tried together), a
+  `filter_length` below the 2048 default, the residual-echo-suppression
+  preprocessor pairing §0.10 flags as unexposed by the vendored speexdsp
+  binding, and the rest of the firmware-knob space (`PP_DTSENSITIVE=11..15`,
   other `PP_FMIN_SPEINDEX` values, especially below the `1300` baseline —
   see `xvf_host --list-commands`; §0.5/§0.7/§0.8 each tried one value in
   isolation, never combined).
 - **Phase A is still partial as a *harness*, though A2's measurement now has
   real data.** §4 promised three repeatable commands; only A1 (`echo-floor`)
   exists as a script, plus the B3/B4 probes and now `software-aec`. A2
-  (false-interrupt counting) was run live seven times against Phase E's
-  rungs (§0.1-§0.3, §0.5, §0.7, §0.8, §0.9) rather than as a scripted, repeatable command — a real
+  (false-interrupt counting) was run live eight times against Phase E's
+  rungs (§0.1-§0.3, §0.5, §0.7, §0.8, §0.9, §0.10) rather than as a scripted, repeatable command — a real
   gap in *tooling*, but it no longer means C1 is unmeasured. A3 (barge-in
   success rate, C3) is still genuinely untouched.
 - **C4 untested.** Only the USB re-plug (C5) was verified. A cold boot was
@@ -495,6 +504,16 @@ promising signal, not a settled comparison. Untried: combining this with
 first, as the handoff planned); tuning `frame_size`/`filter_length` for the
 live path specifically rather than reusing the offline probe's defaults; a
 longer session to get past the "unconfirmed" gap on events #2/#4.
+
+### 0.10 Phase E, C1 re-measurement — `filter_length=8192` is worse than the 2048 default, not better (2026-08-05)
+
+A `--software-aec-filter-length` CLI override was added (`SOFTWARE_AEC_FILTER_LENGTH`/`SOFTWARE_AEC_FRAME_SIZE` in `__main__.py`, previously hardcoded) so the echo tail length could be swept live without code edits. `filter_length` is speexdsp's standard first tuning lever — the tail needs to cover the room's real echo path (speaker delay + reverb), and the default 2048 samples (128ms) may be short for it. Tried `8192` (512ms, a 4x jump, matching the value the offline probe used in §0.4) as the first sweep point, `--barge-in-rung full --software-aec --software-aec-filter-length 8192`, everything else identical to §0.9 (frame_size 256, no firmware knob, all three knobs at baseline).
+
+Chime-and-confirm protocol followed, extended this run with two new distinct chimes Robert asked for: a "recording started" double-beep played immediately before launching the live process, and a "recording done" descending tone played once it fully exited — so he no longer has to watch the clock or guess when the window is live. ~3:57 total, ~3:27 of active conversation.
+
+**5 `Onderbroken` events fired — Robert confirmed all 5 as false ("none of the 5 were me").** Per his request, the full transcript was shown before the interrupt table this time (rather than isolated snippets), to help him recall each moment. Several odd/foreign transcription fragments occurred near the interrupts ("viejo", "Ego", "Yo salí.", "でかい です。", "Então.") — consistent with this spike's established ASR-hallucinates-on-residual-echo mechanism, but **not independently confirmed** (Robert didn't answer that part of the question) — recorded as unconfirmed, not assumed.
+
+**Conclusion: `filter_length=8192` does not clear C1, and on this session's evidence is a regression relative to the 2048 default, not an improvement** — 5/5 confirmed false here vs. §0.9's 2 confirmed false (of 6 total, 2 genuine, 2 unconfirmed) over a comparable ~4-minute window. This is the opposite of the predicted direction (a longer tail was expected to help, not hurt) and is a single small sample from a different conversation, so it is not proof `filter_length=8192` is categorically worse — but it does mean the free/cheap parameter-sweep lever did not pay off on its first try. A plausible mechanism, not investigated further this session: a longer filter has more coefficients to adapt and typically needs more echo-only (non-double-talk) signal to converge well; this conversation had near-continuous back-and-forth with short turns, which may leave a longer filter less converged, not more, producing more residual rather than less. Reverted to the `2048` default for any further live testing until a real sweep (multiple values, ideally with a longer or quieter-turn-taking session) says otherwise. Not yet tried: a value *below* 2048; the residual-echo-suppression preprocessor pairing (`SpeexPreprocessState` + `SPEEX_PREPROCESS_SET_ECHO_STATE`) that the vendored `speexdsp-python` binding doesn't currently expose at all (see `vendor/speexdsp-python/src/echo_canceller.h`) — plausibly a bigger lever than either tuning knob, but requires extending the C++/SWIG wrapper, not a config change.
 
 ## 1. What "done" means, in user terms
 
