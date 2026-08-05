@@ -226,8 +226,8 @@ a fresh real hardware capture.
 artifact — near/far alignment genuinely drifts within this offline blocking
 capture loop — not evidence that software AEC can't help, and not a bug in
 `apply_software_aec` or the vendored speexdsp integration (both validated
-working here; the uncommitted work from §0's "what's uncommitted" is sound).
-This does not mean software AEC works** — only that this probe cannot
+working here; this session's software-AEC infrastructure is sound and stays
+committed). This does not mean software AEC works** — only that this probe cannot
 currently tell us either way. The handoff's suggested next step — prototype
 against the real `stream_callback` path (hardware-clocked per invocation,
 not blocking write-then-read) — remains the right way to get a trustworthy
