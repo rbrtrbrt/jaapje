@@ -260,6 +260,7 @@ class AudioHAL:
             rate=cfg.input_sample_rate,
             input=True,
             frames_per_buffer=cfg.frames_per_buffer,
+            input_device_index=self._input_device_index,
         )
 
         frames: list[bytes] = []
@@ -284,6 +285,7 @@ class AudioHAL:
             rate=cfg.playback_hardware_rate,
             output=True,
             frames_per_buffer=cfg.frames_per_buffer,
+            output_device_index=self._output_device_index,
         )
 
         stream.write(pcm_data)
