@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import logging
 import traceback
+from dataclasses import dataclass
 from typing import Any
 
 from google import genai
@@ -16,6 +17,14 @@ from .audio import downsample_24k_to_16k as downsample
 from .tools import ToolRegistry, declarations
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class VadConfig:
+    """Gemini's own server-side VAD sensitivity — see spike-22-aec-plan.md §0.3."""
+
+    start_sensitivity: types.StartSensitivity = types.StartSensitivity.START_SENSITIVITY_LOW
+    prefix_padding_ms: int = 400
 
 PERSONALITY_PROMPT = """Je bent Jaapje, een stemassistent voor visueel beperkte gebruikers in Nederland.
 
@@ -38,22 +47,14 @@ class JaapjeAgent:
         api_key: str,
         personality_prompt: str = PERSONALITY_PROMPT,
         model: str = "gemini-3.1-flash-live-preview",
-        vad_start_sensitivity: types.StartSensitivity = types.StartSensitivity.START_SENSITIVITY_LOW,
-        vad_prefix_padding_ms: int = 400,
+        vad_config: VadConfig | None = None,
     ) -> None:
         self.hal = hal
         self.registry = registry
         self.api_key = api_key
         self.personality_prompt = personality_prompt
         self.model = model
-        # Gemini's own server-side VAD, not the XVF3800's DSP — C1's 2026-08-05
-        # measurement found hardware AEC alone insufficient because brief
-        # residual-echo blips still clear Gemini's default VAD threshold and
-        # get committed as "user started speaking". LOW sensitivity + a
-        # padding window requires speech-like audio to persist longer before
-        # that commitment happens, which real words do and echo blips don't.
-        self.vad_start_sensitivity = vad_start_sensitivity
-        self.vad_prefix_padding_ms = vad_prefix_padding_ms
+        self.vad_config = vad_config or VadConfig()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
 
@@ -127,8 +128,8 @@ class JaapjeAgent:
             realtime_input_config=types.RealtimeInputConfig(
                 turn_coverage=types.TurnCoverage.TURN_INCLUDES_ONLY_ACTIVITY,
                 automatic_activity_detection=types.AutomaticActivityDetection(
-                    start_of_speech_sensitivity=self.vad_start_sensitivity,
-                    prefix_padding_ms=self.vad_prefix_padding_ms,
+                    start_of_speech_sensitivity=self.vad_config.start_sensitivity,
+                    prefix_padding_ms=self.vad_config.prefix_padding_ms,
                 ),
             ),
         )

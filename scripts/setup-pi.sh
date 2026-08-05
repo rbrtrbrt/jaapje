@@ -34,6 +34,14 @@ find_xvf3800_card() {
     arecord -l 2>/dev/null | sed -n 's/^card \([0-9]*\): .*XVF3800.*/\1/p' | head -1
 }
 
+# True (and sets XVF3800_CARD) only if the XVF3800 is currently enumerated.
+# Re-resolves on every call rather than caching, since the index isn't
+# stable across a re-plug or a DFU re-flash.
+xvf3800_enumerated() {
+    XVF3800_CARD="$(find_xvf3800_card)"
+    [ -n "${XVF3800_CARD}" ]
+}
+
 # ---------------------------------------------------------------------------
 # Check that we can sudo
 # ---------------------------------------------------------------------------
@@ -95,8 +103,7 @@ XVF3800_FW_FILE="/tmp/xvf3800_firmware.bin"
 XVF3800_VIDPID="2886:001a"
 
 # Check if firmware already flashed (mic captures audio)
-XVF3800_CARD="$(find_xvf3800_card)"
-if [ -n "${XVF3800_CARD}" ] && arecord -D "hw:${XVF3800_CARD},0" -f S16_LE -r 16000 -c 2 -d 1 /tmp/_mic_test.wav 2>/dev/null; then
+if xvf3800_enumerated && arecord -D "hw:${XVF3800_CARD},0" -f S16_LE -r 16000 -c 2 -d 1 /tmp/_mic_test.wav 2>/dev/null; then
     ok "Respeaker mic already captures audio — firmware OK"
 else
     log "Respeaker mic not capturing — checking DFU device..."
@@ -120,8 +127,7 @@ else
 
         # Verify capture works after flash. Re-resolve the card number — a
         # fresh enumeration after DFU may not land on the same index.
-        XVF3800_CARD="$(find_xvf3800_card)"
-        if [ -n "${XVF3800_CARD}" ] \
+        if xvf3800_enumerated \
                 && arecord -D "hw:${XVF3800_CARD},0" -f S16_LE -r 16000 -c 2 -d 2 /tmp/_mic_test.wav 2>/dev/null; then
             ok "Respeaker mic now captures audio"
         else
@@ -136,8 +142,7 @@ fi
 
 # Seeed documents low Linux speaker output as an ALSA mixer issue.
 # PCM,1 is the mono speaker output; PCM,0 is stereo/headphone. Max both.
-XVF3800_CARD="$(find_xvf3800_card)"
-if [ -n "${XVF3800_CARD}" ] \
+if xvf3800_enumerated \
         && amixer -c "${XVF3800_CARD}" sset PCM,0 60,60 >/dev/null 2>&1 \
         && amixer -c "${XVF3800_CARD}" sset PCM,1 60 >/dev/null 2>&1; then
     ok "Respeaker PCM playback volumes set to 100%"

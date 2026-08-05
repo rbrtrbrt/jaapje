@@ -11,7 +11,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google.genai import types
 
-from .agent import JaapjeAgent
+from .agent import JaapjeAgent, VadConfig
 from .audio import AudioHAL
 from .barge_in import BargeInPolicy, BargeInRung
 from .tools import create_registry
@@ -96,13 +96,15 @@ async def main_async() -> None:
         if args.vad_start_sensitivity == "low"
         else types.StartSensitivity.START_SENSITIVITY_HIGH
     )
+    vad_config = VadConfig(
+        start_sensitivity=vad_sensitivity, prefix_padding_ms=args.vad_prefix_padding_ms
+    )
     agent = JaapjeAgent(
         hal=hal,
         registry=create_registry(),
         api_key=api_key,
         personality_prompt=personality,
-        vad_start_sensitivity=vad_sensitivity,
-        vad_prefix_padding_ms=args.vad_prefix_padding_ms,
+        vad_config=vad_config,
     )
     agent.print_devices()
 
