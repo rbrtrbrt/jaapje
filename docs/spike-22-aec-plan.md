@@ -5,22 +5,22 @@
 facts in [xvf3800-notes.md](xvf3800-notes.md)
 **Status**: 2026-08-05 — **hardware AEC works** (C2 and C5 pass). Phase A is
 partial: only A1 was built. Phase C was not needed. **Phase E is built and
-wired in** (`BargeInPolicy`, §8 E1/E2/E4). Six live C1 measurements — rung 1
+wired in** (`BargeInPolicy`, §8 E1/E2/E4). Seven live C1 measurements — rung 1
 FULL (§0.1), rung 2 BLANKED at 1500ms (§0.2), FULL with Gemini's own VAD
-sensitivity tuned down (§0.3), and that same VAD-tuned FULL with the
+sensitivity tuned down (§0.3), that same VAD-tuned FULL with the
 XVF3800's `PP_DTSENSITIVE` near-end speech detector (§0.5), `PP_ATTNS_MODE`
-(§0.7), or `PP_FMIN_SPEINDEX=3000` (§0.8) — **all fail C1** (the last one
-markedly worse than baseline, not just insufficient): each of the first two
-knobs reduces the false-self-interrupt rate somewhat but none reaches zero,
-and `PP_FMIN_SPEINDEX=3000` roughly doubled or tripled it instead. **Rung 4
-(TURN_GATED) ships**, unchanged from today's behaviour; barge-in remains
-unavailable. C3 remains unmeasured (moot while no rung passes C1). A
-speexdsp-based software-AEC second stage is also built and code-level
-validated; its own offline probe measurement was null, diagnosed (§0.4) as a
-capture-loop timing artifact rather than the approach being ruled out —
-still untried against production's callback-based audio path. **This
-remains an open investigation — no rung tried so far ships barge-in, and
-untried levers remain (§0.3, §0.4).**
+(§0.7), or `PP_FMIN_SPEINDEX=3000` (§0.8), and FULL with the new streaming
+software-AEC second stage in isolation, no firmware knob (§0.9) — **all fail
+C1** (§0.8 markedly worse than baseline, not just insufficient): each of the
+two firmware knobs in §0.5/§0.7 reduces the false-self-interrupt rate
+somewhat but none reaches zero, `PP_FMIN_SPEINDEX=3000` roughly doubled or
+tripled it instead, and streaming software AEC (§0.9) produced the fewest
+*confirmed* false interrupts of any configuration this session (2, plus 2
+unconfirmed) but still nonzero. **Rung 4 (TURN_GATED) ships**, unchanged from
+today's behaviour; barge-in remains unavailable. C3 remains unmeasured (moot
+while no rung passes C1). **This remains an open investigation — no rung
+tried so far ships barge-in, and untried levers remain (§0.3, combining §0.9
+with a firmware knob).**
 
 ## 0. Results (2026-08-05)
 
@@ -64,27 +64,30 @@ C3). No hardware change was needed — the speaker stays on JST.
 
 **Still open — read this before assuming the spike is finished:**
 
-- **C1 has been measured, for six configurations, and failed all six
-  (§0.1-§0.3, §0.5, §0.7, §0.8) — it is not "unmeasured."** Rung 1 (FULL),
-  rung 2 (BLANKED at 1500ms), FULL with Gemini's own VAD sensitivity tuned
-  down, and that same VAD-tuned FULL with `PP_DTSENSITIVE`'s near-end
-  speech detector, `PP_ATTNS_MODE`, or `PP_FMIN_SPEINDEX=3000` were each
+- **C1 has been measured, for seven configurations, and failed all seven
+  (§0.1-§0.3, §0.5, §0.7, §0.8, §0.9) — it is not "unmeasured."** Rung 1
+  (FULL), rung 2 (BLANKED at 1500ms), FULL with Gemini's own VAD sensitivity
+  tuned down, that same VAD-tuned FULL with `PP_DTSENSITIVE`'s near-end
+  speech detector, `PP_ATTNS_MODE`, or `PP_FMIN_SPEINDEX=3000`, and FULL with
+  the streaming software-AEC second stage (no firmware knob) were each
   tested live with Robert in the room and each produced false
-  self-interrupts confirmed against real transcripts (the last one
-  markedly more of them, not fewer) — real, hardware-measured data, not a
+  self-interrupts confirmed against real transcripts (§0.8 markedly more of
+  them, not fewer; §0.9 fewer *confirmed* false interrupts than any prior
+  configuration, but still nonzero) — real, hardware-measured data, not a
   theoretical gap. C1 is the gate (§2): hardware AEC working is necessary
   but not sufficient to ship barge-in. **C3 remains genuinely unmeasured**,
   moot until some configuration passes C1. This is not a closed
-  investigation — untried levers remain open: §0.3's candidate list, §0.4's
-  software-AEC diagnosis, and the rest of the firmware-knob space
-  (`PP_DTSENSITIVE=11..15`, other `PP_FMIN_SPEINDEX` values, especially
-  below the `1300` baseline — see `xvf_host --list-commands`; §0.5/§0.7/§0.8
-  each tried one value in isolation, never combined).
+  investigation — untried levers remain open: §0.3's candidate list,
+  combining §0.9's software AEC with a firmware knob (not yet tried
+  together), and the rest of the firmware-knob space (`PP_DTSENSITIVE=11..15`,
+  other `PP_FMIN_SPEINDEX` values, especially below the `1300` baseline —
+  see `xvf_host --list-commands`; §0.5/§0.7/§0.8 each tried one value in
+  isolation, never combined).
 - **Phase A is still partial as a *harness*, though A2's measurement now has
   real data.** §4 promised three repeatable commands; only A1 (`echo-floor`)
   exists as a script, plus the B3/B4 probes and now `software-aec`. A2
-  (false-interrupt counting) was run live six times against Phase E's
-  rungs (§0.1-§0.3, §0.5, §0.7, §0.8) rather than as a scripted, repeatable command — a real
+  (false-interrupt counting) was run live seven times against Phase E's
+  rungs (§0.1-§0.3, §0.5, §0.7, §0.8, §0.9) rather than as a scripted, repeatable command — a real
   gap in *tooling*, but it no longer means C1 is unmeasured. A3 (barge-in
   success rate, C3) is still genuinely untouched.
 - **C4 untested.** Only the USB re-plug (C5) was verified. A cold boot was
@@ -430,6 +433,68 @@ direction §1.1's bias suggested rather than the direction that turned out
 to help. A value *below* `1300`, or values much closer to the default,
 remain untried; on this session's evidence, this knob is not obviously a
 promising direction relative to `PP_ATTNS_MODE`.
+
+### 0.9 Phase E, C1 measurement — streaming software AEC in isolation, still fails C1 but fewest confirmed false interrupts this session (2026-08-05)
+
+A later session (`/implement` on the handoff from the session that produced
+§0.1-§0.8) built `StreamingEchoCanceller` (`src/jaapje/aec.py`) — a
+persistent `speexdsp.EchoCanceller` wrapper that buffers arbitrary-sized
+PyAudio-callback chunks up to `frame_size`, unlike `apply_software_aec`
+(§0.4) which needs a whole pre-recorded buffer at once — and wired it into
+`AudioHAL._start_full_duplex`'s callback: the far reference is the exact
+mono chunk about to be written to the speaker that callback, before
+`mono_to_stereo`; near is channel 1 of `in_data`; the cleaned result
+replaces the raw signal forwarded to Gemini. Gated behind a new
+`--software-aec` flag, default off. `frame_size=256`/`filter_length=2048`,
+matching `scripts/aec_probe.py`'s software-aec defaults. All three firmware
+knobs were at baseline (`PP_DTSENSITIVE=0`, `PP_ATTNS_MODE=0`,
+`PP_FMIN_SPEINDEX=1300`) — tested `--barge-in-rung full --software-aec`
+alone, per the handoff's "measure alone first, one variable at a time"
+plan, deliberately not combined with `PP_ATTNS_MODE` (tonight's best knob)
+yet.
+
+Chime-and-confirm protocol followed
+([[alert-before-live-audio-tests]]/`alert-before-live-audio-tests.md`).
+Session ran ~4:07 total (mic stream start to shutdown); active conversation
+~2:34 (first transcript to last).
+
+**6 `Onderbroken` events fired.** Rather than infer from transcript content
+alone, each was put to Robert individually for confirmation
+([[require-independent-confirmation-for-ambiguous-measurements]]):
+
+| # | Time in burst | Nearby transcript | Robert's confirmation |
+|---|---|---|---|
+| 1 | 0.43s | "Oh, jaapje, kun je me horen?" (his opening greeting) | **confirmed false** — "No it hadn't said anything" |
+| 2 | 0.41s | "Ja, ich" | unconfirmed — "dont know" |
+| 3 | 0.51s | "Zeg toch, ik wil de hele lijst..." | **confirmed genuine** — "was me" |
+| 4 | 12.03s | none nearby | unconfirmed — "dont know" |
+| 5 | 3.48s | "Nee, ho stop. Ik wil niet indelen..." | **confirmed genuine** — "was me" |
+| 6 | 23.22s | "Ben." (mid-way through the long Africa country-list reply) | **confirmed false** — "not me" |
+
+Result: **2 confirmed false, 2 confirmed genuine, 2 unconfirmed** (of 6).
+Unlike every earlier measurement this session, two events couldn't be
+independently confirmed either way — Robert's own recollection ran out, not
+a methodology gap — and are recorded as unconfirmed, not folded into either
+count. Event #1 (0.43s into a burst) is consistent with §0.6/§0.7's
+onset-clustering finding: false triggers concentrate in the first second of
+a burst, before there's been time for perceptible speech, which fits
+Robert's read that "it hadn't said anything" yet. Event #4, if it turns out
+to have been false, would match the minority late-in-burst tail §0.6 also
+documented ("some fire 4-16+ seconds into sustained playback") — but it's
+unconfirmed, so this is speculative, not a finding.
+
+**Conclusion: streaming software AEC does not clear C1** — 2 confirmed
+false self-interrupts in well under 30 minutes fails the §2 gate outright,
+same as every other configuration tried. It does have the lowest
+*confirmed*-false count of any configuration measured this session (2, vs.
+`PP_ATTNS_MODE`'s 6 and `PP_DTSENSITIVE`'s 10 over comparable windows) —
+encouraging, but on a much shorter sample (6 total interrupts vs. 11-24 for
+the firmware-knob runs) and with 2 of 6 events unconfirmed, so this is a
+promising signal, not a settled comparison. Untried: combining this with
+`PP_ATTNS_MODE` (deliberately deferred — this measured software AEC alone
+first, as the handoff planned); tuning `frame_size`/`filter_length` for the
+live path specifically rather than reusing the offline probe's defaults; a
+longer session to get past the "unconfirmed" gap on events #2/#4.
 
 ## 1. What "done" means, in user terms
 
