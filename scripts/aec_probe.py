@@ -44,11 +44,13 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pyaudio
+from speexdsp import EchoCanceller
 
 from jaapje.aec import (
     CANCELLING_MARGIN_DB,
     EchoVerdict,
     OutputCheck,
+    apply_software_aec,
     measure_echo_floor,
     rms_dbfs,
 )
@@ -130,16 +132,25 @@ def capture(stream: pyaudio.Stream, seconds: float, channel: int) -> bytes:
     return b"".join(chunks)
 
 
-def play_and_capture(
+def _play_and_capture_both(
     stream: pyaudio.Stream,
     source: bytes,
     seconds: float,
     channel: int,
     gain: float,
-) -> bytes:
-    """Play ``source`` (looping) while recording one capture channel."""
+) -> tuple[bytes, bytes]:
+    """Play ``source`` (looping) while recording one capture channel.
+
+    Returns ``(captured, reference)`` — reference is the exact mono PCM
+    written on each iteration, i.e. what a software AEC needs as its "far"
+    signal. Alignment between the two is only approximate (one write+read
+    cycle of full-duplex buffering latency, not sample-exact) — an adaptive
+    canceller is expected to learn the true delay itself, same as it would
+    against any real reference path.
+    """
     chunk_bytes = FRAMES_PER_BUFFER * 2
-    chunks: list[bytes] = []
+    near_chunks: list[bytes] = []
+    far_chunks: list[bytes] = []
     deadline = time.time() + seconds
     offset = 0
     while time.time() < deadline:
@@ -149,8 +160,21 @@ def play_and_capture(
         offset += chunk_bytes
         stream.write(mono_to_stereo(mono))
         raw = stream.read(FRAMES_PER_BUFFER, exception_on_overflow=False)
-        chunks.append(select_pcm_channel(raw, channel, XVF3800_HARDWARE_CHANNELS))
-    return b"".join(chunks)
+        near_chunks.append(select_pcm_channel(raw, channel, XVF3800_HARDWARE_CHANNELS))
+        far_chunks.append(mono)
+    return b"".join(near_chunks), b"".join(far_chunks)
+
+
+def play_and_capture(
+    stream: pyaudio.Stream,
+    source: bytes,
+    seconds: float,
+    channel: int,
+    gain: float,
+) -> bytes:
+    """Play ``source`` (looping) while recording one capture channel."""
+    captured, _reference = _play_and_capture_both(stream, source, seconds, channel, gain)
+    return captured
 
 
 def load_source(path: Path) -> bytes:
@@ -281,6 +305,62 @@ def cmd_echo_floor(args: argparse.Namespace) -> int:
     return 0 if report.verdict is EchoVerdict.CANCELLING else 1
 
 
+def cmd_software_aec(args: argparse.Namespace) -> int:
+    """Second-stage cleanup on top of hardware AEC.
+
+    Spike #22's live C1 measurements (2026-08-05) found hardware AEC alone
+    insufficient — Gemini's VAD still false-triggers on the residual, which
+    is at the noise floor by RMS but still structurally speech-shaped. This
+    tests whether running the exact known reference PCM (which we hold in
+    Python before playback, unlike the XVF3800's internal reference routing)
+    through a software canceller squashes that residual further.
+    """
+    source = load_source(args.source)
+    pa = pyaudio.PyAudio()
+    try:
+        device = args.device_index if args.device_index is not None else find_device(pa, args.device)
+        print(f"Device [{device}] {pa.get_device_info_by_index(device)['name']}")
+
+        with duplex_stream(pa, device) as stream:
+            print(f"\nRecording {args.quiet_seconds:.0f}s of room silence — please stay quiet...")
+            noise_pcm = capture(stream, args.quiet_seconds, RIGHT_CHANNEL)
+
+            print(f"Playing {args.play_seconds:.0f}s of audio, recording near + reference...")
+            near_pcm, far_pcm = _play_and_capture_both(
+                stream, source, args.play_seconds, RIGHT_CHANNEL, args.gain
+            )
+    finally:
+        pa.terminate()
+
+    output_check = ask_output_check(args.assume_output)
+    baseline = measure_echo_floor(
+        noise_pcm=noise_pcm, echo_pcm=near_pcm, output_check=output_check, sample_rate=SAMPLE_RATE
+    )
+
+    canceller = EchoCanceller.create(args.frame_size, args.filter_length, SAMPLE_RATE, 1, 1)
+    cleaned_pcm = apply_software_aec(
+        near_pcm, far_pcm, canceller, frame_bytes=args.frame_size * 2
+    )
+    cleaned = measure_echo_floor(
+        noise_pcm=noise_pcm, echo_pcm=cleaned_pcm, output_check=output_check, sample_rate=SAMPLE_RATE
+    )
+
+    print(f"\n  noise floor               {baseline.noise_floor_dbfs:7.2f} dBFS")
+    print(
+        f"  hardware-AEC-only floor   {baseline.echo_floor_dbfs:7.2f} dBFS  "
+        f"margin {baseline.echo_margin_db:6.2f} dB  [{baseline.verdict.value}]"
+    )
+    print(
+        f"  + software AEC floor      {cleaned.echo_floor_dbfs:7.2f} dBFS  "
+        f"margin {cleaned.echo_margin_db:6.2f} dB  [{cleaned.verdict.value}]"
+    )
+    print(f"\n  improvement: {baseline.echo_margin_db - cleaned.echo_margin_db:+.2f} dB")
+    print(f"  VERDICT (with software AEC): {cleaned.verdict.value.upper()}")
+    print(f"  {VERDICT_NOTES[cleaned.verdict]}")
+
+    return 0 if cleaned.verdict is EchoVerdict.CANCELLING else 1
+
+
 def cmd_reference_tap(args: argparse.Namespace) -> int:
     """B3 — is the echo canceller receiving a reference signal at all?"""
     source = load_source(args.source)
@@ -403,6 +483,18 @@ def main() -> int:
     )
     echo.add_argument("--quiet-seconds", type=float, default=5.0)
     echo.set_defaults(func=cmd_echo_floor)
+
+    software = sub.add_parser(
+        "software-aec",
+        parents=[common],
+        help="second-stage speexdsp cleanup on top of hardware AEC",
+    )
+    software.add_argument("--quiet-seconds", type=float, default=5.0)
+    software.add_argument("--frame-size", type=int, default=256, help="speexdsp frame size, samples")
+    software.add_argument(
+        "--filter-length", type=int, default=2048, help="speexdsp echo tail length, samples"
+    )
+    software.set_defaults(func=cmd_software_aec)
 
     tap = sub.add_parser(
         "reference-tap",

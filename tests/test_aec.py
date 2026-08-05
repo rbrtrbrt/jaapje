@@ -18,6 +18,7 @@ from jaapje.aec import (
     EchoFloorReport,
     EchoVerdict,
     OutputCheck,
+    apply_software_aec,
     classify_echo_floor,
     measure_echo_floor,
     rms_dbfs,
@@ -104,6 +105,58 @@ class TestEchoFloorReport:
         )
         assert report.echo_margin_db == pytest.approx(33.97, abs=0.01)
         assert report.verdict is EchoVerdict.NOT_CANCELLING
+
+
+class FakeCanceller:
+    """Records each (near, far) frame it's given and echoes ``near`` back.
+
+    A real speexdsp.EchoCanceller does real cancellation; this only exists to
+    verify apply_software_aec's framing/delegation, independent of whether
+    the algorithm behind it works.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[bytes, bytes]] = []
+
+    def process(self, near: bytes, far: bytes) -> bytes:
+        self.calls.append((near, far))
+        return near
+
+
+class TestApplySoftwareAec:
+    """The frame-by-frame delegation to a speexdsp-shaped echo canceller.
+
+    speexdsp.EchoCanceller.process requires fixed-size frames, so this is
+    where a probe's arbitrarily-long capture has to be sliced correctly.
+    """
+
+    def test_exact_multiple_length_is_split_into_equal_frames(self) -> None:
+        canceller = FakeCanceller()
+        near = square_wave(100, samples=8)  # 16 bytes
+        far = square_wave(200, samples=8)
+        out = apply_software_aec(near, far, canceller, frame_bytes=8)
+
+        assert len(canceller.calls) == 2
+        assert canceller.calls[0] == (near[:8], far[:8])
+        assert canceller.calls[1] == (near[8:], far[8:])
+        assert out == near  # FakeCanceller echoes near verbatim
+
+    def test_trailing_partial_frame_is_dropped(self) -> None:
+        """A real echo canceller can't process a short final frame, and
+        padding it would process something the live caller never would."""
+        canceller = FakeCanceller()
+        near = square_wave(100, samples=10)  # 20 bytes
+        far = square_wave(200, samples=10)
+        apply_software_aec(near, far, canceller, frame_bytes=8)
+
+        assert len(canceller.calls) == 2  # the trailing 4 bytes never get processed
+
+    def test_near_and_far_must_be_the_same_length(self) -> None:
+        canceller = FakeCanceller()
+        near = square_wave(100, samples=8)
+        far = square_wave(200, samples=4)
+        with pytest.raises(ValueError):
+            apply_software_aec(near, far, canceller, frame_bytes=8)
 
 
 class TestConvergenceIsNotFailure:

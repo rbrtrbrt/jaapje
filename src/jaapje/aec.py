@@ -10,6 +10,7 @@ import math
 import struct
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Protocol
 
 FULL_SCALE = 32768
 """Magnitude of a full-scale 16-bit sample — the 0 dBFS reference."""
@@ -128,3 +129,35 @@ def measure_echo_floor(
         per_second_dbfs=per_second,
         output_check=output_check,
     )
+
+
+class EchoCanceller(Protocol):
+    """The subset of speexdsp.EchoCanceller's interface this module depends on."""
+
+    def process(self, near: bytes, far: bytes) -> bytes: ...
+
+
+def apply_software_aec(
+    near_pcm: bytes,
+    far_pcm: bytes,
+    canceller: EchoCanceller,
+    *,
+    frame_bytes: int,
+) -> bytes:
+    """Run near/far PCM through a frame-based echo canceller.
+
+    ``near_pcm`` and ``far_pcm`` must be the same length. A trailing partial
+    frame is dropped rather than padded — a real streaming caller never
+    produces a short final frame, so processing one here would test
+    something a live pipeline never sees.
+    """
+    if len(near_pcm) != len(far_pcm):
+        raise ValueError(
+            f"near_pcm ({len(near_pcm)} bytes) and far_pcm ({len(far_pcm)} bytes) "
+            "must be the same length"
+        )
+    chunks: list[bytes] = []
+    for start in range(0, len(near_pcm) - frame_bytes + 1, frame_bytes):
+        end = start + frame_bytes
+        chunks.append(canceller.process(near_pcm[start:end], far_pcm[start:end]))
+    return b"".join(chunks)

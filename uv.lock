@@ -380,6 +380,7 @@ dependencies = [
     { name = "pyaudio" },
     { name = "python-dotenv" },
     { name = "selectolax" },
+    { name = "speexdsp" },
 ]
 
 [package.dev-dependencies]
@@ -399,6 +400,7 @@ requires-dist = [
     { name = "pyaudio", specifier = ">=0.2.14" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "selectolax", specifier = ">=0.4.10" },
+    { name = "speexdsp", directory = "vendor/speexdsp-python" },
 ]
 
 [package.metadata.requires-dev]
@@ -849,6 +851,11 @@ sdist = { url = "https://files.pythonhosted.org/packages/a2/87/a6771e1546d97e7e0
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl", hash = "sha256:2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2", size = 10235, upload-time = "2024-02-25T23:20:01.196Z" },
 ]
+
+[[package]]
+name = "speexdsp"
+version = "0.1.1"
+source = { directory = "vendor/speexdsp-python" }
 
 [[package]]
 name = "tenacity"

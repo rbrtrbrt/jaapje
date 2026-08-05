@@ -49,9 +49,9 @@ C3). No hardware change was needed — the speaker stays on JST.
 
 **Still open — read this before assuming the spike is finished:**
 
-- **C1 measured and failed for every rung tried so far (§0.1-§0.3).** Hardware
-  AEC working is necessary but not sufficient to ship barge-in — confirmed,
-  not just theorised. C3 is moot until some rung passes C1.
+- **C1 and C3 unmeasured.** Both need Phase E's integration. C1 is the gate
+  (§2), so *hardware AEC working is necessary but not sufficient* to ship
+  barge-in.
 - **Phase A is partial.** §4 promised "three repeatable commands"; only A1
   (`echo-floor`) exists, plus the B3/B4 probes. A2 (false-interrupt counter)
   and A3 (barge-in success rate) both require the software gate to be relaxed
@@ -172,6 +172,66 @@ still-untuned AGC/ASR-gain leftovers (`PP_AGCGAIN`/`PP_AGCMAXGAIN`/
 which directly affect the residual's absolute level reaching Gemini); rung 3
 (wake-word-only barge-in), which needs `wake_word.py` wired into the live
 audio callback first — a separate spike, not a Phase E task.
+
+### 0.4 Diagnosing the offline software-AEC probe's near-null result (2026-08-05)
+
+The two `software-aec` measurements above (+0.03 dB, +0.08 dB) were flagged as
+inconclusive, not negative — the working hypothesis was capture-loop timing
+jitter in `_play_and_capture_both`'s blocking `write()`-then-`read()` loop,
+not a dead algorithm. This was run down with the `diagnosing-bugs` loop:
+five ranked, falsifiable predictions, tested against both synthetic data and
+a fresh real hardware capture.
+
+- **H3 (the speexdsp integration itself is broken, regardless of alignment):
+  falsified.** `apply_software_aec` fed a synthetic near/far pair through a
+  real `EchoCanceller` — clean fixed 20 ms delay, a residual at the actual
+  measured margin (~-33 dB relative to the source) — cancelled **+9.45 dB**.
+  The wrapper and framing logic work.
+- **H4 (the residual is too far below the noise floor for any linear filter
+  to exploit): weakened, not the main driver.** Synthetic tests at this
+  plan's actual documented echo margin (~0 dB SNR against the silent-room
+  floor, matching §0's -0.23 to +1.35 dB figures) still achieved **+2.48 dB**
+  under a perfectly known fixed delay — an order of magnitude more than the
+  +0.03/+0.08 dB measured. Low SNR alone doesn't explain a near-total
+  absence of improvement.
+- **H1 (write/read timing jitter defeats the adaptive filter): supported,
+  mechanism only partly pinned down.** A synthetic chunk-quantised
+  random-walk delay (desyncing near/far at the probe's 1024-sample/64 ms
+  iteration granularity, simulating a dropped or duplicated read) reproduced
+  the observed magnitude closely: 5% of chunks desyncing dropped the
+  achievable +9 dB to +1.16 dB; 15% dropped it to +0.31 dB — squarely in the
+  observed range.
+- A fresh real capture, instrumented with `stream.read(...,
+  exception_on_overflow=True)` (catching overruns instead of silently
+  swallowing them, the probe's normal `exception_on_overflow=False`), found
+  **zero** overflow exceptions across 235 iterations, with iteration timing
+  within 3.7 ms of the expected 64 ms budget every time. This rules out
+  input-buffer-overflow-driven frame drops specifically as the mechanism.
+- But re-running `apply_software_aec` on that same real capture at every
+  fixed candidate lag from 0-500 ms found none that recovers meaningful
+  cancellation (best +0.14 dB) — the real capture reproduced the null result
+  directly (+0.03 dB at lag 0, matching the number already on record above).
+  Windowed envelope cross-correlation between the real near/far shows a
+  weakly-correlated (r ≈ 0.2-0.4), wildly varying best-lag per 1-second
+  segment (-480 to +500 ms); integrated over the full 15 s capture, the
+  correlation collapses to noise level (best |r| ≈ 0.07, no dominant peak at
+  all). That is the signature of a genuinely time-varying — not fixed, not
+  simply-offset — near/far correspondence, consistent with H1's mechanism
+  class even though the specific input-overflow cause is ruled out. The
+  likely remaining candidate is output-side buffering (PortAudio/ALSA
+  ring-buffer depth drifting independently of the read loop) rather than
+  input-side drops — not confirmed.
+
+**Conclusion: the null result is best explained as a probe-methodology
+artifact — near/far alignment genuinely drifts within this offline blocking
+capture loop — not evidence that software AEC can't help, and not a bug in
+`apply_software_aec` or the vendored speexdsp integration (both validated
+working here; the uncommitted work from §0's "what's uncommitted" is sound).
+This does not mean software AEC works** — only that this probe cannot
+currently tell us either way. The handoff's suggested next step — prototype
+against the real `stream_callback` path (hardware-clocked per invocation,
+not blocking write-then-read) — remains the right way to get a trustworthy
+measurement, and was not attempted this session.
 
 ## 1. What "done" means, in user terms
 
