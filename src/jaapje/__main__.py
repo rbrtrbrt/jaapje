@@ -13,8 +13,9 @@ from google.genai import types
 
 from .agent import JaapjeAgent, VadConfig
 from .audio import AudioHAL, PlaybackSpeechGate
-from .config import GateConfig
+from .config import GateConfig, HardwareConfig
 from .tools import create_registry
+from .xvf import XVFPreflightError, preflight_hardware
 
 logger = logging.getLogger("jaapje")
 
@@ -28,6 +29,17 @@ def resolve_device(hal: AudioHAL, value: str) -> int:
         return int(value)
     except ValueError:
         return hal.find_device(value)
+
+
+def resolve_xvf_host_path(cli_value: str | None) -> Path:
+    """--xvf-host-path, then XVF_HOST_PATH, then HardwareConfig's own default
+    (jaapje's flat tools/xvf3800/xvf_host)."""
+    if cli_value is not None:
+        return Path(cli_value).expanduser()
+    env_value = os.getenv("XVF_HOST_PATH")
+    if env_value is not None:
+        return Path(env_value).expanduser()
+    return HardwareConfig().xvf_host_path
 
 
 async def main_async() -> None:
@@ -99,6 +111,12 @@ async def main_async() -> None:
         "Gemini hears the start of real speech instead of just what's left "
         "after confirmation (default: 800)",
     )
+    parser.add_argument(
+        "--xvf-host-path",
+        default=None,
+        help="path to the pinned xvf_host executable (then XVF_HOST_PATH env "
+        "var, then tools/xvf3800/xvf_host)",
+    )
     args = parser.parse_args()
 
     level = logging.DEBUG if os.getenv("JAAPJE_DEBUG") else logging.INFO
@@ -108,6 +126,18 @@ async def main_async() -> None:
     if not api_key:
         logger.error("GEMINI_API_KEY is niet ingesteld in .env")
         sys.exit(1)
+
+    hardware_config = HardwareConfig(xvf_host_path=resolve_xvf_host_path(args.xvf_host_path))
+    try:
+        preflight = preflight_hardware(hardware_config)
+    except XVFPreflightError as exc:
+        logger.error("[Jaapje] XVF3800 preflight mislukt: %s", exc)
+        sys.exit(1)
+    logger.info(
+        "[Jaapje] XVF3800 preflight OK: firmware %s, host_tool revision %s",
+        ".".join(str(part) for part in preflight.report.firmware),
+        preflight.report.host_tool_revision,
+    )
 
     hal = AudioHAL()
     gate = None
