@@ -142,7 +142,7 @@ def frame_levels_dbfs(pcm: bytes, *, frame_bytes: int) -> tuple[float, ...]:
     and false barge-in triggers clustering in the first second of playback
     (§0.6/§0.7), neither visible in an aggregate number. This is the
     finer-grained ruler a noise-gate threshold needs. A trailing partial
-    frame is dropped, matching ``apply_software_aec``.
+    frame is dropped.
     """
     return tuple(
         rms_dbfs(pcm[start : start + frame_bytes])
