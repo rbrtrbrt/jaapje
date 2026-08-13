@@ -689,6 +689,36 @@ Checked the installed `google-genai` SDK directly (`AutomaticActivityDetection`,
 sweep — and now, per §0.11, needs a non-amplitude-based local detector to
 drive it, which doesn't exist yet either.
 
+### 0.13 Resolved via transplant from the sibling repo `aec-jaapje` (2026-08-13)
+
+§0.12's closing line called for exactly this: "a non-amplitude-based local
+detector," specifically "a duration/hysteresis-based detector." Independently
+of this spike, the sibling repo `/home/robert/aec-jaapje` spent about a week
+building precisely that — no software AEC at all, plus `PlaybackSpeechGate`:
+a duration/hysteresis gate requiring 280ms of sustained loud 40ms frames
+within a 600ms sliding window (not a single-frame amplitude check, which
+§0.11 measured has no usable threshold) before releasing an 800ms pre-roll
+buffer to Gemini's own server-side VAD. Field-tested and considered
+production-ready by its owner.
+
+That design has now been ported into jaapje proper — see
+[spike-22-aec-transplant-plan.md](spike-22-aec-transplant-plan.md) for the
+full transplant plan and its own record of what was ported, what was
+deliberately left out (aec-jaapje's `health.py`/`console.py`/`transcript.py`/
+`lifecycle.py` observability layer), and the judgment calls made where the
+plan's text didn't fully anticipate jaapje's existing code shape. This
+branch (`transplant-aec-poc`) also adds a fail-closed XVF3800 hardware
+preflight (`xvf.py`, wired into `__main__.py`) — a capability jaapje didn't
+have during this spike's rounds — which passed cleanly against the real
+device on first wiring, confirming the SHA-256 pin match noted in the
+transplant plan.
+
+**Not yet closed by this note**: whether `PlaybackSpeechGate`'s calibration
+constants (measured in aec-jaapje's own 20cm/100%-volume room/speaker setup)
+hold for jaapje's actual physical setup is still an open question — this
+spike's own C1 protocol (§0.1) is the right re-test once a human is present
+to run it, per the transplant plan's verification section.
+
 ## 1. What "done" means, in user terms
 
 Jaapje is for a 92-year-old daily user. The technical goal (hardware AEC) is a

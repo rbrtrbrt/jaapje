@@ -17,8 +17,8 @@ Not yet implemented: wiring the wake-word detector into the main run loop (today
 
 ## Tech stack
 
-- **Python 3.12+**, single-process production runtime — no TypeScript, no Bun, no separate services. Vendored examples may contain other languages.
-- [`google-genai`](https://pypi.org/project/google-genai/) for the Gemini Live API (`gemini-3.1-flash-live-preview`), bidirectional audio + tool calling over one WebSocket session.
+- **Python 3.14**, single-process production runtime — no TypeScript, no Bun, no separate services. Vendored examples may contain other languages.
+- [`google-genai`](https://pypi.org/project/google-genai/) 2.x for the Gemini Live API (`gemini-3.1-flash-live-preview`), bidirectional audio + tool calling over one WebSocket session.
 - `pyaudio` for audio I/O, `livekit-wakeword` (ONNX, conv-attention) for local wake word detection.
 - `httpx` for RSS/news and `curl-cffi` plus `selectolax` for the standalone NRC binding.
 - `uv` for dependency management, `ruff` for lint/format, `pyright` (strict mode) for type checking, [Task](https://taskfile.dev) as the command runner.
@@ -26,7 +26,7 @@ Not yet implemented: wiring the wake-word detector into the main run loop (today
 
 ## Getting started
 
-Requires Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and [`task`](https://taskfile.dev). A microphone and speaker are enough to run locally — Pi-specific hardware (ReSpeaker XVF3800, PCM2704 DAC, Android phone) is only needed for the full device build described in the PRD.
+Requires Python 3.14, [`uv`](https://docs.astral.sh/uv/), and [`task`](https://taskfile.dev). A microphone and speaker are enough to run locally — Pi-specific hardware (ReSpeaker XVF3800, PCM2704 DAC, Android phone) is only needed for the full device build described in the PRD.
 
 ```bash
 task setup                      # uv sync --dev
