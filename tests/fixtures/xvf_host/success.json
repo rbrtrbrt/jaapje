@@ -1,0 +1,66 @@
+{
+  "revision": "e4c2073e1470180746580a6ba5468c9bf45026e1",
+  "rpi_64bit_sha256": "63f89c6672c0d89bc82d8182cb36013ac3619288780f315a2e0373fb3ed771f2",
+  "commands": {
+    "VERSION": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nVERSION 2 0 9 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "I2S_DAC_DSP_ENABLE": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nI2S_DAC_DSP_ENABLE 0 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "SHF_BYPASS": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nSHF_BYPASS 0 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "PP_ECHOONOFF": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nPP_ECHOONOFF 1 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "AEC_ASROUTONOFF": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nAEC_ASROUTONOFF 1 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "AUDIO_MGR_OP_R": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nAUDIO_MGR_OP_R MUX_AEC_RESIDUALS[7] 3 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "AEC_AECCONVERGED": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nAEC_AECCONVERGED 0 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "AUDIO_MGR_SYS_DELAY": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nAUDIO_MGR_SYS_DELAY 12 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "PP_DTSENSITIVE": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nPP_DTSENSITIVE 0 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "AUDIO_MGR_MIC_GAIN": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nAUDIO_MGR_MIC_GAIN 90 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "AUDIO_MGR_REF_GAIN": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nAUDIO_MGR_REF_GAIN 8 \n",
+      "stderr": "",
+      "exit_status": 0
+    },
+    "USB_BIT_DEPTH": {
+      "stdout": "Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3\nUSB_BIT_DEPTH 16 16 \n",
+      "stderr": "",
+      "exit_status": 0
+    }
+  }
+}
