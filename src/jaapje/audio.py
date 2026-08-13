@@ -516,7 +516,7 @@ class AudioHAL:
             self._output_stream.close()
             self._output_stream = None
 
-    def __enter__(self) -> "AudioHAL":
+    def __enter__(self) -> AudioHAL:
         self._ensure_initialized()
         return self
 

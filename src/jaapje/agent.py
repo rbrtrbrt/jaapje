@@ -14,6 +14,16 @@ from google.genai import types
 
 from .audio import AudioHAL, apply_gain
 from .audio import downsample_24k_to_16k as downsample
+from .gemini_events import (
+    GoAway,
+    InputTranscriptDelta,
+    Interrupted,
+    ModelAudio,
+    OutputTranscriptDelta,
+    ToolCall,
+    TurnComplete,
+    decode,
+)
 from .tools import ToolRegistry, declarations
 
 logger = logging.getLogger(__name__)
@@ -24,7 +34,9 @@ class VadConfig:
     """Gemini's own server-side VAD sensitivity — see spike-22-aec-plan.md §0.3."""
 
     start_sensitivity: types.StartSensitivity = types.StartSensitivity.START_SENSITIVITY_LOW
+    end_of_speech_sensitivity: types.EndSensitivity = types.EndSensitivity.END_SENSITIVITY_LOW
     prefix_padding_ms: int = 400
+    silence_duration_ms: int = 600
 
 PERSONALITY_PROMPT = """Je bent Jaapje, een stemassistent voor visueel beperkte gebruikers in Nederland.
 
@@ -129,7 +141,9 @@ class JaapjeAgent:
                 turn_coverage=types.TurnCoverage.TURN_INCLUDES_ONLY_ACTIVITY,
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     start_of_speech_sensitivity=self.vad_config.start_sensitivity,
+                    end_of_speech_sensitivity=self.vad_config.end_of_speech_sensitivity,
                     prefix_padding_ms=self.vad_config.prefix_padding_ms,
+                    silence_duration_ms=self.vad_config.silence_duration_ms,
                 ),
             ),
         )
@@ -217,31 +231,19 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
             async for response in session.receive():
                 if agent.is_shutdown:
                     return
-                if response.go_away:
-                    logger.warning("[Jaapje] GoAway: %s", response.go_away)
-                    return
-                if response.session_resumption_update:
-                    logger.debug(
-                        "[Jaapje] Resumption update: %s", response.session_resumption_update
-                    )
-
-                sc = response.server_content
-                tc = response.tool_call
-
-                if sc:
-                    if sc.model_turn:
+                for event in decode(response):
+                    if isinstance(event, GoAway):
+                        logger.warning("[Jaapje] GoAway: %s", event.time_left)
+                        return
+                    if isinstance(event, ModelAudio):
                         agent.hal.set_model_speaking(True)
-                        for part in sc.model_turn.parts:
-                            if part.inline_data and part.inline_data.data:
-                                _play_inline(agent.hal, part.inline_data.data)
-                    if sc.input_transcription and sc.input_transcription.text:
-                        user_text = sc.input_transcription.text
-                        print(f"\n🎤 Jij: {user_text}")
-                        logger.info("[Jaapje] Gebruiker zei: %s", user_text)
-                    if sc.output_transcription and sc.output_transcription.text:
-                        model_text = sc.output_transcription.text
-                        print(f"🤖 Jaapje: {model_text}")
-                    if sc.turn_complete:
+                        _play_inline(agent.hal, event.data)
+                    elif isinstance(event, InputTranscriptDelta):
+                        print(f"\n🎤 Jij: {event.text}")
+                        logger.info("[Jaapje] Gebruiker zei: %s", event.text)
+                    elif isinstance(event, OutputTranscriptDelta):
+                        print(f"🤖 Jaapje: {event.text}")
+                    elif isinstance(event, TurnComplete):
                         logger.debug("[Jaapje] Turn complete")
                         # §8 E4 — covers speaker decay under turn-gating; redundant
                         # latency once AEC handles it, so the policy controls it.
@@ -249,7 +251,7 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         if guard > 0:
                             await asyncio.sleep(guard)
                         agent.hal.set_model_speaking(False)
-                    if sc.interrupted:
+                    elif isinstance(event, Interrupted):
                         elapsed = agent.hal.seconds_since_playback_start()
                         if elapsed is None:
                             logger.info("[Jaapje] Onderbroken")
@@ -257,9 +259,8 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                             logger.info("[Jaapje] Onderbroken (%.2fs in burst)", elapsed)
                         agent.hal.set_model_speaking(False)
                         agent.hal.clear_playback()
-
-                if tc:
-                    await _handle_tool_calls(session, tc, agent)
+                    else:
+                        await _handle_tool_calls(session, event, agent)
 
             logger.debug("[Jaapje] Iterator ended, re-entering...")
             await asyncio.sleep(0.1)
@@ -273,11 +274,11 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
         logger.info("[Jaapje] Receive loop exiting")
 
 
-async def _handle_tool_calls(session: Any, tool_call: Any, agent: JaapjeAgent) -> None:
+async def _handle_tool_calls(session: Any, tool_call: ToolCall, agent: JaapjeAgent) -> None:
     function_responses = []
     for fc in tool_call.function_calls:
         func_name: str = fc.name
-        args: dict[str, Any] = dict(fc.args or {})
+        args: dict[str, Any] = dict(fc.args)
 
         agent.tool_call_count += 1
         logger.info("[Jaapje] Functie-aanroep: %s(%s)", func_name, args)

@@ -83,6 +83,12 @@ async def main_async() -> None:
         "to start-of-speech",
     )
     parser.add_argument(
+        "--silence-ms",
+        type=int,
+        default=600,
+        help="ms of server-side VAD silence needed to finish a user turn (default: 600)",
+    )
+    parser.add_argument(
         "--software-aec",
         action="store_true",
         help="Run a persistent speexdsp echo canceller in the production "
@@ -146,7 +152,9 @@ async def main_async() -> None:
         else types.StartSensitivity.START_SENSITIVITY_HIGH
     )
     vad_config = VadConfig(
-        start_sensitivity=vad_sensitivity, prefix_padding_ms=args.vad_prefix_padding_ms
+        start_sensitivity=vad_sensitivity,
+        prefix_padding_ms=args.vad_prefix_padding_ms,
+        silence_duration_ms=args.silence_ms,
     )
     agent = JaapjeAgent(
         hal=hal,
