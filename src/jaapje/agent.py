@@ -12,8 +12,7 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from .audio import AudioHAL, apply_gain
-from .audio import downsample_24k_to_16k as downsample
+from .audio import AudioHAL, PlaybackSpeechGate, apply_gain
 from .capture import CaptureBridgeClosed
 from .gemini_events import (
     GoAway,
@@ -61,6 +60,7 @@ class JaapjeAgent:
         personality_prompt: str = PERSONALITY_PROMPT,
         model: str = "gemini-3.1-flash-live-preview",
         vad_config: VadConfig | None = None,
+        gate: PlaybackSpeechGate | None = None,
     ) -> None:
         self.hal = hal
         self.registry = registry
@@ -68,6 +68,9 @@ class JaapjeAgent:
         self.personality_prompt = personality_prompt
         self.model = model
         self.vad_config = vad_config or VadConfig()
+        # None means --no-barge-in-gate: forward every captured frame
+        # unfiltered, with no residual-echo suppression at all.
+        self.gate = gate
 
         self.tool_call_count = 0
         self._shutdown = False
@@ -172,6 +175,8 @@ class JaapjeAgent:
                 await asyncio.sleep(2)
 
     def _start_mic(self) -> None:
+        if self.gate is not None:
+            self.gate.reset()
         self.hal.start_input_stream()
         logger.info("[Mic] Stream gestart")
 
@@ -189,12 +194,22 @@ class JaapjeAgent:
                 break
             if self._shutdown:
                 break
-            try:
-                await session.send_realtime_input(
-                    audio=types.Blob(
-                        data=captured.chunk.data, mime_type="audio/pcm;rate=16000"
-                    ),
+            was_open = self.gate.is_open if self.gate is not None else False
+            chunks = (
+                self.gate.process(captured.chunk.data, playback_active=captured.playback_active)
+                if self.gate is not None
+                else [captured.chunk.data]
+            )
+            if self.gate is not None and self.gate.is_open and not was_open:
+                logger.info(
+                    "[Barge-in] Spraak bevestigd na %.0fms; pre-roll vrijgegeven",
+                    self.gate.confirmation_latency_ms,
                 )
+            try:
+                for chunk in chunks:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"),
+                    )
             except Exception as e:
                 logger.error("[Audio Sender] Fout: %s", e)
                 break
@@ -230,8 +245,7 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         logger.warning("[Jaapje] GoAway: %s", event.time_left)
                         return
                     if isinstance(event, ModelAudio):
-                        agent.hal.set_model_speaking(True)
-                        _play_inline(agent.hal, event.data)
+                        _play_inline(agent.hal, event.data, event.sample_rate)
                     elif isinstance(event, InputTranscriptDelta):
                         print(f"\n🎤 Jij: {event.text}")
                         logger.info("[Jaapje] Gebruiker zei: %s", event.text)
@@ -239,12 +253,6 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         print(f"🤖 Jaapje: {event.text}")
                     elif isinstance(event, TurnComplete):
                         logger.debug("[Jaapje] Turn complete")
-                        # §8 E4 — covers speaker decay under turn-gating; redundant
-                        # latency once AEC handles it, so the policy controls it.
-                        guard = agent.hal.barge_in_policy.turn_complete_guard_seconds()
-                        if guard > 0:
-                            await asyncio.sleep(guard)
-                        agent.hal.set_model_speaking(False)
                         agent.hal.finish_turn()
                     elif isinstance(event, Interrupted):
                         elapsed = agent.hal.seconds_since_playback_start()
@@ -252,7 +260,6 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                             logger.info("[Jaapje] Onderbroken")
                         else:
                             logger.info("[Jaapje] Onderbroken (%.2fs in burst)", elapsed)
-                        agent.hal.set_model_speaking(False)
                         agent.hal.clear_playback()
                     else:
                         await _handle_tool_calls(session, event, agent)
@@ -265,7 +272,6 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
     except Exception as e:
         logger.error("[Jaapje] Receive fout: %s\n%s", e, traceback.format_exc())
     finally:
-        agent.hal.set_model_speaking(False)
         logger.info("[Jaapje] Receive loop exiting")
 
 
@@ -302,7 +308,7 @@ async def _handle_tool_calls(session: Any, tool_call: ToolCall, agent: JaapjeAge
     await session.send_tool_response(function_responses=function_responses)
 
 
-def _play_inline(hal: AudioHAL, data: str | bytes) -> None:
+def _play_inline(hal: AudioHAL, data: str | bytes, sample_rate: int) -> None:
     if isinstance(data, bytes):
         pcm = data
     else:
@@ -310,6 +316,5 @@ def _play_inline(hal: AudioHAL, data: str | bytes) -> None:
         if missing_padding:
             data += "=" * (4 - missing_padding)
         pcm = base64.b64decode(data)
-    pcm = downsample(pcm)
     pcm = apply_gain(pcm, hal.config.output_gain)
-    hal.enqueue_audio(pcm)
+    hal.enqueue_audio(pcm, sample_rate)

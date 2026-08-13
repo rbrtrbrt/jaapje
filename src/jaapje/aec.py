@@ -1,11 +1,9 @@
-"""Spike #22 — measuring, and now also running, software echo cancellation.
+"""Spike #22 — measuring software echo cancellation.
 
-Most of this module (``rms_dbfs`` through ``apply_software_aec``) is
-diagnostic only, existing so that ``scripts/aec_probe.py`` can turn "does AEC
-work?" into a number and a verdict; nothing there runs in the voice path.
-``StreamingEchoCanceller`` is the exception: it *does* run live, wired into
-``AudioHAL._start_full_duplex`` behind ``--software-aec`` (see
-``docs/spike-22-aec-plan.md``, "Where this session left off").
+This whole module is diagnostic only, existing so that ``scripts/aec_probe.py``
+can turn "does AEC work?" into a number and a verdict. Nothing in it runs in
+the live voice path — that path is hardware-AEC-only, gated by
+``PlaybackSpeechGate`` (see ``src/jaapje/audio.py``).
 """
 
 from __future__ import annotations
@@ -15,7 +13,6 @@ import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
 
 FULL_SCALE = 32768
 """Magnitude of a full-scale 16-bit sample — the 0 dBFS reference."""
@@ -202,78 +199,3 @@ def evaluate_gate_threshold(
     return GateThresholdReport(
         threshold_dbfs=threshold_dbfs, echo_leak_rate=echo_leak, speech_pass_rate=speech_pass
     )
-
-
-class EchoCanceller(Protocol):
-    """The subset of speexdsp.EchoCanceller's interface this module depends on."""
-
-    def process(self, near: bytes, far: bytes) -> bytes: ...
-
-
-def apply_software_aec(
-    near_pcm: bytes,
-    far_pcm: bytes,
-    canceller: EchoCanceller,
-    *,
-    frame_bytes: int,
-) -> bytes:
-    """Run near/far PCM through a frame-based echo canceller.
-
-    ``near_pcm`` and ``far_pcm`` must be the same length. A trailing partial
-    frame is dropped rather than padded — a real streaming caller never
-    produces a short final frame, so processing one here would test
-    something a live pipeline never sees.
-    """
-    if len(near_pcm) != len(far_pcm):
-        raise ValueError(
-            f"near_pcm ({len(near_pcm)} bytes) and far_pcm ({len(far_pcm)} bytes) "
-            "must be the same length"
-        )
-    chunks: list[bytes] = []
-    for start in range(0, len(near_pcm) - frame_bytes + 1, frame_bytes):
-        end = start + frame_bytes
-        chunks.append(canceller.process(near_pcm[start:end], far_pcm[start:end]))
-    return b"".join(chunks)
-
-
-class StreamingEchoCanceller:
-    """Runs near/far PCM through a persistent canceller, one arbitrary-sized
-    chunk at a time.
-
-    ``apply_software_aec`` needs the whole recording up front; a live
-    ``stream_callback`` (``AudioHAL._start_full_duplex``) delivers PCM one
-    small chunk per callback and needs the same ``EchoCanceller`` instance —
-    and any partial-frame remainder — held across calls instead of restarted
-    each time.
-    """
-
-    def __init__(self, canceller: EchoCanceller, *, frame_bytes: int) -> None:
-        self._canceller = canceller
-        self._frame_bytes = frame_bytes
-        self._near_pending = bytearray()
-        self._far_pending = bytearray()
-
-    def process(self, near_chunk: bytes, far_chunk: bytes) -> bytes:
-        """Cancel echo from one chunk.
-
-        Returns cleaned PCM for however many whole frames are now available
-        (zero or more); any trailing partial frame is buffered for the next
-        call rather than dropped.
-        """
-        if len(near_chunk) != len(far_chunk):
-            raise ValueError(
-                f"near_chunk ({len(near_chunk)} bytes) and far_chunk ({len(far_chunk)} bytes) "
-                "must be the same length"
-            )
-        self._near_pending.extend(near_chunk)
-        self._far_pending.extend(far_chunk)
-
-        frame_bytes = self._frame_bytes
-        out = bytearray()
-        while len(self._near_pending) >= frame_bytes:
-            near_frame = bytes(self._near_pending[:frame_bytes])
-            far_frame = bytes(self._far_pending[:frame_bytes])
-            del self._near_pending[:frame_bytes]
-            del self._far_pending[:frame_bytes]
-            out.extend(self._canceller.process(near_frame, far_frame))
-        return bytes(out)

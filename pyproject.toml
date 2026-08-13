@@ -11,19 +11,10 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "curl-cffi>=0.15.0",
     "selectolax>=0.4.10",
-    "speexdsp>=0.1.1",
 ]
 
 [project.scripts]
 jaapje = "jaapje.__main__:main"
-
-[tool.uv.sources]
-# PyPI's sdist ships a SWIG-2.0.11-era pre-generated wrapper that imports the
-# `imp` module, removed in Python 3.12. vendor/speexdsp-python/ is the same
-# 0.1.1 source with that stale generated file deleted, so setuptools invokes
-# our installed SWIG (>=4) at build time instead, which generates Python
-# 3-compatible code. Nothing else about the package is changed.
-speexdsp = { path = "vendor/speexdsp-python" }
 
 [dependency-groups]
 dev = [

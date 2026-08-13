@@ -7,28 +7,19 @@ import os
 import signal
 import sys
 from pathlib import Path
-from typing import cast
 
 from dotenv import load_dotenv
 from google.genai import types
-from speexdsp import EchoCanceller as SpeexEchoCanceller
 
-from .aec import EchoCanceller as SoftwareEchoCanceller
-from .aec import StreamingEchoCanceller
 from .agent import JaapjeAgent, VadConfig
-from .audio import PLAYBACK_HARDWARE_RATE, SAMPLE_WIDTH, AudioHAL
-from .barge_in import BargeInPolicy, BargeInRung
+from .audio import AudioHAL, PlaybackSpeechGate
+from .config import GateConfig
 from .tools import create_registry
 
 logger = logging.getLogger("jaapje")
 
 ENV_PATH = Path(__file__).parent.parent.parent / ".env"
 PERSONALITY_PATH = Path(__file__).parent.parent.parent / "personality.txt"
-
-SOFTWARE_AEC_FRAME_SIZE = 256
-"""speexdsp frame size, samples — matches scripts/aec_probe.py's default."""
-SOFTWARE_AEC_FILTER_LENGTH = 2048
-"""speexdsp echo tail length, samples — matches scripts/aec_probe.py's default."""
 
 
 def resolve_device(hal: AudioHAL, value: str) -> int:
@@ -55,20 +46,6 @@ async def main_async() -> None:
         help="Audio output device index, or a name fragment (e.g. XVF3800)",
     )
     parser.add_argument(
-        "--barge-in-rung",
-        choices=[rung.value for rung in BargeInRung],
-        default=BargeInRung.TURN_GATED.value,
-        help="Spike #22 §9 fallback ladder rung (default: turn_gated, today's "
-        "behaviour — mic gated off while Jaapje plays or speaks)",
-    )
-    parser.add_argument(
-        "--blanking-window-ms",
-        type=float,
-        default=200.0,
-        help="§8 E2 — ms of mic audio dropped at the start of each playback "
-        "burst under the 'blanked' rung",
-    )
-    parser.add_argument(
         "--vad-start-sensitivity",
         choices=["low", "high"],
         default="low",
@@ -89,25 +66,38 @@ async def main_async() -> None:
         help="ms of server-side VAD silence needed to finish a user turn (default: 600)",
     )
     parser.add_argument(
-        "--software-aec",
+        "--no-barge-in-gate",
         action="store_true",
-        help="Run a persistent speexdsp echo canceller in the production "
-        "audio callback, using the exact mono chunk about to be played as "
-        "the far reference — a second-stage cleanup on top of hardware AEC "
-        "(streaming, unlike scripts/aec_probe.py's offline probe; §0.9 "
-        "measured it live, still fails C1, see docs/spike-22-aec-plan.md). "
-        "Only cancels echo on mic audio that the barge-in rung would "
-        "forward anyway, so it has no effect under the default 'turn_gated' "
-        "rung — pair with --barge-in-rung full to actually exercise it",
+        help="disable PlaybackSpeechGate entirely — forward every captured "
+        "frame unfiltered (no residual-echo suppression at all)",
     )
     parser.add_argument(
-        "--software-aec-filter-length",
+        "--gate-threshold-dbfs",
+        type=float,
+        default=-26.0,
+        help="dBFS level a 40ms frame must reach to count as active speech "
+        "(default: -26.0)",
+    )
+    parser.add_argument(
+        "--gate-window-ms",
         type=int,
-        default=SOFTWARE_AEC_FILTER_LENGTH,
-        help="speexdsp echo tail length, samples at 16kHz (default 2048 = "
-        "128ms) — needs to cover the room's real echo path (speaker delay + "
-        "reverb tail); too short and the filter can't model the echo no "
-        "matter how well it adapts. Only meaningful with --software-aec",
+        default=600,
+        help="sliding window over which active frames are counted (default: 600)",
+    )
+    parser.add_argument(
+        "--gate-min-active-ms",
+        type=int,
+        default=280,
+        help="active frame duration within the window required to open the "
+        "gate (default: 280)",
+    )
+    parser.add_argument(
+        "--gate-preroll-ms",
+        type=int,
+        default=800,
+        help="captured audio retained and released once the gate opens, so "
+        "Gemini hears the start of real speech instead of just what's left "
+        "after confirmation (default: 800)",
     )
     args = parser.parse_args()
 
@@ -119,30 +109,23 @@ async def main_async() -> None:
         logger.error("GEMINI_API_KEY is niet ingesteld in .env")
         sys.exit(1)
 
-    barge_in_policy = BargeInPolicy(
-        rung=BargeInRung(args.barge_in_rung),
-        blanking_window_seconds=args.blanking_window_ms / 1000.0,
-    )
-    software_aec = None
-    if args.software_aec:
-        canceller = cast(
-            SoftwareEchoCanceller,
-            SpeexEchoCanceller.create(
-                SOFTWARE_AEC_FRAME_SIZE,
-                args.software_aec_filter_length,
-                PLAYBACK_HARDWARE_RATE,
-                1,
-                1,
-            ),
+    hal = AudioHAL()
+    gate = None
+    if not args.no_barge_in_gate:
+        gate = PlaybackSpeechGate(
+            GateConfig(
+                threshold_dbfs=args.gate_threshold_dbfs,
+                window_ms=args.gate_window_ms,
+                min_active_ms=args.gate_min_active_ms,
+                preroll_ms=args.gate_preroll_ms,
+            )
         )
-        software_aec = StreamingEchoCanceller(
-            canceller, frame_bytes=SOFTWARE_AEC_FRAME_SIZE * SAMPLE_WIDTH
-        )
-    hal = AudioHAL(barge_in_policy=barge_in_policy, software_aec=software_aec)
-    logger.info("[Jaapje] Barge-in rung: %s", barge_in_policy.rung.value)
     logger.info(
-        "[Jaapje] Software AEC: %s",
-        f"enabled (filter_length={args.software_aec_filter_length})" if software_aec else "disabled",
+        "[Jaapje] Barge-in gate: %s",
+        f"enabled (threshold={args.gate_threshold_dbfs}dBFS, window={args.gate_window_ms}ms, "
+        f"min_active={args.gate_min_active_ms}ms, preroll={args.gate_preroll_ms}ms)"
+        if gate is not None
+        else "disabled",
     )
     personality = PERSONALITY_PATH.read_text(encoding="utf-8")
 
@@ -162,6 +145,7 @@ async def main_async() -> None:
         api_key=api_key,
         personality_prompt=personality,
         vad_config=vad_config,
+        gate=gate,
     )
     agent.print_devices()
 

@@ -1,17 +1,20 @@
 """PyAudio-based Hardware Abstraction Layer for audio I/O."""
 
 import asyncio
+import math
+import sys
 import threading
 import time
+from array import array
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import pyaudio
 
-from .aec import StreamingEchoCanceller
-from .barge_in import BargeInPolicy, BargeInRung
 from .capture import CaptureBridge, CapturedAudio
+from .config import GateConfig
 from .domain import PCMFormat
 from .playback import InterruptiblePCMBuffer, PlaybackActivity
 
@@ -38,41 +41,6 @@ PLAY_IDLE_TIMEOUT_SECONDS = 0.5
 before self-terminating, matching jaapje's prior on-demand stream lifecycle."""
 
 
-def downsample_24k_to_16k(data: bytes) -> bytes:
-    """Downsample 16-bit mono PCM from 24kHz to 16kHz (3:2 ratio).
-
-    For every 3 input samples, produces 2 output samples using linear interpolation.
-    Output[0] = Input[0], Output[1] = (Input[1] + Input[2]) / 2.
-    """
-    if not data:
-        return data
-    result = bytearray()
-    # Process 3 samples (6 bytes) at a time, producing 2 samples (4 bytes)
-    for i in range(0, len(data) - 4, 6):
-        lo0 = data[i]
-        hi0 = data[i + 1]
-        lo1 = data[i + 2]
-        hi1 = data[i + 3]
-        lo2 = data[i + 4]
-        hi2 = data[i + 5]
-        # Output sample 0 = input sample 0
-        result.append(lo0)
-        result.append(hi0)
-        # Output sample 1 = (input1 + input2) / 2
-        s1 = hi1 << 8 | lo1
-        if s1 >= 0x8000:
-            s1 -= 0x10000
-        s2 = hi2 << 8 | lo2
-        if s2 >= 0x8000:
-            s2 -= 0x10000
-        avg = (s1 + s2) >> 1
-        if avg < 0:
-            avg += 0x10000
-        result.append(avg & 0xFF)
-        result.append((avg >> 8) & 0xFF)
-    return bytes(result)
-
-
 def apply_gain(data: bytes, gain: float) -> bytes:
     """Apply linear gain to 16-bit PCM data. Clips to [-32768, 32767]."""
     if not data or gain == 1.0:
@@ -95,7 +63,12 @@ def apply_gain(data: bytes, gain: float) -> bytes:
 
 
 def select_pcm_channel(data: bytes, channel_index: int, channels: int) -> bytes:
-    """Extract one channel from interleaved 16-bit PCM."""
+    """Extract one channel from interleaved 16-bit PCM.
+
+    Superseded by ``extract_asr_channel`` for the live full-duplex path (it
+    also handles S32_LE capture); kept because scripts/aec_probe.py still
+    uses it for its offline probes.
+    """
     if channels == 1:
         return data
     frame_width = channels * SAMPLE_WIDTH
@@ -122,7 +95,11 @@ def find_device_index(pa: pyaudio.PyAudio, name_fragment: str) -> int:
 
 
 def mono_to_stereo(data: bytes) -> bytes:
-    """Duplicate 16-bit mono PCM into stereo PCM for XVF3800 hardware playback."""
+    """Duplicate 16-bit mono PCM into stereo PCM for XVF3800 hardware playback.
+
+    Superseded by ``mono_pcm16_to_stereo`` for the live full-duplex path;
+    kept because scripts/aec_probe.py still uses it for its offline probes.
+    """
     if not data:
         return data
     result = bytearray(len(data) * 2)
@@ -133,6 +110,185 @@ def mono_to_stereo(data: bytes) -> bytes:
         result[out + SAMPLE_WIDTH : out + (SAMPLE_WIDTH * 2)] = sample
         out += SAMPLE_WIDTH * 2
     return bytes(result)
+
+
+def _little_endian_array(typecode: str, data: bytes) -> array[int]:
+    values: array[int] = array(typecode)
+    values.frombytes(data)
+    if sys.byteorder != "little":
+        values.byteswap()
+    return values
+
+
+def _as_little_endian_bytes(values: array[int]) -> bytes:
+    if sys.byteorder == "little":
+        return values.tobytes()
+    copy = array(values.typecode, values)
+    copy.byteswap()
+    return copy.tobytes()
+
+
+def extract_asr_channel(
+    interleaved: bytes,
+    *,
+    channels: int,
+    sample_width: int,
+    asr_channel: int = 1,
+) -> bytes:
+    """Extract XVF3800 channel 1 and return signed little-endian PCM16.
+
+    The USB firmware exposes conference audio on channel 0 and the processed
+    ASR/AEC beam on channel 1. Its native samples are commonly S32_LE, though
+    ALSA/PortAudio may also expose an S16_LE conversion.
+    """
+    if channels < 2:
+        raise ValueError("XVF3800 capture must expose at least two channels")
+    if not 0 <= asr_channel < channels:
+        raise ValueError("ASR channel is outside the interleaved stream")
+
+    if sample_width == 2:
+        source = _little_endian_array("h", interleaved)
+        mono = array("h", source[asr_channel::channels])
+    elif sample_width == 4:
+        source = _little_endian_array("i", interleaved)
+        mono = array(
+            "h",
+            (max(-32768, min(32767, value >> 16)) for value in source[asr_channel::channels]),
+        )
+    else:
+        raise ValueError(f"unsupported sample width: {sample_width}")
+    return _as_little_endian_bytes(mono)
+
+
+def mono_pcm16_to_stereo(pcm: bytes, *, output_sample_width: int) -> bytes:
+    """Duplicate Gemini mono PCM onto L and R for XVF3800 playback.
+
+    The left playback channel is the hardware AEC reference. Duplicating is
+    intentional: the user hears normal mono and the reference is never empty.
+    """
+    source = _little_endian_array("h", pcm)
+    if output_sample_width == 2:
+        stereo = array("h")
+        for value in source:
+            stereo.extend((value, value))
+    elif output_sample_width == 4:
+        stereo = array("i")
+        for value in source:
+            expanded = value << 16
+            stereo.extend((expanded, expanded))
+    else:
+        raise ValueError(f"unsupported sample width: {output_sample_width}")
+    return _as_little_endian_bytes(stereo)
+
+
+def pcm16_rms_dbfs(pcm: bytes) -> float:
+    samples = _little_endian_array("h", pcm)
+    if not samples:
+        return -120.0
+    power = sum(value * value for value in samples) / len(samples)
+    return 10 * math.log10(max(power, 1e-12) / (32768**2))
+
+
+class PlaybackSpeechGate:
+    """Suppress short residual-echo bursts while retaining real barge-in.
+
+    The gate is active only while physical playback is active. It keeps a
+    pre-roll and opens after enough energetic 40 ms frames occur in a sliding
+    window. Before opening it emits equal-duration silence, keeping Gemini's
+    realtime input stream continuous.
+    """
+
+    def __init__(
+        self,
+        config: GateConfig | None = None,
+    ) -> None:
+        gate_config = config or GateConfig()
+        self.threshold_dbfs = gate_config.threshold_dbfs
+        self.frame_ms = gate_config.frame_ms
+        self.window_frames = gate_config.window_ms // gate_config.frame_ms
+        self.required_frames = gate_config.min_active_ms // gate_config.frame_ms
+        self.preroll_frames = gate_config.preroll_ms // gate_config.frame_ms
+        self._activity: deque[bool] = deque(maxlen=self.window_frames)
+        self._preroll: deque[bytes] = deque(maxlen=self.preroll_frames)
+        self._open = False
+        self._confirmation_latency_ms = 0.0
+
+    def reset(self) -> None:
+        self._activity.clear()
+        self._preroll.clear()
+        self._open = False
+        self._confirmation_latency_ms = 0.0
+
+    def process(self, pcm: bytes, *, playback_active: bool) -> list[bytes]:
+        if not playback_active:
+            self.reset()
+            return [pcm]
+        if self._open:
+            return [pcm]
+
+        self._preroll.append(pcm)
+        active = pcm16_rms_dbfs(pcm) >= self.threshold_dbfs
+        self._activity.append(active)
+        if sum(self._activity) >= self.required_frames:
+            self._open = True
+            first_active = next(
+                index for index, frame_active in enumerate(self._activity) if frame_active
+            )
+            self._confirmation_latency_ms = (
+                len(self._activity) - first_active
+            ) * self.frame_ms
+            buffered = list(self._preroll)
+            self._preroll.clear()
+            return buffered
+        return [bytes(len(pcm))]
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    @property
+    def confirmation_latency_ms(self) -> float:
+        """Callback-frame time from first qualifying frame through opening."""
+        return self._confirmation_latency_ms
+
+
+class StreamingLinearResampler:
+    """Stateful mono PCM16 resampler suitable for Gemini's small chunks."""
+
+    def __init__(self, input_rate: int, output_rate: int) -> None:
+        if input_rate <= 0 or output_rate <= 0:
+            raise ValueError("sample rates must be positive")
+        self.input_rate = input_rate
+        self.output_rate = output_rate
+        self._step = input_rate / output_rate
+        self._samples: list[int] = []
+        self._position = 0.0
+
+    def reset(self) -> None:
+        self._samples.clear()
+        self._position = 0.0
+
+    def process(self, pcm: bytes) -> bytes:
+        incoming = _little_endian_array("h", pcm)
+        self._samples.extend(incoming)
+        output = array("h")
+
+        while self._position + 1 < len(self._samples):
+            left_index = int(self._position)
+            fraction = self._position - left_index
+            left = self._samples[left_index]
+            right = self._samples[left_index + 1]
+            value = round(left + (right - left) * fraction)
+            output.append(max(-32768, min(32767, value)))
+            self._position += self._step
+
+        # Retain one sample before the next interpolation point so adjacent
+        # Gemini chunks remain phase-continuous.
+        discard = min(int(self._position), max(0, len(self._samples) - 1))
+        if discard:
+            del self._samples[:discard]
+            self._position -= discard
+        return _as_little_endian_bytes(output)
 
 
 @dataclass
@@ -151,26 +307,13 @@ class AudioConfig:
 class AudioHAL:
     """Cross-platform audio capture and playback via PyAudio."""
 
-    def __init__(
-        self,
-        config: AudioConfig | None = None,
-        barge_in_policy: BargeInPolicy | None = None,
-        software_aec: StreamingEchoCanceller | None = None,
-    ) -> None:
+    def __init__(self, config: AudioConfig | None = None) -> None:
         self.config = config or AudioConfig()
-        # TURN_GATED (today's behaviour) is the default so that constructing an
-        # AudioHAL without an explicit policy can never silently start allowing
-        # self-interrupts — see spike-22-aec-plan.md §1.3.
-        self.barge_in_policy = barge_in_policy or BargeInPolicy(rung=BargeInRung.TURN_GATED)
-        # None (the default) leaves the full-duplex callback's forwarded mic
-        # audio untouched — software AEC is opt-in via --software-aec.
-        self.software_aec = software_aec
         self._pa: pyaudio.PyAudio | None = None
         self._input_stream: pyaudio.Stream | None = None
         self._output_stream: pyaudio.Stream | None = None
         self._input_device_index: int | None = None
         self._output_device_index: int | None = None
-        self._model_speaking: bool = False
 
         cfg = self.config
         self._playback_format = PCMFormat(
@@ -188,6 +331,7 @@ class AudioHAL:
         self._playback_meta_lock = threading.Lock()
         self._playback_started_at: float | None = None
         self._play_last_enqueue: float = 0.0
+        self._resampler = StreamingLinearResampler(GEMINI_OUTPUT_RATE, cfg.playback_hardware_rate)
 
         self._capture_format = PCMFormat(
             sample_rate=cfg.input_sample_rate,
@@ -195,9 +339,6 @@ class AudioHAL:
             sample_width=cfg.sample_width,
         )
         self._capture_bridge: CaptureBridge | None = None
-
-    def set_model_speaking(self, speaking: bool) -> None:
-        self._model_speaking = speaking
 
     def is_playing(self) -> bool:
         return self._playback.snapshot().queued_bytes > 0
@@ -331,25 +472,36 @@ class AudioHAL:
         stream.stop_stream()
         stream.close()
 
-    def enqueue_audio(self, pcm_data: bytes) -> None:
+    def enqueue_audio(self, pcm_data: bytes, source_rate: int) -> None:
+        """Resample model audio (at ``source_rate``) to the hardware playback
+        rate and enqueue it."""
+        if source_rate != self._resampler.input_rate:
+            self._resampler = StreamingLinearResampler(
+                source_rate, self.config.playback_hardware_rate
+            )
+        resampled = self._resampler.process(pcm_data)
+        if not resampled:
+            return
         if self._playback.snapshot().queued_bytes == 0:
             # §8 E2 — the buffer was empty, so this is the start of a new
             # playback burst (silence -> audio), the moment the blanking
             # window measures from.
             with self._playback_meta_lock:
                 self._playback_started_at = time.time()
-        self._playback.append(pcm_data)
+        self._playback.append(resampled)
         with self._playback_meta_lock:
             self._play_last_enqueue = time.time()
         self._ensure_output_stream()
 
     def clear_playback(self) -> None:
         self._playback.interrupt()
+        self._resampler.reset()
         with self._playback_meta_lock:
             self._playback_started_at = None
 
     def finish_turn(self) -> None:
         self._playback.finish_turn()
+        self._resampler.reset()
 
     def flush_audio(self, timeout: float = 2.0) -> None:
         deadline = time.time() + timeout
@@ -410,36 +562,36 @@ class AudioHAL:
             # processing — see capture.py's CaptureBridge.reserve().
             reservation = self._capture_bridge.reserve()
 
-            playing, seconds_since_playback_start = self._playback_state()
-
-            # Output: queued data is mono; hardware stream is stereo. Render
-            # here (rather than at return time) because software AEC's "far"
-            # reference is this exact mono chunk — the PCM about to hit the
-            # speaker this callback, before mono_to_stereo.
+            # Output: queued data is mono; hardware stream is stereo.
             render = self._playback.render(mono_chunk_size)
             self._playback_activity.observe(render)
             mono = render.data
 
             # The XVF3800 USB firmware exposes two processed input channels:
-            # channel 0 = conference, channel 1 = ASR. Gemini should receive ASR.
-            if in_data and self.barge_in_policy.should_forward_mic_audio(
-                is_playing=playing,
-                model_speaking=self._model_speaking,
-                seconds_since_playback_start=seconds_since_playback_start,
-            ):
-                near = select_pcm_channel(
-                    in_data, channel_index=1, channels=cfg.xvf3800_hardware_channels
+            # channel 0 = conference, channel 1 = ASR. Gemini should receive
+            # ASR. No gating decision is made here — every captured frame is
+            # published, tagged with whether playback is acoustically active;
+            # PlaybackSpeechGate makes the forward/suppress decision
+            # downstream, in the async consumer (agent.py's audio sender),
+            # since it needs a sliding window of frames to decide, not a
+            # single callback's worth.
+            if in_data:
+                near = extract_asr_channel(
+                    in_data,
+                    channels=cfg.xvf3800_hardware_channels,
+                    sample_width=cfg.sample_width,
                 )
-                if self.software_aec is not None:
-                    near = self.software_aec.process(near, mono)
                 self._capture_bridge.publish(
                     data=near,
                     format=self._capture_format,
                     reservation=reservation,
-                    playback_active=playing,
+                    playback_active=self._playback_activity.is_active(),
                 )
 
-            return (mono_to_stereo(mono), pyaudio.paContinue)
+            return (
+                mono_pcm16_to_stereo(mono, output_sample_width=cfg.sample_width),
+                pyaudio.paContinue,
+            )
 
         self._output_stream = pa.open(
             format=cfg.format,
