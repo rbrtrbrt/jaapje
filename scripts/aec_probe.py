@@ -35,12 +35,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
+import math
 import os
 import subprocess
 import sys
 import time
 import wave
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import pyaudio
@@ -49,9 +51,13 @@ from speexdsp import EchoCanceller
 from jaapje.aec import (
     CANCELLING_MARGIN_DB,
     EchoVerdict,
+    GateThresholdReport,
     OutputCheck,
     apply_software_aec,
+    evaluate_gate_threshold,
+    frame_levels_dbfs,
     measure_echo_floor,
+    percentile,
     rms_dbfs,
 )
 from jaapje.audio import (
@@ -86,6 +92,21 @@ SILENT_TAP_DBFS = -90.0
 
 CLIPPING_DBFS = -3.0
 """A reference this hot is clipped, and the AEC cannot converge on it (B3-c)."""
+
+GATE_FRAME_MS = 20.0
+"""Frame size for gate-profile/gate-compare — short enough to catch the onset
+transient §0.6/§0.7 found false triggers cluster in, without so many frames
+that the percentile tables become unreadable."""
+
+ONSET_WINDOW_SECONDS = 1.0
+"""§0.6: 70-100% of confirmed false triggers fired under 1s into a playback
+burst. gate-profile reports this window separately because it's the
+highest-risk region for any threshold, not just the whole-capture average."""
+
+GATE_PROFILE_DIR = REPO_ROOT / "recordings" / "aec-gate"
+"""Where gate-profile writes its CSVs, so an echo run and a speech run — done
+in separate live sessions, per §12/§6 C3's live-with-Robert-in-the-room
+methodology — can be compared later by gate-compare."""
 
 
 # ── device access ────────────────────────────────────────────────────────────
@@ -272,7 +293,9 @@ def cmd_echo_floor(args: argparse.Namespace) -> int:
     source = load_source(args.source)
     pa = pyaudio.PyAudio()
     try:
-        device = args.device_index if args.device_index is not None else find_device(pa, args.device)
+        device = (
+            args.device_index if args.device_index is not None else find_device(pa, args.device)
+        )
         print(f"Device [{device}] {pa.get_device_info_by_index(device)['name']}")
 
         with duplex_stream(pa, device) as stream:
@@ -280,9 +303,7 @@ def cmd_echo_floor(args: argparse.Namespace) -> int:
             noise_pcm = capture(stream, args.quiet_seconds, RIGHT_CHANNEL)
 
             print(f"Playing {args.play_seconds:.0f}s of audio, recording the ASR channel...")
-            echo_pcm = play_and_capture(
-                stream, source, args.play_seconds, RIGHT_CHANNEL, args.gain
-            )
+            echo_pcm = play_and_capture(stream, source, args.play_seconds, RIGHT_CHANNEL, args.gain)
     finally:
         pa.terminate()
 
@@ -318,7 +339,9 @@ def cmd_software_aec(args: argparse.Namespace) -> int:
     source = load_source(args.source)
     pa = pyaudio.PyAudio()
     try:
-        device = args.device_index if args.device_index is not None else find_device(pa, args.device)
+        device = (
+            args.device_index if args.device_index is not None else find_device(pa, args.device)
+        )
         print(f"Device [{device}] {pa.get_device_info_by_index(device)['name']}")
 
         with duplex_stream(pa, device) as stream:
@@ -338,11 +361,12 @@ def cmd_software_aec(args: argparse.Namespace) -> int:
     )
 
     canceller = EchoCanceller.create(args.frame_size, args.filter_length, SAMPLE_RATE, 1, 1)
-    cleaned_pcm = apply_software_aec(
-        near_pcm, far_pcm, canceller, frame_bytes=args.frame_size * 2
-    )
+    cleaned_pcm = apply_software_aec(near_pcm, far_pcm, canceller, frame_bytes=args.frame_size * 2)
     cleaned = measure_echo_floor(
-        noise_pcm=noise_pcm, echo_pcm=cleaned_pcm, output_check=output_check, sample_rate=SAMPLE_RATE
+        noise_pcm=noise_pcm,
+        echo_pcm=cleaned_pcm,
+        output_check=output_check,
+        sample_rate=SAMPLE_RATE,
     )
 
     print(f"\n  noise floor               {baseline.noise_floor_dbfs:7.2f} dBFS")
@@ -361,12 +385,172 @@ def cmd_software_aec(args: argparse.Namespace) -> int:
     return 0 if cleaned.verdict is EchoVerdict.CANCELLING else 1
 
 
+def frame_bytes_for(frame_ms: float, sample_rate: int) -> int:
+    return int(sample_rate * frame_ms / 1000.0) * 2  # 16-bit mono
+
+
+def write_level_csv(path: Path, frame_seconds: float, levels: Sequence[float]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["elapsed_s", "dbfs"])
+        for i, level in enumerate(levels):
+            writer.writerow([f"{i * frame_seconds:.4f}", f"{level:.4f}"])
+
+
+def read_level_csv(path: Path) -> list[tuple[float, float]]:
+    """(elapsed_s, dbfs) rows written by ``write_level_csv``."""
+    with path.open(newline="") as f:
+        reader = csv.reader(f)
+        next(reader, None)  # header
+        return [(float(row[0]), float(row[1])) for row in reader]
+
+
+def print_level_summary(label: str, levels: Sequence[float]) -> None:
+    if not levels:
+        print(f"  {label}: no frames")
+        return
+    pcts = {p: percentile(levels, p) for p in (10, 50, 90, 95, 99, 100)}
+    print(
+        f"  {label:<20} n={len(levels):<6} "
+        f"p10 {pcts[10]:7.2f}  p50 {pcts[50]:7.2f}  p90 {pcts[90]:7.2f}  "
+        f"p95 {pcts[95]:7.2f}  p99 {pcts[99]:7.2f}  max {pcts[100]:7.2f}  dBFS"
+    )
+
+
+def cmd_gate_profile(args: argparse.Namespace) -> int:
+    """Frame-level residual-echo or real-speech capture — the data a
+    noise-gate threshold needs, which ``echo-floor``'s one aggregate margin
+    can't provide (see docs/spike-22-aec-plan.md §0.2/§0.6/§0.7: false
+    triggers cluster in the first second of playback and ASR occasionally
+    transcribes fragments of the residual, neither visible in an average).
+    """
+    frame_bytes = frame_bytes_for(args.frame_ms, SAMPLE_RATE)
+    frame_seconds = args.frame_ms / 1000.0
+    pa = pyaudio.PyAudio()
+    try:
+        device = (
+            args.device_index if args.device_index is not None else find_device(pa, args.device)
+        )
+        print(f"Device [{device}] {pa.get_device_info_by_index(device)['name']}")
+
+        with duplex_stream(pa, device) as stream:
+            if args.mode == "echo":
+                source = load_source(args.source)
+                print(
+                    f"Recording {args.quiet_seconds:.0f}s of silence first, to give a real onset..."
+                )
+                capture(stream, args.quiet_seconds, RIGHT_CHANNEL)
+                print(f"Playing {args.seconds:.0f}s of audio, recording the ASR channel...")
+                pcm = play_and_capture(stream, source, args.seconds, RIGHT_CHANNEL, args.gain)
+            else:
+                input(
+                    f"\nSpeak naturally, at a normal volume, ~2-2.5m from the device, "
+                    f"for {args.seconds:.0f}s once recording starts. Press Enter when ready..."
+                )
+                print("Recording...")
+                pcm = capture(stream, args.seconds, RIGHT_CHANNEL)
+    finally:
+        pa.terminate()
+
+    levels = frame_levels_dbfs(pcm, frame_bytes=frame_bytes)
+    if not levels:
+        print("\n  No frames captured — capture was shorter than one frame.")
+        return 1
+
+    print()
+    print_level_summary("all frames", levels)
+    if args.mode == "echo":
+        onset_count = max(1, int(ONSET_WINDOW_SECONDS / frame_seconds))
+        print_level_summary(f"onset (<{ONSET_WINDOW_SECONDS:.0f}s)", levels[:onset_count])
+        print_level_summary("sustained", levels[onset_count:])
+
+    out_path = args.out or (GATE_PROFILE_DIR / f"{args.mode}-{int(time.time())}.csv")
+    write_level_csv(out_path, frame_seconds, levels)
+    print(f"\n  Saved {len(levels)} frames ({args.frame_ms:.0f}ms each) to {out_path}")
+    print("  Compare a matching echo/speech pair with: task aec-probe -- gate-compare")
+    return 0
+
+
+GATE_THRESHOLD_STEP_DB = 1.0
+
+
+def cmd_gate_compare(args: argparse.Namespace) -> int:
+    """Sweep candidate noise-gate thresholds against a saved echo-residual
+    profile and a saved real-speech profile (both from ``gate-profile``),
+    reporting the leak/pass trade-off at each rather than picking one —
+    matching §6/§12's "the operator's ear" pattern: a table, not a verdict.
+    """
+    echo_rows = read_level_csv(args.echo)
+    speech_rows = read_level_csv(args.speech)
+    echo_levels = [dbfs for _, dbfs in echo_rows]
+    speech_levels = [dbfs for _, dbfs in speech_rows]
+    onset_levels = [dbfs for elapsed, dbfs in echo_rows if elapsed < ONSET_WINDOW_SECONDS]
+    if not echo_levels or not speech_levels:
+        print("Both --echo and --speech must contain at least one frame.")
+        return 1
+
+    print(f"echo   : {args.echo}")
+    print_level_summary("all frames", echo_levels)
+    print_level_summary(f"onset (<{ONSET_WINDOW_SECONDS:.0f}s)", onset_levels)
+    print(f"speech : {args.speech}")
+    print_level_summary("all frames", speech_levels)
+
+    lo = math.floor(min(echo_levels))
+    hi = math.ceil(max(speech_levels))
+    print(f"\n  {'threshold':>10}  {'echo leak':>10}  {'onset leak':>11}  {'speech pass':>12}")
+    best: GateThresholdReport | None = None
+    threshold = float(lo)
+    while threshold <= hi:
+        report = evaluate_gate_threshold(
+            echo_frames_dbfs=echo_levels, speech_frames_dbfs=speech_levels, threshold_dbfs=threshold
+        )
+        onset_leak_str = "n/a"
+        if onset_levels:
+            onset_report = evaluate_gate_threshold(
+                echo_frames_dbfs=onset_levels,
+                speech_frames_dbfs=speech_levels,
+                threshold_dbfs=threshold,
+            )
+            onset_leak_str = f"{onset_report.echo_leak_rate:.1%}"
+        print(
+            f"  {threshold:9.1f}  {report.echo_leak_rate:9.1%}  "
+            f"{onset_leak_str:>11}  {report.speech_pass_rate:11.1%}"
+        )
+        if report.speech_pass_rate >= args.min_speech_pass_rate and (
+            best is None or report.echo_leak_rate < best.echo_leak_rate
+        ):
+            best = report
+        threshold += GATE_THRESHOLD_STEP_DB
+
+    print()
+    if best is None:
+        print(
+            f"  No threshold keeps speech_pass_rate >= {args.min_speech_pass_rate:.0%} — "
+            "no amplitude gate can work here without also cutting real speech."
+        )
+        return 1
+    print(
+        f"  Best candidate keeping speech_pass_rate >= {args.min_speech_pass_rate:.0%}: "
+        f"{best.threshold_dbfs:.1f} dBFS "
+        f"(echo leak {best.echo_leak_rate:.1%}, speech pass {best.speech_pass_rate:.1%})"
+    )
+    if best.echo_leak_rate > 0:
+        print(
+            "  Leak is nonzero: some echo-residual frames still cross this threshold and "
+            "would reach Gemini un-gated — see docs/spike-22-aec-plan.md §0.11."
+        )
+    return 0 if best.echo_leak_rate == 0 else 1
+
+
 def cmd_reference_tap(args: argparse.Namespace) -> int:
     """B3 — is the echo canceller receiving a reference signal at all?"""
     source = load_source(args.source)
     pa = pyaudio.PyAudio()
     try:
-        device = args.device_index if args.device_index is not None else find_device(pa, args.device)
+        device = (
+            args.device_index if args.device_index is not None else find_device(pa, args.device)
+        )
         with borrowed_right_channel(args.xvf_host) as select_mux:
             select_mux(*REFERENCE_TAP_MUX)
             print("Routed the AEC's own reference (category 12) to the right capture channel.")
@@ -421,7 +605,9 @@ def cmd_compare_taps(args: argparse.Namespace) -> int:
     levels: dict[tuple[int, int], float] = {}
     pa = pyaudio.PyAudio()
     try:
-        device = args.device_index if args.device_index is not None else find_device(pa, args.device)
+        device = (
+            args.device_index if args.device_index is not None else find_device(pa, args.device)
+        )
         with borrowed_right_channel(args.xvf_host) as select_mux:
             print()
             for route, label in TAP_SURVEY:
@@ -490,11 +676,48 @@ def main() -> int:
         help="second-stage speexdsp cleanup on top of hardware AEC",
     )
     software.add_argument("--quiet-seconds", type=float, default=5.0)
-    software.add_argument("--frame-size", type=int, default=256, help="speexdsp frame size, samples")
+    software.add_argument(
+        "--frame-size", type=int, default=256, help="speexdsp frame size, samples"
+    )
     software.add_argument(
         "--filter-length", type=int, default=2048, help="speexdsp echo tail length, samples"
     )
     software.set_defaults(func=cmd_software_aec)
+
+    gate_profile = sub.add_parser(
+        "gate-profile",
+        parents=[common],
+        help="§0.11 — frame-level dBFS capture for a noise-gate threshold study",
+    )
+    gate_profile.add_argument("--mode", choices=["echo", "speech"], required=True)
+    gate_profile.add_argument("--seconds", type=float, default=20.0, help="capture duration")
+    gate_profile.add_argument(
+        "--quiet-seconds", type=float, default=3.0, help="echo mode: silence before playback starts"
+    )
+    gate_profile.add_argument("--frame-ms", type=float, default=GATE_FRAME_MS)
+    gate_profile.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="CSV path (default: recordings/aec-gate/<mode>-<ts>.csv)",
+    )
+    gate_profile.set_defaults(func=cmd_gate_profile)
+
+    gate_compare = sub.add_parser(
+        "gate-compare",
+        help="§0.11 — sweep candidate thresholds against two gate-profile CSVs",
+    )
+    gate_compare.add_argument("--echo", type=Path, required=True, help="echo-mode gate-profile CSV")
+    gate_compare.add_argument(
+        "--speech", type=Path, required=True, help="speech-mode gate-profile CSV"
+    )
+    gate_compare.add_argument(
+        "--min-speech-pass-rate",
+        type=float,
+        default=0.95,
+        help="floor on real speech let through when picking the reported best threshold",
+    )
+    gate_compare.set_defaults(func=cmd_gate_compare)
 
     tap = sub.add_parser(
         "reference-tap",

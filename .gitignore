@@ -47,6 +47,9 @@ env/
 *~
 .editorconfig
 
+# Claude Code local settings (machine-specific)
+.claude/settings.local.json
+
 # Logs
 *.log
 logs/

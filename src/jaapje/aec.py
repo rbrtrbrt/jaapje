@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -132,6 +133,74 @@ def measure_echo_floor(
         echo_floor_dbfs=rms_dbfs(echo_pcm),
         per_second_dbfs=per_second,
         output_check=output_check,
+    )
+
+
+def frame_levels_dbfs(pcm: bytes, *, frame_bytes: int) -> tuple[float, ...]:
+    """dBFS RMS of each fixed-size frame in ``pcm``, in capture order.
+
+    ``measure_echo_floor`` only reports one aggregate RMS over the whole
+    capture, which hides peaks — spike #22's C1 measurements found ASR
+    occasionally transcribing recognisable fragments of the residual (§0.5)
+    and false barge-in triggers clustering in the first second of playback
+    (§0.6/§0.7), neither visible in an aggregate number. This is the
+    finer-grained ruler a noise-gate threshold needs. A trailing partial
+    frame is dropped, matching ``apply_software_aec``.
+    """
+    return tuple(
+        rms_dbfs(pcm[start : start + frame_bytes])
+        for start in range(0, len(pcm) - frame_bytes + 1, frame_bytes)
+    )
+
+
+def percentile(values: Sequence[float], pct: float) -> float:
+    """Linear-interpolated percentile of ``values`` (``pct`` in ``[0, 100]``)."""
+    if not values:
+        raise ValueError("percentile of an empty sequence")
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    lo, hi = math.floor(rank), math.ceil(rank)
+    if lo == hi:
+        return ordered[int(rank)]
+    frac = rank - lo
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
+
+
+@dataclass(frozen=True)
+class GateThresholdReport:
+    """How cleanly one candidate noise-gate threshold splits echo residual
+    from real speech, given frame-level dBFS samples of each."""
+
+    threshold_dbfs: float
+    echo_leak_rate: float
+    """Fraction of echo-residual frames AT/ABOVE the threshold — echo that a
+    gate at this level would still pass through to Gemini."""
+    speech_pass_rate: float
+    """Fraction of real-speech frames AT/ABOVE the threshold — genuine
+    speech a gate at this level would still let through."""
+
+
+def evaluate_gate_threshold(
+    *,
+    echo_frames_dbfs: Sequence[float],
+    speech_frames_dbfs: Sequence[float],
+    threshold_dbfs: float,
+) -> GateThresholdReport:
+    """Score one candidate threshold against measured echo and speech frames.
+
+    A perfect gate scores ``echo_leak_rate == 0`` and ``speech_pass_rate ==
+    1``; real data will trade one against the other, which is why this
+    reports both rather than collapsing them into a single pass/fail verdict
+    (see §0.2's finding that there may be no clean separation at all).
+    """
+    echo_leak = sum(1 for v in echo_frames_dbfs if v >= threshold_dbfs) / len(echo_frames_dbfs)
+    speech_pass = sum(1 for v in speech_frames_dbfs if v >= threshold_dbfs) / len(
+        speech_frames_dbfs
+    )
+    return GateThresholdReport(
+        threshold_dbfs=threshold_dbfs, echo_leak_rate=echo_leak, speech_pass_rate=speech_pass
     )
 
 

@@ -3,7 +3,7 @@
 **Created**: 2026-08-02
 **Context**: Spike #22 in [spike-execution-plan.md](spike-execution-plan.md); hardware
 facts in [xvf3800-notes.md](xvf3800-notes.md)
-**Status**: 2026-08-05 — **hardware AEC works** (C2 and C5 pass). Phase A is
+**Status**: 2026-08-06 — **hardware AEC works** (C2 and C5 pass). Phase A is
 partial: only A1 was built. Phase C was not needed. **Phase E is built and
 wired in** (`BargeInPolicy`, §8 E1/E2/E4). Eight live C1 measurements — rung 1
 FULL (§0.1), rung 2 BLANKED at 1500ms (§0.2), FULL with Gemini's own VAD
@@ -25,7 +25,12 @@ remains an open investigation — no rung tried so far ships barge-in, and
 untried levers remain (§0.3, combining §0.9 with a firmware knob, a
 `filter_length` below the 2048 default, the residual-echo-suppression
 preprocessor pairing §0.10 notes the vendored speexdsp binding doesn't
-expose).**
+expose, and disabling Gemini's own VAD in favour of manually-signalled
+activity — §0.12, not yet attempted). An amplitude-based mic noise gate
+(§0.11) was tried and **ruled out** on real measured data (2026-08-06):
+AEC residual of Jaapje's actual voice and real user speech at ~2-2.5m have
+near-indistinguishable frame-level amplitude distributions, so no static
+threshold separates them.**
 
 ## 0. Results (2026-08-05)
 
@@ -91,7 +96,12 @@ C3). No hardware change was needed — the speaker stays on JST.
   binding, and the rest of the firmware-knob space (`PP_DTSENSITIVE=11..15`,
   other `PP_FMIN_SPEINDEX` values, especially below the `1300` baseline —
   see `xvf_host --list-commands`; §0.5/§0.7/§0.8 each tried one value in
-  isolation, never combined).
+  isolation, never combined). An amplitude-based mic noise gate (§0.11) was
+  tried and ruled out with real measured data — no static threshold
+  separates AEC residual of Jaapje's actual voice from real user speech.
+  Still untried: disabling Gemini's own VAD entirely in favour of
+  manually-signalled activity (§0.12) — a mechanism-level change, not
+  another tuning knob.
 - **Phase A is still partial as a *harness*, though A2's measurement now has
   real data.** §4 promised three repeatable commands; only A1 (`echo-floor`)
   exists as a script, plus the B3/B4 probes and now `software-aec`. A2
@@ -514,6 +524,170 @@ Chime-and-confirm protocol followed, extended this run with two new distinct chi
 **5 `Onderbroken` events fired — Robert confirmed all 5 as false ("none of the 5 were me").** Per his request, the full transcript was shown before the interrupt table this time (rather than isolated snippets), to help him recall each moment. Several odd/foreign transcription fragments occurred near the interrupts ("viejo", "Ego", "Yo salí.", "でかい です。", "Então.") — consistent with this spike's established ASR-hallucinates-on-residual-echo mechanism, but **not independently confirmed** (Robert didn't answer that part of the question) — recorded as unconfirmed, not assumed.
 
 **Conclusion: `filter_length=8192` does not clear C1, and on this session's evidence is a regression relative to the 2048 default, not an improvement** — 5/5 confirmed false here vs. §0.9's 2 confirmed false (of 6 total, 2 genuine, 2 unconfirmed) over a comparable ~4-minute window. This is the opposite of the predicted direction (a longer tail was expected to help, not hurt) and is a single small sample from a different conversation, so it is not proof `filter_length=8192` is categorically worse — but it does mean the free/cheap parameter-sweep lever did not pay off on its first try. A plausible mechanism, not investigated further this session: a longer filter has more coefficients to adapt and typically needs more echo-only (non-double-talk) signal to converge well; this conversation had near-continuous back-and-forth with short turns, which may leave a longer filter less converged, not more, producing more residual rather than less. Reverted to the `2048` default for any further live testing until a real sweep (multiple values, ideally with a longer or quieter-turn-taking session) says otherwise. Not yet tried: a value *below* 2048; the residual-echo-suppression preprocessor pairing (`SpeexPreprocessState` + `SPEEX_PREPROCESS_SET_ECHO_STATE`) that the vendored `speexdsp-python` binding doesn't currently expose at all (see `vendor/speexdsp-python/src/echo_canceller.h`) — plausibly a bigger lever than either tuning knob, but requires extending the C++/SWIG wrapper, not a config change.
+
+### 0.11 An amplitude-based mic noise gate — measured live: no usable threshold exists (2026-08-05/06)
+
+Robert proposed gating the mic signal to hard silence below a threshold:
+true digital zero has no spectral structure for a VAD/ASR to key on, and
+with hardware AEC already pushing the residual down near the noise floor
+(§0), there may be room for a threshold that sits above the residual but
+below real speech at the ~2-2.5m the user is normally within. §0.2's "a
+simple amplitude-based noise gate cannot help... there is no amplitude gap"
+conclusion was re-examined against this and found to overstate its case: it
+was drawn from `measure_echo_floor`'s one aggregate 30s RMS number, not any
+per-frame or peak measurement. §0.6/§0.7's onset-clustering finding (70-100%
+of confirmed false triggers fire under 1s into a burst) and §0.5's "boxers"
+event (ASR transcribing a recognisable fragment of Jaapje's own word
+mid-residual) both suggest the residual's *peaks* run higher than its RMS
+average implies — whether those peaks still separate from real speech is
+the actual open question, and nobody had measured it.
+
+Also re-examined: citing `PP_DTSENSITIVE`'s failure (§0.5) as evidence
+against gating in general doesn't hold up on its own. It is one opaque
+vendor DSP parameter, tried at a single non-default value, layered on the
+AGC/gain leftovers §0 already flags as unvetted, with zero visibility into
+its internals — not equivalent to a user-space gate whose every frame-level
+decision can be logged and inspected directly, and this project has a
+documented history of misjudging what this chip's firmware parameters
+actually do (§0's `I2S_DAC_DSP_ENABLE` root cause).
+
+**Built, not yet run live:**
+
+- `jaapje.aec.frame_levels_dbfs` — per-frame (not aggregate) dBFS, the
+  finer-grained ruler this question needs.
+- `jaapje.aec.percentile` / `jaapje.aec.evaluate_gate_threshold` — leak/pass
+  trade-off for a candidate threshold against measured echo and speech
+  frames; reports both rates rather than a verdict, since §0.2 already
+  showed this can't be assumed to resolve cleanly.
+- `scripts/aec_probe.py gate-profile --mode {echo,speech}` — captures
+  20ms-frame dBFS of the ASR channel, either during playback (`echo`,
+  reporting the first second separately from the rest, since onset is the
+  highest-risk region per §0.6/§0.7) or while a person speaks naturally at
+  ~2-2.5m (`speech`); saves to `recordings/aec-gate/*.csv`.
+- `scripts/aec_probe.py gate-compare --echo <csv> --speech <csv>` — sweeps
+  candidate thresholds and prints the leak/pass table for each.
+
+All pure logic is unit-tested in `tests/test_aec.py`; the capture/CLI layer
+in `aec_probe.py` is untested like every other probe here (device-dependent,
+matching this file's existing split).
+
+**Measured (2026-08-06):**
+
+First attempt used the wrong source. `gate-profile --mode echo`'s default
+`--source` is `recordings/noise/noise_tv_01.wav` — TV background noise
+recorded for wake-word robustness testing, not TTS — and it was described to
+Robert as "Jaapje's TTS playing," which was wrong. Robert caught this by ear
+("all I heard was noise") before any conclusion got drawn from it — exactly
+the independent-confirmation check this needed (see
+[[require-independent-confirmation-for-ambiguous-measurements]]). That run
+(`echo-1786004887.csv`) is superseded by the measurement below, not used in
+it.
+
+Corrected by capturing real Jaapje TTS from an actual live session:
+monkeypatched `agent.py`'s `_play_inline` to tee the exact played 16kHz PCM
+to a wav file (`recordings/aec-gate/jaapje-tts-sample.wav`, 3.1s — "Jazeker,
+ik kan je prima horen! Wat kan ik voor je doen?", confirmed against Robert's
+own recollection of the exchange). Building that capture surfaced a real bug
+in `agent.py`, found while diagnosing why the first attempt hung for 120s+
+and had to be force-killed: `_receive_messages()`'s `with
+contextlib.suppress(asyncio.CancelledError): await receive_task` silently
+absorbs cancellation aimed at `run_session()`'s own task, not just the inner
+one — asyncio delivers both through the same exception at the same await
+point, and a caught-and-not-re-raised `CancelledError` cancels the
+cancellation, so the task falls through into its reconnect loop instead of
+stopping. **Not currently a product bug** — `__main__.py`'s Ctrl+C handler
+drives shutdown via the cooperative `agent.shutdown()` flag, not task
+cancellation, so it never hits this path — but a latent one worth fixing
+separately; not done here. The capture script was rewritten to shut down the
+same cooperative way instead of relying on cancellation.
+
+Re-ran `gate-profile --mode echo --source
+recordings/aec-gate/jaapje-tts-sample.wav` (`echo-1786006249.csv`) against
+the same `speech-1786004983.csv` captured earlier (that run was valid — real
+user speech, correctly captured the first time). Real TTS residual is
+markedly louder than the TV-noise stand-in at every percentile (p50 -39.46
+dBFS vs. -45.17; max -24.28 dBFS vs. -33.35) — confirming the TV-noise run
+would have been methodologically misleading even had it not been caught by
+ear.
+
+`gate-compare`'s sweep (full table in the run log; representative rows):
+
+| threshold (dBFS) | echo leak | speech pass |
+|---|---|---|
+| -45 | 76.0% | 70.1% |
+| -40 | 53.1% | 49.1% |
+| -38 | 40.9% | 40.9% |
+| -35 | 24.8% | 28.1% |
+| -30 | 4.2% | 14.9% |
+| -25 | 0.4% | 5.3% |
+
+Echo leak and speech pass move in near lockstep across the entire sweep —
+at -38 dBFS they are identical (40.9% both). The tool's own "best" pick
+under a 95%-speech-pass floor is -48 dBFS, with 89.9% echo leak — i.e. it
+blocks essentially nothing.
+
+**Conclusion: no static amplitude threshold separates AEC residual of
+Jaapje's real voice from real user speech at ~2-2.5m.** This is not the
+"some overlap at the edges" result the (invalid) TV-noise run suggested —
+the two frame-level distributions are close to indistinguishable by level
+across their whole range, which makes sense stated plainly: the residual
+*is* an attenuated copy of Jaapje's own clean, close-mic'd speech, and that
+is not reliably quieter than a person talking normally a couple of metres
+away. §0.2's original "no amplitude gap" conclusion — walked back earlier in
+this section for being under-evidenced — turns out to have been
+directionally right, just for the wrong reason (it never had real peak data
+either). **A static per-frame amplitude gate is ruled out for C1, on real
+measured data, not assumption.** §0.12 (disabling Gemini's own VAD in favour
+of manually-signalled activity, driven by something other than raw
+amplitude) is the more promising remaining candidate; a duration/hysteresis
+gate — closer to what §0.3's `prefix_padding_ms` already showed partial
+value in — is a smaller, unexplored variant worth naming but not attempted
+here.
+
+### 0.12 Untried lever: disable Gemini's own VAD entirely, drive barge-in from manually-signalled activity (2026-08-06)
+
+§0.3 tuned two knobs on `google.genai.types.AutomaticActivityDetection` —
+`start_of_speech_sensitivity` and `prefix_padding_ms`, the only two
+`agent.py`'s `VadConfig` wires up (`run_session()`'s
+`realtime_input_config=types.RealtimeInputConfig(...)`) — and §0.5 combined
+that same tuned pair with the XVF3800's `PP_DTSENSITIVE`. So "hardware AEC +
+Gemini VAD tuning" has genuinely been tried, not just AEC in isolation — but
+only that one pair of knobs, out of more the SDK actually exposes.
+
+Checked the installed `google-genai` SDK directly (`AutomaticActivityDetection`,
+`RealtimeInputConfig` in `google.genai.types`) for what else is there:
+
+- **Untried, likely minor:** `end_of_speech_sensitivity` / `silence_duration_ms`
+  — the end-of-turn mirror of the two knobs already tried. C1's failure mode
+  is false speech *starts*, not false endings, so these are a lower-priority
+  guess, not a strong candidate.
+- **Untried, unclear relevance:** `turn_coverage`, hardcoded to the default
+  `TURN_INCLUDES_ONLY_ACTIVITY` and never swept to `TURN_INCLUDES_ALL_INPUT`
+  — governs what audio is included in a turn's context, not obviously the
+  interrupt trigger itself. `activity_handling`, implicitly the default
+  `START_OF_ACTIVITY_INTERRUPTS` — governs what happens *once* an interrupt
+  fires, not whether one fires, so unlikely to help C1 on its own.
+- **Untried, and different in kind rather than another sensitivity dial:**
+  `AutomaticActivityDetection(disabled=True)` turns Gemini's server-side VAD
+  off entirely. `RealtimeInputConfig` then requires the client to mark
+  activity itself, via `session.send_realtime_input(activity_start=
+  types.ActivityStart())` / `activity_end=types.ActivityEnd()` (confirmed
+  present on `google.genai.live.AsyncSession`). This moves "did the user
+  start talking?" out of Gemini's classifier — which this entire spike's
+  investigation shows hallucinates on speech-shaped residual regardless of
+  level (§0.2) — and into app code, free to use any locally-trusted signal.
+  **Not a plain amplitude gate** — §0.11 has since ruled that out with real
+  data, so this needs something else driving it: a software VAD, wake-word,
+  or a duration/hysteresis-based detector (closer to what §0.3's
+  `prefix_padding_ms` already showed partial value in). Under this mode
+  Gemini never runs its own VAD over the raw mic feed for barge-in purposes
+  at all, sidestepping the failure mechanism rather than tuning around it.
+
+**Not attempted.** This needs new detection logic in `agent.py`/`audio.py`
+(deciding locally when activity starts/ends and calling
+`send_realtime_input` accordingly) — a real code change, not a config
+sweep — and now, per §0.11, needs a non-amplitude-based local detector to
+drive it, which doesn't exist yet either.
 
 ## 1. What "done" means, in user terms
 

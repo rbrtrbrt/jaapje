@@ -21,7 +21,10 @@ from jaapje.aec import (
     StreamingEchoCanceller,
     apply_software_aec,
     classify_echo_floor,
+    evaluate_gate_threshold,
+    frame_levels_dbfs,
     measure_echo_floor,
+    percentile,
     rms_dbfs,
 )
 
@@ -122,6 +125,89 @@ class FakeCanceller:
     def process(self, near: bytes, far: bytes) -> bytes:
         self.calls.append((near, far))
         return near
+
+
+class TestFrameLevelsDbfs:
+    """The finer-grained ruler §0.11 needs: can an amplitude threshold
+    separate the AEC residual from real speech, given that
+    measure_echo_floor's one aggregate number hides the peaks §0.5/§0.6
+    found?"""
+
+    def test_each_frame_is_scored_independently(self) -> None:
+        loud = square_wave(16384, samples=8)  # -6.02 dBFS
+        quiet = square_wave(328, samples=8)  # -39.99 dBFS
+        pcm = loud + quiet
+
+        levels = frame_levels_dbfs(pcm, frame_bytes=16)
+
+        assert levels == pytest.approx((-6.0206, -39.99), abs=0.01)
+
+    def test_trailing_partial_frame_is_dropped(self) -> None:
+        pcm = square_wave(16384, samples=8) + b"\x00\x00\x00"  # 3 stray bytes
+
+        levels = frame_levels_dbfs(pcm, frame_bytes=16)
+
+        assert len(levels) == 1
+
+    def test_empty_pcm_yields_no_frames(self) -> None:
+        assert frame_levels_dbfs(b"", frame_bytes=16) == ()
+
+
+class TestPercentile:
+    def test_p50_of_an_odd_length_list_is_the_middle_value(self) -> None:
+        assert percentile([1.0, 3.0, 2.0], 50) == pytest.approx(2.0)
+
+    def test_p0_and_p100_are_the_min_and_max(self) -> None:
+        values = [5.0, 1.0, 9.0, 3.0]
+        assert percentile(values, 0) == pytest.approx(1.0)
+        assert percentile(values, 100) == pytest.approx(9.0)
+
+    def test_interpolates_between_ranks(self) -> None:
+        # 4 values, ranks 0..3; p50 -> rank 1.5 -> halfway between index 1 and 2
+        assert percentile([0.0, 10.0, 20.0, 30.0], 50) == pytest.approx(15.0)
+
+    def test_single_value_is_returned_regardless_of_percentile(self) -> None:
+        assert percentile([42.0], 90) == pytest.approx(42.0)
+
+    def test_empty_sequence_raises(self) -> None:
+        with pytest.raises(ValueError):
+            percentile([], 50)
+
+
+class TestEvaluateGateThreshold:
+    """§0.2 found no proven amplitude gap between residual and quiet speech —
+    this reports the leak/pass trade-off for a candidate threshold instead of
+    asserting a verdict, so a real measurement can show which is true."""
+
+    def test_threshold_between_two_clusters_separates_them_cleanly(self) -> None:
+        echo = [-40.0, -38.0, -41.0]
+        speech = [-20.0, -18.0, -22.0]
+
+        report = evaluate_gate_threshold(
+            echo_frames_dbfs=echo, speech_frames_dbfs=speech, threshold_dbfs=-30.0
+        )
+
+        assert report.echo_leak_rate == pytest.approx(0.0)
+        assert report.speech_pass_rate == pytest.approx(1.0)
+
+    def test_overlapping_distributions_show_up_as_nonzero_leak(self) -> None:
+        echo = [-40.0, -25.0, -41.0]  # one frame spikes into the speech range
+        speech = [-20.0, -18.0, -22.0]
+
+        report = evaluate_gate_threshold(
+            echo_frames_dbfs=echo, speech_frames_dbfs=speech, threshold_dbfs=-30.0
+        )
+
+        assert report.echo_leak_rate == pytest.approx(1 / 3)
+        assert report.speech_pass_rate == pytest.approx(1.0)
+
+    def test_threshold_is_inclusive_at_the_boundary(self) -> None:
+        report = evaluate_gate_threshold(
+            echo_frames_dbfs=[-30.0], speech_frames_dbfs=[-30.0], threshold_dbfs=-30.0
+        )
+
+        assert report.echo_leak_rate == pytest.approx(1.0)
+        assert report.speech_pass_rate == pytest.approx(1.0)
 
 
 class TestApplySoftwareAec:
@@ -272,9 +358,7 @@ class TestStreamingEchoCanceller:
         stream_out = bytearray()
         chunk = 6  # deliberately does not divide the frame size
         for start in range(0, len(near), chunk):
-            stream_out += streaming.process(
-                near[start : start + chunk], far[start : start + chunk]
-            )
+            stream_out += streaming.process(near[start : start + chunk], far[start : start + chunk])
 
         assert bytes(stream_out) == batch_out
         assert canceller_stream.calls == canceller_batch.calls
