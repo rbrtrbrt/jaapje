@@ -1,5 +1,6 @@
 """PyAudio-based Hardware Abstraction Layer for audio I/O."""
 
+import asyncio
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -10,6 +11,9 @@ import pyaudio
 
 from .aec import StreamingEchoCanceller
 from .barge_in import BargeInPolicy, BargeInRung
+from .capture import CaptureBridge, CapturedAudio
+from .domain import PCMFormat
+from .playback import InterruptiblePCMBuffer, PlaybackActivity
 
 CHANNELS = 1
 XVF3800_HARDWARE_CHANNELS = 2
@@ -19,6 +23,19 @@ PLAYBACK_HARDWARE_RATE = 16000  # Respeaker speaker output is 16kHz
 SAMPLE_WIDTH = 2
 FRAMES_PER_BUFFER = 1024
 FORMAT = pyaudio.paInt16
+
+MAX_PLAYBACK_SECONDS = 30
+"""Playback ring-buffer bound (matches aec-jaapje's default --max-playback-ms).
+
+Not exposed via CLI — jaapje's prior ad hoc bytearray buffer had no bound at
+all, so this is generous on purpose: large enough that a real Gemini
+response never truncates against it, just finite so InterruptiblePCMBuffer
+has a capacity to enforce.
+"""
+
+PLAY_IDLE_TIMEOUT_SECONDS = 0.5
+"""How long the separate (non-full-duplex) output stream may sit empty
+before self-terminating, matching jaapje's prior on-demand stream lifecycle."""
 
 
 def downsample_24k_to_16k(data: bytes) -> bytes:
@@ -151,22 +168,39 @@ class AudioHAL:
         self._pa: pyaudio.PyAudio | None = None
         self._input_stream: pyaudio.Stream | None = None
         self._output_stream: pyaudio.Stream | None = None
-        self._play_buffer: bytearray = bytearray()
-        self._play_buffer_lock = threading.Lock()
-        self._play_idle_timeout: float = 0.5
-        self._play_last_enqueue: float = 0.0
-        self._playback_started_at: float | None = None
         self._input_device_index: int | None = None
         self._output_device_index: int | None = None
-        self._input_callback: Callable[[bytes], None] | None = None
         self._model_speaking: bool = False
+
+        cfg = self.config
+        self._playback_format = PCMFormat(
+            sample_rate=cfg.playback_hardware_rate,
+            channels=cfg.channels,
+            sample_width=cfg.sample_width,
+        )
+        self._playback = InterruptiblePCMBuffer(
+            format=self._playback_format,
+            capacity_bytes=self._playback_format.sample_rate
+            * self._playback_format.frame_bytes
+            * MAX_PLAYBACK_SECONDS,
+        )
+        self._playback_activity = PlaybackActivity()
+        self._playback_meta_lock = threading.Lock()
+        self._playback_started_at: float | None = None
+        self._play_last_enqueue: float = 0.0
+
+        self._capture_format = PCMFormat(
+            sample_rate=cfg.input_sample_rate,
+            channels=1,
+            sample_width=cfg.sample_width,
+        )
+        self._capture_bridge: CaptureBridge | None = None
 
     def set_model_speaking(self, speaking: bool) -> None:
         self._model_speaking = speaking
 
     def is_playing(self) -> bool:
-        with self._play_buffer_lock:
-            return len(self._play_buffer) > 0
+        return self._playback.snapshot().queued_bytes > 0
 
     def seconds_since_playback_start(self) -> float | None:
         """Seconds since the current (or most recently ended) playback burst
@@ -177,11 +211,11 @@ class AudioHAL:
     def _playback_state(self) -> tuple[bool, float | None]:
         """Atomic snapshot of (is_playing, seconds since the current burst started).
 
-        A single locked read, rather than composing ``is_playing()`` with a
-        separate timestamp read, so the two can't observe different moments.
+        A single locked read of the burst-start timestamp, composed with a
+        buffer snapshot, so the two stay coherent with each other.
         """
-        with self._play_buffer_lock:
-            playing = len(self._play_buffer) > 0
+        playing = self._playback.snapshot().queued_bytes > 0
+        with self._playback_meta_lock:
             started_at = self._playback_started_at
         if started_at is None:
             return playing, None
@@ -298,27 +332,30 @@ class AudioHAL:
         stream.close()
 
     def enqueue_audio(self, pcm_data: bytes) -> None:
-        with self._play_buffer_lock:
-            if not self._play_buffer:
-                # §8 E2 — the buffer was empty, so this is the start of a new
-                # playback burst (silence -> audio), the moment the blanking
-                # window measures from.
+        if self._playback.snapshot().queued_bytes == 0:
+            # §8 E2 — the buffer was empty, so this is the start of a new
+            # playback burst (silence -> audio), the moment the blanking
+            # window measures from.
+            with self._playback_meta_lock:
                 self._playback_started_at = time.time()
-            self._play_buffer.extend(pcm_data)
+        self._playback.append(pcm_data)
+        with self._playback_meta_lock:
             self._play_last_enqueue = time.time()
         self._ensure_output_stream()
 
     def clear_playback(self) -> None:
-        with self._play_buffer_lock:
-            self._play_buffer.clear()
+        self._playback.interrupt()
+        with self._playback_meta_lock:
             self._playback_started_at = None
+
+    def finish_turn(self) -> None:
+        self._playback.finish_turn()
 
     def flush_audio(self, timeout: float = 2.0) -> None:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            with self._play_buffer_lock:
-                if len(self._play_buffer) == 0:
-                    return
+            if self._playback.snapshot().queued_bytes == 0:
+                return
             time.sleep(0.05)
 
     def _ensure_output_stream(self) -> None:
@@ -328,7 +365,6 @@ class AudioHAL:
         pa = self._ensure_initialized()
         cfg = self.config
         chunk_size = cfg.frames_per_buffer * cfg.sample_width * cfg.channels
-        silence = b"\x00" * chunk_size
 
         def _callback(
             _in_data: bytes | None,
@@ -336,24 +372,15 @@ class AudioHAL:
             _time_info: Mapping[str, float],
             _status: int,
         ) -> tuple[bytes, int]:
-            nonlocal chunk_size, silence
-            with self._play_buffer_lock:
-                if len(self._play_buffer) >= chunk_size:
-                    data = bytes(self._play_buffer[:chunk_size])
-                    del self._play_buffer[:chunk_size]
-                    return (data, pyaudio.paContinue)
-
-                if len(self._play_buffer) > 0:
-                    padded = bytes(self._play_buffer) + silence[len(self._play_buffer) :]
-                    self._play_buffer.clear()
-                    return (padded, pyaudio.paContinue)
-
-                elapsed = time.time() - self._play_last_enqueue
-                if elapsed > self._play_idle_timeout:
+            render = self._playback.render(chunk_size)
+            self._playback_activity.observe(render)
+            if self._playback.snapshot().queued_bytes == 0:
+                with self._playback_meta_lock:
+                    last_enqueue = self._play_last_enqueue
+                if time.time() - last_enqueue > PLAY_IDLE_TIMEOUT_SECONDS:
                     self._output_stream = None
-                    return (silence, pyaudio.paComplete)
-
-            return (silence, pyaudio.paContinue)
+                    return (render.data, pyaudio.paComplete)
+            return (render.data, pyaudio.paContinue)
 
         self._output_stream = pa.open(
             format=cfg.format,
@@ -371,55 +398,48 @@ class AudioHAL:
         pa = self._ensure_initialized()
         cfg = self.config
         mono_chunk_size = cfg.frames_per_buffer * cfg.sample_width * cfg.channels
-        hardware_chunk_size = (
-            cfg.frames_per_buffer * cfg.sample_width * cfg.xvf3800_hardware_channels
-        )
-        silence = b"\x00" * hardware_chunk_size
-        mono_silence = b"\x00" * mono_chunk_size
 
         def _callback(
             in_data: bytes | None,
             _frame_count: int,
             _time_info: Mapping[str, float],
             _status: int,
-        ) -> tuple[bytes | None, int]:
+        ) -> tuple[bytes, int]:
+            assert self._capture_bridge is not None
+            # Reserve sequence/timestamp immediately on entry, before any
+            # processing — see capture.py's CaptureBridge.reserve().
+            reservation = self._capture_bridge.reserve()
+
             playing, seconds_since_playback_start = self._playback_state()
 
-            # Output: queued data is mono; hardware stream is stereo. Read here
-            # (rather than at return time) because software AEC's "far"
+            # Output: queued data is mono; hardware stream is stereo. Render
+            # here (rather than at return time) because software AEC's "far"
             # reference is this exact mono chunk — the PCM about to hit the
             # speaker this callback, before mono_to_stereo.
-            with self._play_buffer_lock:
-                if len(self._play_buffer) >= mono_chunk_size:
-                    mono: bytes | None = bytes(self._play_buffer[:mono_chunk_size])
-                    del self._play_buffer[:mono_chunk_size]
-                elif len(self._play_buffer) > 0:
-                    mono = bytes(self._play_buffer) + mono_silence[len(self._play_buffer) :]
-                    self._play_buffer.clear()
-                else:
-                    mono = None
+            render = self._playback.render(mono_chunk_size)
+            self._playback_activity.observe(render)
+            mono = render.data
 
             # The XVF3800 USB firmware exposes two processed input channels:
             # channel 0 = conference, channel 1 = ASR. Gemini should receive ASR.
-            if (
-                in_data
-                and self._input_callback
-                and self.barge_in_policy.should_forward_mic_audio(
-                    is_playing=playing,
-                    model_speaking=self._model_speaking,
-                    seconds_since_playback_start=seconds_since_playback_start,
-                )
+            if in_data and self.barge_in_policy.should_forward_mic_audio(
+                is_playing=playing,
+                model_speaking=self._model_speaking,
+                seconds_since_playback_start=seconds_since_playback_start,
             ):
                 near = select_pcm_channel(
                     in_data, channel_index=1, channels=cfg.xvf3800_hardware_channels
                 )
                 if self.software_aec is not None:
-                    near = self.software_aec.process(near, mono if mono is not None else mono_silence)
-                self._input_callback(near)
+                    near = self.software_aec.process(near, mono)
+                self._capture_bridge.publish(
+                    data=near,
+                    format=self._capture_format,
+                    reservation=reservation,
+                    playback_active=playing,
+                )
 
-            if mono is not None:
-                return (mono_to_stereo(mono), pyaudio.paContinue)
-            return (silence, pyaudio.paContinue)
+            return (mono_to_stereo(mono), pyaudio.paContinue)
 
         self._output_stream = pa.open(
             format=cfg.format,
@@ -439,11 +459,17 @@ class AudioHAL:
         thread.start()
         return thread
 
-    def start_input_stream(self, callback: Callable[[bytes], None]) -> None:
+    def start_input_stream(self) -> None:
+        """Start mic capture. Delivered chunks are pulled via ``receive_capture``."""
         if self._input_stream is not None or self._output_stream is not None:
             return
 
-        self._input_callback = callback
+        loop = asyncio.get_running_loop()
+
+        def _schedule(callback: Callable[[], None]) -> None:
+            loop.call_soon_threadsafe(callback)
+
+        self._capture_bridge = CaptureBridge(schedule=_schedule)
 
         if self._same_device():
             self._start_full_duplex()
@@ -458,8 +484,18 @@ class AudioHAL:
             _time_info: Mapping[str, float],
             _status: int,
         ) -> tuple[None, int]:
+            assert self._capture_bridge is not None
+            reservation = self._capture_bridge.reserve()
             if in_data:
-                callback(in_data)
+                # Separate input/output devices can't self-echo, so there's
+                # nothing to gate here — always publish, unlike the
+                # full-duplex callback.
+                self._capture_bridge.publish(
+                    data=in_data,
+                    format=self._capture_format,
+                    reservation=reservation,
+                    playback_active=self.is_playing(),
+                )
             return (None, pyaudio.paContinue)
 
         self._input_stream = pa.open(
@@ -473,7 +509,16 @@ class AudioHAL:
         )
         self._input_stream.start_stream()
 
+    async def receive_capture(self) -> CapturedAudio:
+        """Receive the oldest retained capture chunk. Raises ``CaptureBridgeClosed``
+        once a closed bridge has delivered every pending frame."""
+        assert self._capture_bridge is not None
+        return await self._capture_bridge.receive()
+
     def stop_input_stream(self) -> None:
+        if self._capture_bridge is not None:
+            self._capture_bridge.close()
+            self._capture_bridge = None
         if self._same_device():
             return  # Full-duplex stream stops via stop_output_stream
         if self._input_stream is not None:

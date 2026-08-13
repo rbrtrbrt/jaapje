@@ -14,6 +14,7 @@ from google.genai import types
 
 from .audio import AudioHAL, apply_gain
 from .audio import downsample_24k_to_16k as downsample
+from .capture import CaptureBridgeClosed
 from .gemini_events import (
     GoAway,
     InputTranscriptDelta,
@@ -67,8 +68,6 @@ class JaapjeAgent:
         self.personality_prompt = personality_prompt
         self.model = model
         self.vad_config = vad_config or VadConfig()
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
 
         self.tool_call_count = 0
         self._shutdown = False
@@ -127,8 +126,6 @@ class JaapjeAgent:
                 print(f"Speaker ingesteld op: [{index}] {dev['name']}")
 
     async def run_session(self) -> None:
-        self._loop = asyncio.get_running_loop()
-
         config = types.LiveConnectConfig(
             response_modalities=[types.Modality.AUDIO],
             tools=declarations(),
@@ -175,14 +172,7 @@ class JaapjeAgent:
                 await asyncio.sleep(2)
 
     def _start_mic(self) -> None:
-        loop = self._loop
-        queue = self._audio_queue
-
-        def on_chunk(pcm: bytes) -> None:
-            if loop:
-                asyncio.run_coroutine_threadsafe(queue.put(pcm), loop)
-
-        self.hal.start_input_stream(on_chunk)
+        self.hal.start_input_stream()
         logger.info("[Mic] Stream gestart")
 
     def _stop_mic(self) -> None:
@@ -192,14 +182,18 @@ class JaapjeAgent:
     async def _audio_sender(self, session: Any) -> None:
         while True:
             try:
-                pcm = await self._audio_queue.get()
+                captured = await self.hal.receive_capture()
+            except CaptureBridgeClosed:
+                break
             except asyncio.CancelledError:
                 break
             if self._shutdown:
                 break
             try:
                 await session.send_realtime_input(
-                    audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000"),
+                    audio=types.Blob(
+                        data=captured.chunk.data, mime_type="audio/pcm;rate=16000"
+                    ),
                 )
             except Exception as e:
                 logger.error("[Audio Sender] Fout: %s", e)
@@ -251,6 +245,7 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         if guard > 0:
                             await asyncio.sleep(guard)
                         agent.hal.set_model_speaking(False)
+                        agent.hal.finish_turn()
                     elif isinstance(event, Interrupted):
                         elapsed = agent.hal.seconds_since_playback_start()
                         if elapsed is None:
