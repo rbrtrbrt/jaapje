@@ -15,6 +15,7 @@ from .agent import JaapjeAgent, VadConfig
 from .audio import AudioHAL, PlaybackSpeechGate
 from .config import GateConfig, HardwareConfig
 from .tools import create_registry
+from .usb_watchdog import find_alsa_capture_device, probe_capture_health
 from .xvf import XVFPreflightError, preflight_hardware
 
 logger = logging.getLogger("jaapje")
@@ -138,6 +139,28 @@ async def main_async() -> None:
         ".".join(str(part) for part in preflight.report.firmware),
         preflight.report.host_tool_revision,
     )
+
+    # A wedged XVF3800 capture endpoint (found live 2026-08-14) reliably
+    # fails a direct arecord read — the control-plane preflight above can't
+    # catch it, since it only exercises the separate HID interface. See
+    # usb_watchdog.py's module docstring for why this probes independently
+    # rather than relying on jaapje's own PyAudio stream. Read-only, like
+    # the preflight above: on failure this never attempts a fix itself —
+    # see scripts/xvf3800_watchdog.py.
+    alsa_device = find_alsa_capture_device()
+    if alsa_device is None:
+        logger.error("[Jaapje] Kon geen ALSA-opnameapparaat voor de XVF3800 vinden")
+        sys.exit(1)
+    capture_health = probe_capture_health(alsa_device)
+    if not capture_health.healthy:
+        logger.error(
+            "[Jaapje] XVF3800 opname reageert niet (%s): %s. Koppel de USB-kabel "
+            "los en opnieuw aan, of draai scripts/xvf3800_watchdog.py --reset.",
+            alsa_device,
+            capture_health.detail,
+        )
+        sys.exit(1)
+    logger.info("[Jaapje] XVF3800 opname OK (%s)", alsa_device)
 
     hal = AudioHAL()
     gate = None
