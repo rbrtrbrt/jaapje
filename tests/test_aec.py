@@ -24,6 +24,7 @@ from jaapje.aec import (
     measure_echo_floor,
     percentile,
     rms_dbfs,
+    sweep_gate_thresholds,
 )
 
 
@@ -190,6 +191,60 @@ class TestEvaluateGateThreshold:
 
         assert report.echo_leak_rate == pytest.approx(1.0)
         assert report.speech_pass_rate == pytest.approx(1.0)
+
+
+class TestSweepGateThresholds:
+    """The threshold-picking half of ``task aec-probe -- gate-compare``,
+    factored out so scripts/calibrate.py can reuse it without going through
+    argparse/printing."""
+
+    def test_picks_lowest_leak_among_thresholds_meeting_the_pass_bar(self) -> None:
+        echo = [-40.0, -38.0, -41.0]
+        speech = [-20.0, -18.0, -22.0]
+
+        best = sweep_gate_thresholds(echo_frames_dbfs=echo, speech_frames_dbfs=speech)
+
+        assert best is not None
+        assert best.echo_leak_rate == pytest.approx(0.0)
+        assert best.speech_pass_rate == pytest.approx(1.0)
+
+    def test_returns_none_when_no_threshold_clears_the_pass_bar(self) -> None:
+        # speech_pass_rate can never exceed 1.0, so a bar above that is
+        # never met by any candidate — the "nothing works" path.
+        best = sweep_gate_thresholds(
+            echo_frames_dbfs=[-40.0, -38.0],
+            speech_frames_dbfs=[-20.0, -18.0],
+            min_speech_pass_rate=1.5,
+        )
+
+        assert best is None
+
+    def test_matches_the_inline_sweep_cmd_gate_compare_used_to_do(self) -> None:
+        # Regression check for the scripts/aec_probe.py extraction: same
+        # bounds (floor(min(echo))..ceil(max(speech))), same step, same
+        # tie-break (first-seen lowest leak among candidates clearing the bar).
+        echo = [-45.0, -44.0, -30.0]
+        speech = [-25.0, -20.0, -15.0]
+
+        best = sweep_gate_thresholds(
+            echo_frames_dbfs=echo, speech_frames_dbfs=speech, min_speech_pass_rate=0.95
+        )
+
+        assert best is not None
+        assert best.threshold_dbfs == pytest.approx(-29.0)
+
+    def test_step_db_controls_the_sweep_granularity(self) -> None:
+        echo = [-40.0]
+        speech = [-20.0]
+
+        best = sweep_gate_thresholds(echo_frames_dbfs=echo, speech_frames_dbfs=speech, step_db=5.0)
+
+        assert best is not None
+        # floor(-40) = -40, stepping by 5.0: -40, -35, -30, -25, -20. At -40
+        # the single echo frame is still >= threshold (leak 1.0); from -35
+        # up it drops below (leak 0.0) and stays there, so -35 is the first
+        # (and thus tie-broken) threshold reaching the minimum leak.
+        assert best.threshold_dbfs == pytest.approx(-35.0)
 
 
 class TestConvergenceIsNotFailure:

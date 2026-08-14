@@ -50,13 +50,13 @@ import pyaudio
 from jaapje.aec import (
     CANCELLING_MARGIN_DB,
     EchoVerdict,
-    GateThresholdReport,
     OutputCheck,
     evaluate_gate_threshold,
     frame_levels_dbfs,
     measure_echo_floor,
     percentile,
     rms_dbfs,
+    sweep_gate_thresholds,
 )
 from jaapje.audio import (
     XVF3800_HARDWARE_CHANNELS,
@@ -102,6 +102,13 @@ burst. gate-profile reports this window separately because it's the
 highest-risk region for any threshold, not just the whole-capture average."""
 
 GATE_PROFILE_DIR = REPO_ROOT / "recordings" / "aec-gate"
+
+DEFAULT_SPEECH_PROMPT = (
+    "Speak naturally, at a normal volume, ~2-2.5m from the device, "
+    "for {seconds:.0f}s once recording starts."
+)
+"""gate-profile's own room/speaker setup's reference distance — override with
+--speech-prompt for a different physical setup (see scripts/calibrate.py)."""
 """Where gate-profile writes its CSVs, so an echo run and a speech run — done
 in separate live sessions, per §12/§6 C3's live-with-Robert-in-the-room
 methodology — can be compared later by gate-compare."""
@@ -383,10 +390,8 @@ def cmd_gate_profile(args: argparse.Namespace) -> int:
                 print(f"Playing {args.seconds:.0f}s of audio, recording the ASR channel...")
                 pcm = play_and_capture(stream, source, args.seconds, RIGHT_CHANNEL, args.gain)
             else:
-                input(
-                    f"\nSpeak naturally, at a normal volume, ~2-2.5m from the device, "
-                    f"for {args.seconds:.0f}s once recording starts. Press Enter when ready..."
-                )
+                prompt = args.speech_prompt or DEFAULT_SPEECH_PROMPT
+                input(f"\n{prompt.format(seconds=args.seconds)} Press Enter when ready...")
                 print("Recording...")
                 pcm = capture(stream, args.seconds, RIGHT_CHANNEL)
     finally:
@@ -438,7 +443,6 @@ def cmd_gate_compare(args: argparse.Namespace) -> int:
     lo = math.floor(min(echo_levels))
     hi = math.ceil(max(speech_levels))
     print(f"\n  {'threshold':>10}  {'echo leak':>10}  {'onset leak':>11}  {'speech pass':>12}")
-    best: GateThresholdReport | None = None
     threshold = float(lo)
     while threshold <= hi:
         report = evaluate_gate_threshold(
@@ -456,12 +460,14 @@ def cmd_gate_compare(args: argparse.Namespace) -> int:
             f"  {threshold:9.1f}  {report.echo_leak_rate:9.1%}  "
             f"{onset_leak_str:>11}  {report.speech_pass_rate:11.1%}"
         )
-        if report.speech_pass_rate >= args.min_speech_pass_rate and (
-            best is None or report.echo_leak_rate < best.echo_leak_rate
-        ):
-            best = report
         threshold += GATE_THRESHOLD_STEP_DB
 
+    best = sweep_gate_thresholds(
+        echo_frames_dbfs=echo_levels,
+        speech_frames_dbfs=speech_levels,
+        min_speech_pass_rate=args.min_speech_pass_rate,
+        step_db=GATE_THRESHOLD_STEP_DB,
+    )
     print()
     if best is None:
         print(
@@ -620,6 +626,13 @@ def main() -> int:
         "--quiet-seconds", type=float, default=3.0, help="echo mode: silence before playback starts"
     )
     gate_profile.add_argument("--frame-ms", type=float, default=GATE_FRAME_MS)
+    gate_profile.add_argument(
+        "--speech-prompt",
+        default=None,
+        help="speech mode: override the position/distance instruction (a "
+        "{seconds} placeholder is filled in); default assumes aec-jaapje's "
+        "own 20cm/2-2.5m room",
+    )
     gate_profile.add_argument(
         "--out",
         type=Path,

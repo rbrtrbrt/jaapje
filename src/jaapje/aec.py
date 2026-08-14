@@ -199,3 +199,37 @@ def evaluate_gate_threshold(
     return GateThresholdReport(
         threshold_dbfs=threshold_dbfs, echo_leak_rate=echo_leak, speech_pass_rate=speech_pass
     )
+
+
+def sweep_gate_thresholds(
+    *,
+    echo_frames_dbfs: Sequence[float],
+    speech_frames_dbfs: Sequence[float],
+    min_speech_pass_rate: float = 0.95,
+    step_db: float = 1.0,
+) -> GateThresholdReport | None:
+    """Sweep candidate thresholds (1dB steps, by default) between the two
+    frame sets' extremes and pick the one with the lowest echo leak among
+    those keeping ``speech_pass_rate >= min_speech_pass_rate``.
+
+    Returns ``None`` if no threshold clears that bar — real data may have no
+    clean separation at all (see ``evaluate_gate_threshold``), and this
+    refuses to recommend a threshold that would cut real speech rather than
+    silently picking the least-bad option.
+    """
+    lo = math.floor(min(echo_frames_dbfs))
+    hi = math.ceil(max(speech_frames_dbfs))
+    best: GateThresholdReport | None = None
+    threshold = float(lo)
+    while threshold <= hi:
+        report = evaluate_gate_threshold(
+            echo_frames_dbfs=echo_frames_dbfs,
+            speech_frames_dbfs=speech_frames_dbfs,
+            threshold_dbfs=threshold,
+        )
+        if report.speech_pass_rate >= min_speech_pass_rate and (
+            best is None or report.echo_leak_rate < best.echo_leak_rate
+        ):
+            best = report
+        threshold += step_db
+    return best
