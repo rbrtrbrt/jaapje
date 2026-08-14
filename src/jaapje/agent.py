@@ -218,6 +218,13 @@ class JaapjeAgent:
                 logger.debug("[Mic] %d chunks verzonden", self._debug_chunk_counter)
 
     def shutdown(self) -> None:
+        # Called both from the SIGINT handler and unconditionally from
+        # __main__.py's finally block — self._shutdown doubles as the
+        # "already torn down" guard so the second call is a no-op instead
+        # of repeating hal.shutdown() against streams the first call may
+        # have only partially cleaned up.
+        if self._shutdown:
+            return
         self._shutdown = True
         self._stop_mic()
         self.hal.flush_audio()

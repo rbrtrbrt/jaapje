@@ -1,6 +1,7 @@
 """PyAudio-based Hardware Abstraction Layer for audio I/O."""
 
 import asyncio
+import logging
 import math
 import sys
 import threading
@@ -17,6 +18,8 @@ from .capture import CaptureBridge, CapturedAudio
 from .config import GateConfig
 from .domain import PCMFormat
 from .playback import InterruptiblePCMBuffer, PlaybackActivity
+
+logger = logging.getLogger(__name__)
 
 CHANNELS = 1
 XVF3800_HARDWARE_CHANNELS = 2
@@ -304,6 +307,24 @@ class AudioConfig:
     output_gain: float = 1.0
 
 
+def _close_stream(stream: pyaudio.Stream) -> None:
+    """Stop and close a PyAudio stream, tolerating errors from an already-stopped one.
+
+    PortAudio/ALSA can stop a callback-mode stream on its own (e.g. after
+    the callback returns ``paComplete``) without updating PyAudio's own
+    ``_is_running`` flag, so a subsequent ``stop_stream()`` can still reach
+    the C layer and raise there (seen live as an ``AssertionError`` from
+    ``pa.stop_stream()`` during shutdown). Shutdown only needs the stream
+    released, not a clean stop, so this logs and moves on instead of
+    propagating.
+    """
+    try:
+        stream.stop_stream()
+        stream.close()
+    except Exception:
+        logger.warning("Fout bij sluiten audiostream tijdens shutdown", exc_info=True)
+
+
 class AudioHAL:
     """Cross-platform audio capture and playback via PyAudio."""
 
@@ -383,12 +404,10 @@ class AudioHAL:
 
     def _stop_all(self) -> None:
         if self._output_stream is not None:
-            self._output_stream.stop_stream()
-            self._output_stream.close()
+            _close_stream(self._output_stream)
             self._output_stream = None
         if self._input_stream is not None:
-            self._input_stream.stop_stream()
-            self._input_stream.close()
+            _close_stream(self._input_stream)
             self._input_stream = None
 
     def set_input_device(self, device_index: int | None) -> None:
