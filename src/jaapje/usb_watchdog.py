@@ -27,6 +27,7 @@ import subprocess
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
@@ -37,6 +38,8 @@ XVF3800_ALSA_NAME_FRAGMENT = "XVF3800"
 DEFAULT_PROBE_DURATION_SECONDS = 0.5
 DEFAULT_PROBE_TIMEOUT_SECONDS = 3.0
 DEFAULT_RESET_SETTLE_SECONDS = 2.0
+DEFAULT_STATE_PATH = Path("/var/lib/xvf3800-watchdog/last-reset")
+DEFAULT_MAX_RESET_AGE = timedelta(days=4)
 
 
 class CaptureHealthError(RuntimeError):
@@ -177,3 +180,45 @@ def reset_usb_device(
     authorized_path.write_text("0\n")
     sleep(settle_seconds)
     authorized_path.write_text("1\n")
+
+
+def read_last_reset(state_path: Path = DEFAULT_STATE_PATH) -> datetime | None:
+    """The timestamp of the last recorded reset, or None if never recorded."""
+    if not state_path.is_file():
+        return None
+    try:
+        return datetime.fromisoformat(state_path.read_text().strip())
+    except ValueError:
+        return None
+
+
+def write_last_reset(state_path: Path = DEFAULT_STATE_PATH, *, when: datetime) -> None:
+    """Record a reset's timestamp, creating the state directory if needed."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(when.isoformat())
+
+
+def should_reset(
+    *,
+    healthy: bool,
+    last_reset: datetime | None,
+    now: datetime,
+    max_age: timedelta = DEFAULT_MAX_RESET_AGE,
+) -> tuple[bool, str]:
+    """The unattended watchdog's reset policy.
+
+    Fix now if something's actually wrong. Otherwise, a USB re-enumeration
+    is disruptive to whatever's actively using the device, so only reset
+    preventively once ``max_age`` has passed since the last one — and never
+    force a reset just because none has been recorded yet (a healthy device
+    with no history starts the clock instead, rather than resetting on
+    first run for no operational reason).
+    """
+    if not healthy:
+        return True, "capture is unhealthy"
+    if last_reset is None:
+        return False, "healthy, no prior reset recorded — starting the clock"
+    age = now - last_reset
+    if age >= max_age:
+        return True, f"last reset {age.days}d ago, due (max {max_age.days}d)"
+    return False, f"healthy, last reset {age.days}d ago, not due yet (max {max_age.days}d)"

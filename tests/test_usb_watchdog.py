@@ -1,4 +1,5 @@
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,10 @@ from jaapje.usb_watchdog import (
     find_alsa_capture_device,
     find_usb_authorized_path,
     probe_capture_health,
+    read_last_reset,
     reset_usb_device,
+    should_reset,
+    write_last_reset,
 )
 
 
@@ -157,3 +161,64 @@ class TestResetUsbDevice:
         assert sleeps == [5.0]
         assert value_during_sleep == ["0"]  # off before the settle sleep
         assert authorized.read_text().strip() == "1"  # on afterward
+
+
+class TestLastResetState:
+    def test_read_returns_none_when_never_recorded(self, tmp_path: Path) -> None:
+        assert read_last_reset(tmp_path / "last-reset") is None
+
+    def test_write_then_read_round_trips(self, tmp_path: Path) -> None:
+        state_path = tmp_path / "nested" / "last-reset"
+        when = datetime(2026, 8, 14, 3, 0, tzinfo=UTC)
+
+        write_last_reset(state_path, when=when)
+
+        assert read_last_reset(state_path) == when
+
+    def test_read_returns_none_for_unparseable_content(self, tmp_path: Path) -> None:
+        state_path = tmp_path / "last-reset"
+        state_path.write_text("not a timestamp")
+
+        assert read_last_reset(state_path) is None
+
+
+class TestShouldReset:
+    NOW = datetime(2026, 8, 14, 12, 0, tzinfo=UTC)
+
+    def test_unhealthy_always_resets(self) -> None:
+        due, reason = should_reset(healthy=False, last_reset=self.NOW, now=self.NOW)
+        assert due
+        assert "unhealthy" in reason
+
+    def test_healthy_with_no_recorded_reset_does_not_force_one(self) -> None:
+        due, reason = should_reset(healthy=True, last_reset=None, now=self.NOW)
+        assert not due
+        assert "no prior reset" in reason
+
+    def test_healthy_and_recently_reset_is_not_due(self) -> None:
+        due, _ = should_reset(
+            healthy=True,
+            last_reset=self.NOW - timedelta(days=1),
+            now=self.NOW,
+            max_age=timedelta(days=4),
+        )
+        assert not due
+
+    def test_healthy_but_stale_reset_is_due(self) -> None:
+        due, reason = should_reset(
+            healthy=True,
+            last_reset=self.NOW - timedelta(days=5),
+            now=self.NOW,
+            max_age=timedelta(days=4),
+        )
+        assert due
+        assert "due" in reason
+
+    def test_exactly_max_age_counts_as_due(self) -> None:
+        due, _ = should_reset(
+            healthy=True,
+            last_reset=self.NOW - timedelta(days=4),
+            now=self.NOW,
+            max_age=timedelta(days=4),
+        )
+        assert due
