@@ -719,6 +719,62 @@ hold for jaapje's actual physical setup is still an open question — this
 spike's own C1 protocol (§0.1) is the right re-test once a human is present
 to run it, per the transplant plan's verification section.
 
+### 0.14 Phase E, C1 re-measurement — transplanted `PlaybackSpeechGate`, first pass (2026-08-14)
+
+First live C1 re-test of the transplanted architecture (§0.13): no software
+AEC, no `BargeInPolicy` rungs — `PlaybackSpeechGate` running with its
+untouched aec-jaapje calibration constants (`-26.0`dBFS / 600ms window /
+280ms min-active / 800ms preroll), exactly as jaapje ships today (no CLI
+flags overriding it). Chime-and-confirm protocol followed
+([[alert-before-live-audio-tests]]/`alert-before-live-audio-tests.md`).
+Session ran ~3:24 (mic stream start to shutdown), open-ended conversation
+throughout (Dutch 20th-century prime ministers) chosen to invite natural
+interruption.
+
+**4 `Onderbroken` events fired.** Confirmed with Robert against the full
+transcript rather than per-event in real time
+([[require-independent-confirmation-for-ambiguous-measurements]]):
+
+| # | Time in burst | Nearby transcript | Robert's confirmation |
+|---|---|---|---|
+| 1 | 19.09s | "Wacht even, Trousse was geen premier." | **confirmed genuine** |
+| 2 | 16.46s | "Was was wem gucken wichtiger als Joop.nl?" | **confirmed genuine** |
+| 3 | 18.76s | "Nummer nog maar een paar dan." | **confirmed genuine** |
+| 4 | 12.06s | "Torbecke, was dat een minister-president in de 20e eeuw?" | **confirmed genuine** |
+
+Result: **0 confirmed false, 4 confirmed genuine** (of 4) — meets the §2 C1
+gate (0 false) for this session, the first configuration in this project's
+history to do so.
+
+Notable: two of the four nearby transcripts *looked*, on the page, exactly
+like the "incoherent multi-language fragment" fingerprint §0.1 used
+(informally) as a tell for residual-echo hallucination — "Trousse" and "Was
+was wem gucken wichtiger als Joop.nl?" read as garbled/foreign. Robert
+confirmed both were real speech, just badly transcribed: "Trousse" was
+"Troelstra" (a name Jaapje itself had just said), and the German-looking
+fragment was "Was Wim Kok belangrijker dan Joop Den Uyl" mangled by ASR.
+This is a second confirmed instance (see [[spike-22-barge-in-status]]) of
+that exact misreading trap — garbled-looking transcript text is not a
+reliable tell for false-vs-genuine; only Robert's own confirmation is.
+
+**Caveats, not resolved by this one session:**
+- Small sample (4 interrupts, ~3.5 minutes) next to the firmware-knob rounds
+  (11-24 interrupts each) — encouraging, not yet a settled pass. Worth at
+  least one more session before treating C1 as durably closed.
+- Confirmation here was retrospective over the full transcript, not
+  per-event in real time the way §0.9 did it — a slightly different
+  confirmation method than earlier rounds; worth keeping in mind if
+  comparing counts directly.
+- `PlaybackSpeechGate`'s calibration constants are still aec-jaapje's own
+  room/speaker numbers, unre-derived — this session didn't need to touch
+  them to get a clean result (itself informative), but that doesn't confirm
+  they're *optimal* for jaapje's setup, only sufficient this once.
+- Unrelated bug surfaced in this session's log, not a barge-in finding: a
+  double-shutdown race (`_on_sigint`'s callback and `main_async`'s `finally`
+  both call `agent.shutdown()`) throws `AssertionError` from
+  `pyaudio.stop_stream()` on Ctrl+C. Harmless here (clean exit either way)
+  but worth a follow-up fix.
+
 ## 1. What "done" means, in user terms
 
 Jaapje is for a 92-year-old daily user. The technical goal (hardware AEC) is a
