@@ -61,6 +61,10 @@ logs/
 memory/
 cache/
 
+# Per-install calibration output (task calibrate) — CSVs, session logs, and
+# reports specific to one room/user, not project history.
+calibration/
+
 # OS
 Thumbs.db
 benchmark_results/

@@ -13,6 +13,7 @@ from google.genai import types
 
 from .agent import JaapjeAgent, VadConfig
 from .audio import AudioHAL, PlaybackSpeechGate
+from .calibration import GATE_THRESHOLD_ENV_KEY
 from .config import GateConfig, HardwareConfig
 from .tools import create_registry
 from .usb_watchdog import find_alsa_capture_device, probe_capture_health
@@ -87,30 +88,32 @@ async def main_async() -> None:
     parser.add_argument(
         "--gate-threshold-dbfs",
         type=float,
-        default=-26.0,
+        default=float(os.getenv(GATE_THRESHOLD_ENV_KEY, "-26.0")),
         help="dBFS level a 40ms frame must reach to count as active speech "
-        "(default: -26.0)",
+        f"(default: -26.0, then {GATE_THRESHOLD_ENV_KEY} in .env — see "
+        "scripts/calibrate.py)",
     )
     parser.add_argument(
         "--gate-window-ms",
         type=int,
-        default=600,
-        help="sliding window over which active frames are counted (default: 600)",
+        default=int(os.getenv("JAAPJE_GATE_WINDOW_MS", "600")),
+        help="sliding window over which active frames are counted "
+        "(default: 600, then JAAPJE_GATE_WINDOW_MS in .env)",
     )
     parser.add_argument(
         "--gate-min-active-ms",
         type=int,
-        default=280,
+        default=int(os.getenv("JAAPJE_GATE_MIN_ACTIVE_MS", "280")),
         help="active frame duration within the window required to open the "
-        "gate (default: 280)",
+        "gate (default: 280, then JAAPJE_GATE_MIN_ACTIVE_MS in .env)",
     )
     parser.add_argument(
         "--gate-preroll-ms",
         type=int,
-        default=800,
+        default=int(os.getenv("JAAPJE_GATE_PREROLL_MS", "800")),
         help="captured audio retained and released once the gate opens, so "
         "Gemini hears the start of real speech instead of just what's left "
-        "after confirmation (default: 800)",
+        "after confirmation (default: 800, then JAAPJE_GATE_PREROLL_MS in .env)",
     )
     parser.add_argument(
         "--xvf-host-path",
