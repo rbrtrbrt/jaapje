@@ -70,7 +70,8 @@ class TestProbeCaptureHealth:
         runner = FakeRunner(returncode=0)
         probe_capture_health("hw:1,0", duration_seconds=0.25, timeout_seconds=2.5, runner=runner)
         argv, timeout = runner.calls[0]
-        assert "0.25" in argv
+        assert "-s" in argv
+        assert argv[argv.index("-s") + 1] == "4000"  # 0.25s * 16000Hz
         assert timeout == 2.5
 
 

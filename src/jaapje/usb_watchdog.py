@@ -75,6 +75,11 @@ def probe_capture_health(
     Deliberately does not use jaapje's own PyAudio stream (see module
     docstring) — arecord is what actually surfaces a wedged endpoint.
     """
+    rate = 16000
+    # arecord's --duration only accepts whole seconds; --samples (per
+    # channel) is what actually lets a sub-second probe like the 0.5s
+    # default work.
+    samples = max(1, round(duration_seconds * rate))
     argv = [
         "arecord",
         "-D",
@@ -82,11 +87,11 @@ def probe_capture_health(
         "-f",
         "S16_LE",
         "-r",
-        "16000",
+        str(rate),
         "-c",
         "2",
-        "-d",
-        str(duration_seconds),
+        "-s",
+        str(samples),
         "/dev/null",
     ]
     try:
