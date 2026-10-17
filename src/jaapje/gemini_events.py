@@ -5,10 +5,9 @@ Adapted (not copied) from aec-jaapje's ``GeminiEventDecoder`` pattern
 transcripts, turn-complete, interrupted, tool-calls, go-away. Field shapes
 were re-verified against the installed google-genai 2.17.0 SDK (see
 docs/spike-22-aec-transplant-plan.md's SDK compat research) rather than
-copied blind. Unlike the source, this drops the unknown-field diagnostic
-machinery and session-resumption/usage/error events — those exist to feed
-aec-jaapje's health.py/console.py observability layer, which this transplant
-explicitly defers.
+copied blind. Unlike the source, this drops unknown-field diagnostics and
+session-resumption/usage/error events. Runtime health and transcript reporting
+are implemented at Jaapje's audio/session seams, without logging raw SDK payloads.
 """
 
 from __future__ import annotations

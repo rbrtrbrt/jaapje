@@ -2,10 +2,10 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import signal
-import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -15,7 +15,11 @@ from .agent import JaapjeAgent, VadConfig
 from .audio import AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
 from .config import GateConfig, HardwareConfig
+from .console import ConsoleSink
+from .health import RuntimeHealth
+from .lifecycle import Cleanup, blocking
 from .tools import create_registry
+from .transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
 from .usb_watchdog import find_alsa_capture_device, probe_capture_health
 from .xvf import XVFPreflightError, preflight_hardware
 
@@ -70,8 +74,7 @@ async def main_async() -> None:
         "--vad-prefix-padding-ms",
         type=int,
         default=400,
-        help="ms of speech-like audio Gemini's VAD requires before committing "
-        "to start-of-speech",
+        help="ms of speech-like audio Gemini's VAD requires before committing to start-of-speech",
     )
     parser.add_argument(
         "--silence-ms",
@@ -121,120 +124,171 @@ async def main_async() -> None:
         help="path to the pinned xvf_host executable (then XVF_HOST_PATH env "
         "var, then tools/xvf3800/xvf_host)",
     )
+    persistence = parser.add_mutually_exclusive_group()
+    persistence.add_argument(
+        "--transcript-dir",
+        type=Path,
+        help="opt in to private JSONL text persistence in this directory (prefer SSD)",
+    )
+    persistence.add_argument(
+        "--no-transcripts",
+        action="store_true",
+        help="explicitly disable text persistence (the default)",
+    )
     args = parser.parse_args()
 
+    await _run(args)
+
+
+async def _run(args: argparse.Namespace) -> None:
     level = logging.DEBUG if os.getenv("JAAPJE_DEBUG") else logging.INFO
-    logging.basicConfig(level=level, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
-
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        logger.error("GEMINI_API_KEY is niet ingesteld in .env")
-        sys.exit(1)
-
-    hardware_config = HardwareConfig(xvf_host_path=resolve_xvf_host_path(args.xvf_host_path))
-    try:
-        preflight = preflight_hardware(hardware_config)
-    except XVFPreflightError as exc:
-        logger.error("[Jaapje] XVF3800 preflight mislukt: %s", exc)
-        sys.exit(1)
-    logger.info(
-        "[Jaapje] XVF3800 preflight OK: firmware %s, host_tool revision %s",
-        ".".join(str(part) for part in preflight.report.firmware),
-        preflight.report.host_tool_revision,
-    )
-
-    # A wedged XVF3800 capture endpoint (found live 2026-08-14) reliably
-    # fails a direct arecord read — the control-plane preflight above can't
-    # catch it, since it only exercises the separate HID interface. See
-    # usb_watchdog.py's module docstring for why this probes independently
-    # rather than relying on jaapje's own PyAudio stream. Read-only, like
-    # the preflight above: on failure this never attempts a fix itself —
-    # see scripts/xvf3800_watchdog.py.
-    alsa_device = find_alsa_capture_device()
-    if alsa_device is None:
-        logger.error("[Jaapje] Kon geen ALSA-opnameapparaat voor de XVF3800 vinden")
-        sys.exit(1)
-    capture_health = probe_capture_health(alsa_device)
-    if not capture_health.healthy:
-        logger.error(
-            "[Jaapje] XVF3800 opname reageert niet (%s): %s. Koppel de USB-kabel "
-            "los en opnieuw aan, of draai scripts/xvf3800_watchdog.py --reset.",
-            alsa_device,
-            capture_health.detail,
-        )
-        sys.exit(1)
-    logger.info("[Jaapje] XVF3800 opname OK (%s)", alsa_device)
-
+    console = ConsoleSink()
+    console.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s"))
+    root = logging.getLogger()
+    previous_handlers = root.handlers[:]
+    previous_level = root.level
+    root.handlers = [console]
+    root.setLevel(level)
+    health = RuntimeHealth()
     hal = AudioHAL()
-    gate = None
-    if not args.no_barge_in_gate:
-        gate = PlaybackSpeechGate(
-            GateConfig(
-                threshold_dbfs=args.gate_threshold_dbfs,
-                window_ms=args.gate_window_ms,
-                min_active_ms=args.gate_min_active_ms,
-                preroll_ms=args.gate_preroll_ms,
-            )
-        )
-    logger.info(
-        "[Jaapje] Barge-in gate: %s",
-        f"enabled (threshold={args.gate_threshold_dbfs}dBFS, window={args.gate_window_ms}ms, "
-        f"min_active={args.gate_min_active_ms}ms, preroll={args.gate_preroll_ms}ms)"
-        if gate is not None
-        else "disabled",
-    )
-    personality = PERSONALITY_PATH.read_text(encoding="utf-8")
-
-    vad_sensitivity = (
-        types.StartSensitivity.START_SENSITIVITY_LOW
-        if args.vad_start_sensitivity == "low"
-        else types.StartSensitivity.START_SENSITIVITY_HIGH
-    )
-    vad_config = VadConfig(
-        start_sensitivity=vad_sensitivity,
-        prefix_padding_ms=args.vad_prefix_padding_ms,
-        silence_duration_ms=args.silence_ms,
-    )
-    agent = JaapjeAgent(
-        hal=hal,
-        registry=create_registry(),
-        api_key=api_key,
-        personality_prompt=personality,
-        vad_config=vad_config,
-        gate=gate,
-    )
-    agent.print_devices()
-
-    if args.input_device is not None:
-        agent.set_input_device(resolve_device(hal, args.input_device))
-    if args.output_device is not None:
-        agent.set_output_device(resolve_device(hal, args.output_device))
-
+    writer: TranscriptWriter | None = None
+    agent: JaapjeAgent | None = None
+    health_task: asyncio.Task[None] | None = None
+    primary: BaseException | None = None
+    cleanup = Cleanup()
     loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    installed: list[signal.Signals] = []
 
-    def _on_sigint() -> None:
-        logger.info("\nAfsluiten...")
-        loop.call_soon_threadsafe(agent.shutdown)
-
-    loop.add_signal_handler(signal.SIGINT, _on_sigint)
-
-    print("\n=== Jaapje — Spraakgestuurd ===\n")
-    print("Spreek in de microfoon. Druk Ctrl+C om te stoppen.\n")
-    print("Bijvoorbeeld: 'Jaapje, hoe laat is het?' of 'Wat is er in het nieuws?'\n")
+    def stop() -> None:
+        if agent is not None:
+            agent.request_shutdown()
+        elif current is not None:
+            current.cancel()
 
     try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(signum, stop)
+            installed.append(signum)
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY is niet ingesteld in .env")
+        personality = Path(os.getenv("PERSONALITY_PATH", str(PERSONALITY_PATH))).read_text(
+            encoding="utf-8"
+        )
+        hardware_config = HardwareConfig(xvf_host_path=resolve_xvf_host_path(args.xvf_host_path))
+        try:
+            preflight = preflight_hardware(hardware_config)
+        except XVFPreflightError as exc:
+            logger.error("[Jaapje] XVF3800 preflight mislukt: %s", exc)
+            raise
+        logger.info(
+            "[Jaapje] XVF3800 preflight OK: firmware %s, host_tool revision %s",
+            ".".join(str(part) for part in preflight.report.firmware),
+            preflight.report.host_tool_revision,
+        )
+        alsa_device = find_alsa_capture_device()
+        if alsa_device is None:
+            raise RuntimeError("Kon geen ALSA-opnameapparaat voor de XVF3800 vinden")
+        capture_health = probe_capture_health(alsa_device)
+        if not capture_health.healthy:
+            raise RuntimeError(
+                "XVF3800 opname reageert niet. Koppel USB opnieuw aan, of draai "
+                "scripts/xvf3800_watchdog.py --reset."
+            )
+        logger.info("[Jaapje] XVF3800 opname OK (%s)", alsa_device)
+        if args.transcript_dir is not None:
+            writer = TranscriptWriter(TranscriptConfig(directory=args.transcript_dir.expanduser()))
+        transcript = ConversationTranscript(writer)
+        gate = None
+        if not args.no_barge_in_gate:
+            gate = PlaybackSpeechGate(
+                GateConfig(
+                    threshold_dbfs=args.gate_threshold_dbfs,
+                    window_ms=args.gate_window_ms,
+                    min_active_ms=args.gate_min_active_ms,
+                    preroll_ms=args.gate_preroll_ms,
+                )
+            )
+        logger.info(
+            "[Jaapje] Barge-in gate: %s",
+            f"enabled (threshold={args.gate_threshold_dbfs}dBFS, window={args.gate_window_ms}ms, "
+            f"min_active={args.gate_min_active_ms}ms, preroll={args.gate_preroll_ms}ms)"
+            if gate is not None
+            else "disabled",
+        )
+        agent = JaapjeAgent(
+            hal=hal,
+            registry=create_registry(),
+            api_key=api_key,
+            personality_prompt=personality,
+            gate=gate,
+            vad_config=VadConfig(
+                start_sensitivity=(
+                    types.StartSensitivity.START_SENSITIVITY_LOW
+                    if args.vad_start_sensitivity == "low"
+                    else types.StartSensitivity.START_SENSITIVITY_HIGH
+                ),
+                prefix_padding_ms=args.vad_prefix_padding_ms,
+                silence_duration_ms=args.silence_ms,
+            ),
+            health=health,
+            transcript=transcript,
+            console=console,
+        )
+        agent.print_devices()
+        if args.input_device is not None:
+            agent.set_input_device(resolve_device(hal, args.input_device))
+        if args.output_device is not None:
+            agent.set_output_device(resolve_device(hal, args.output_device))
+        console.write(
+            "\n=== Jaapje — Spraakgestuurd ===\nSpreek in de microfoon. Ctrl+C om te stoppen."
+        )
+        health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
         await agent.run_session()
     except asyncio.CancelledError:
+        # SIGINT/SIGTERM before session startup are also operator shutdown.
         pass
-    except Exception as e:
-        logger.error("Onverwachte fout: %s", e)
+    except BaseException as exc:
+        primary = exc
+        health.fault("runtime_failure")
+        logger.error("[Jaapje] Runtime gestopt (%s)", type(exc).__name__)
     finally:
-        agent.shutdown()
-        logger.info("Tool calls uitgevoerd: %d", agent.tool_call_count)
+        if agent is not None:
+            await cleanup.run("agent shutdown", agent.shutdown(), timeout=7.0)
+        else:
+            await cleanup.run("startup audio cleanup", blocking(hal.shutdown))
+        if health_task is not None:
+            await cleanup.tasks((health_task,))
+        if writer is not None and not await writer.close():
+            health.fault("transcript_failure")
+            cleanup.errors.append(RuntimeError("transcript persistence or flush failed"))
+        if cleanup.errors:
+            health.increment("cleanup_failures", len(cleanup.errors))
+        health.connection("stopped")
+        snapshot = agent.health_snapshot(final=True) if agent else health.snapshot(final=True)
+        snapshot["transcript"] = writer.snapshot() if writer else {"enabled": False}
+        snapshot["console"] = console.snapshot()
+        logger.info("[Health] %s", json.dumps(snapshot, sort_keys=True))
+        if agent is not None:
+            logger.info("Tool calls uitgevoerd: %d", agent.tool_call_count)
+        for signum in installed:
+            loop.remove_signal_handler(signum)
+        # Close output last: it cannot delay releasing audio, sessions or clients.
+        if not await console.aclose():
+            cleanup.errors.append(RuntimeError("console output failed or close timed out"))
+        root.handlers = previous_handlers
+        root.setLevel(previous_level)
+        console.close()
+    cleanup.finish(primary)
 
 
 def main() -> None:
-    asyncio.run(main_async())
+    try:
+        asyncio.run(main_async())
+    except Exception, KeyboardInterrupt:
+        # The output sink may itself be blocked. Do not write synchronously here.
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

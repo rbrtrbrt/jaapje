@@ -1,0 +1,207 @@
+# Runtime health, transcripts, and shutdown (#34)
+
+## Running and privacy
+
+File transcript persistence is **off by default**. Opt in with a dedicated directory
+on the SSD, not the SD card:
+
+```bash
+task start -- --input-device XVF3800 --output-device XVF3800 \
+  --transcript-dir /mnt/ssd/jaapje/transcripts
+```
+
+Omit `--transcript-dir`, or pass `--no-transcripts`, to disable persistence. These
+options are mutually exclusive. There is no implicit home-directory fallback or
+environment variable that silently enables storage. Choosing opt-in is deliberate:
+Jaapje's conversations can contain sensitive personal information.
+
+The flags control the JSONL writer only. The existing interactive terminal still
+shows user transcription, generated assistant text, and tool results. A supervisor
+that saves terminal output can therefore retain conversation contents independently
+of transcript settings; configure its access and retention accordingly. Health
+snapshots themselves contain no text, PCM, tool arguments/results, credentials, or
+exception payloads. Transcripts are records, not agent memory.
+
+The writer creates nested directories as needed, secures the selected directory to
+`0700` and matching files to `0600`, and rejects symlink paths, foreign-owned
+storage, unsafe parents, and nonregular/multiply-linked matching segments. Use a
+dedicated directory: existing matching transcript files have their permissions
+secured and may be removed under retention policy. Files outside the matching
+`transcript-<32 hex digits>-<8 digits>.jsonl` namespace are left alone. There is no
+application encryption; protect the SSD, account, backups, and any terminal logs.
+
+Default storage limits (`TranscriptConfig` for embedded callers):
+
+| Control | Limit |
+| --- | --- |
+| Segment size | 10 MiB |
+| Total matching segment size | 100 MiB |
+| Retention age | 30 days |
+| Queued records | 256 |
+| One encoded record | 64 KiB, including JSON metadata/newline |
+
+Rotation keeps records whole. Age/total-size pruning runs on startup and writes;
+segments are also rescanned on rotation. Retention can remove older portions of a
+conversation; this is not an archival database. Oversized records and submissions
+to a full queue are rejected, counted, and reflected in health. Records are
+best-effort writes, without fsync or a power-loss durability promise. A partial
+filesystem write followed by failure can leave a truncated last JSONL line.
+
+Routine conversations retain **no PCM**. `task test-audio` records only in memory;
+explicit calibration/echo diagnostic commands have their own artifact policies.
+Changing transcript settings neither starts PCM recording nor changes those tools.
+
+## Transcript interpretation
+
+Each record carries `schema_version`, `run_id`, `session_id`, `turn_id`, monotonic
+`sequence` within the run, and UTC `timestamp_utc`. Lifecycle records have no actor;
+text records use `actor: user | agent` and `event: text_delta`. Concatenate deltas
+in sequence within their identities, rather than sorting by wall-clock timestamp.
+Input text is tagged `input_transcription`; assistant text is tagged
+`generated_not_heard`. The latter never proves which words reached the speaker.
+
+`turn_end` records distinguish `completed`, `interrupted`, and `unfinished`.
+A disconnect ends an open turn as unfinished before ending the session; reconnect
+opens a new session identity without claiming conversation resumption. Interruption
+is terminal and cannot subsequently become completion. A completion carried in an
+interrupted provider message is ignored; new input can open a new turn. Late output
+following an interruption is ignored until new input. Sequence gaps and rejected/
+dropped counters mean persistence was incomplete, not that omitted text never
+existed. These files are not fed back into the model.
+
+## Health and recovery
+
+`[Health]` log messages contain structured JSON approximately every 30 seconds and
+once after core cleanup and transcript flush. `final: true` identifies the latter.
+Snapshots include:
+
+- Connection state and lifetime session/reconnect/failure counters.
+- Capture publications, delivery, queue high-water/drop counts, age, staleness, and
+  inactive/stalled stream state. Drops are counted at publication even if no later
+  chunk is delivered. Stale delivery means over 120 ms; capture stall means over
+  one second without capture, or an unexpectedly inactive stream.
+- Playback queue duration, overflow bytes/incidents, confirmed mid-turn starvation,
+  native callback status flags, and stream ownership/activity.
+- Transcript queue/write/rejection/flush status and console loss/failure status.
+- Cleanup failure counters and sanitized fault categories.
+
+Expected silence, initial prebuffering, completed-turn padding, closed capture
+between sessions, and PortAudio output priming are not faults. Starvation is only
+confirmed when more model audio arrives after a pending mid-turn gap, avoiding a
+false underrun at normal completion. Counters last for the process lifetime;
+transient runtime/audio fault indicators recover after 60 seconds without another
+incident. A persistent writer failure, console failure/loss, or currently stale/
+stalled capture keeps the combined snapshot degraded. Health is operational
+instrumentation, not an acoustic quality verdict or proof of prompt audible barge-in.
+
+Persistence and console producers never wait for filesystem/terminal I/O. A full or
+failed sink is visible in snapshots while voice interaction continues. If the
+terminal itself is blocked, no terminal report can be guaranteed observable;
+restoring it may reveal queued reports, and shutdown failure is also reflected in
+the process exit status.
+
+## Ownership and shutdown
+
+- `__main__` owns final audio shutdown, health reporting, transcript persistence,
+  console output, and the SIGINT/SIGTERM handlers.
+- Each Gemini connection owns its sender/receiver tasks and capture interval,
+  session context, and both async and synchronous SDK client handles. Both client
+  handles are closed: SDK `Client.close()` does not close `Client.aio`.
+- Capture owns the shared full-duplex stream when input/output devices match.
+  Reconnect drains playback while callbacks remain active, closes streams, discards
+  session-local playback, and starts fresh capture. It retains #33's callback-bound
+  bridge and fail-closed teardown contract.
+- Cleanup attempts independent stages after a failure. An original runtime failure
+  remains primary, with cleanup failures chained. Unsafe stream stop/close is not
+  retried; PortAudio termination is withheld when callback quiescence is uncertain.
+
+SIGINT and SIGTERM request the same coordinated stop, including while connecting
+or in reconnect backoff. Task cancellation waits at most two seconds. Native
+cleanup waits at most two seconds (playback drain has a three-second allowance),
+async session/client cleanup stages at most four seconds, and final audio cleanup
+has a seven-second outer allowance. Transcript and console closing each wait at
+most two seconds. These are per-stage bounds, not one global shutdown deadline.
+Repeated audio shutdown awaits the same cleanup result rather than closing again.
+
+Native/terminal/filesystem calls run on daemon threads, not the default asyncio
+executor. Python cannot safely kill a blocked native call: a timed-out thread may
+remain until process exit. A timed-out stream close forbids another audio close or
+reuse racing that thread; session/client cleanup still proceeds. This is a fail-
+closed process-restart condition, not a claim that a wedged driver was repaired.
+
+Expected operator shutdown exits 0. Startup failures, unsafe audio teardown, other
+fatal runtime failures, and failed final sink flush/close exit nonzero. Provider
+session errors and GoAway retain Jaapje's existing reconnect behavior with a
+2-second backoff; there is no new retry budget, supervisor policy, or session
+resumption implementation. Persistence failure does not stop an active voice
+session but is reported at shutdown as a failed persistence/flush result.
+
+## Prototype inspiration and deliberate omissions
+
+The sibling checkout was a source of operational contracts, not copied source.
+The new modules are implemented independently around Jaapje's existing callers.
+
+| Prototype idea | Jaapje implementation/decision |
+| --- | --- |
+| Structured health and lifetime counters | `health.py` plus observations at `AudioHAL`'s existing capture/playback seams; `JaapjeAgent.health_snapshot()` combines sinks and audio. |
+| Bounded asynchronous transcript persistence | `transcript.py`: a private directory-fd-based JSONL writer and a separate session/turn event ledger; opt-in instead of the prototype's default-on policy. |
+| Cleanup ownership and primary-error preservation | `lifecycle.py` bounded operations; per-session orchestration remains in `agent.py`; final ownership remains in `__main__.py`. |
+| Nonblocking console and output-last shutdown | `console.py` bounded daemon writer handles both logging and interactive output; final console close follows core cleanup. |
+| Prototype application and GoAway exit | Omitted. No second runtime, no `app.py` replacement, no exit-on-GoAway adoption. |
+| Release qualification framework and broader decoder diagnostics | Omitted. No wholesale release gates, unknown-payload logging, resumption, or acoustic qualification claim. |
+
+Personality, tool registry/declarations, provider packages, hardware preflight,
+calibration, USB capture-health tooling, and AEC/gate constants remain unchanged.
+Wake-word wiring, memory, NRC voice integration, and audible barge-in tuning (#36)
+are outside this change.
+
+## Verification — 2026-10-17
+
+`task check` passed: Ruff, strict Pyright, **228 pytest tests**, and the real-device
+AudioHAL smoke. The latter recorded 96,256 bytes in 3.02 seconds and completed tone
+playback. One pre-existing Google SDK `_UnionGenericAlias` deprecation warning was
+reported. Standard ALSA/JACK enumeration warnings did not prevent audio operation.
+`uv run python -m jaapje --help` exposed the opt-in/disable controls.
+
+Fault regressions exercise publication-time capture drops, stale/inactive capture,
+callback faults, expected padding/prebuffering, starvation confirmation, independent
+cleanup failures, original-exception preservation, real-process SIGINT/SIGTERM,
+blocked/full/failing sinks, continued microphone delivery under blocked persistence,
+secure storage, rotation/retention, turn interruption, and reconnect identities.
+The hardware-free runtime integration drives actual `AudioHAL`, agent event/tool
+handling and transcript persistence with simulated PortAudio/provider endpoints.
+
+The user explicitly approved recording/playback and temporary text persistence,
+then separately gave a go-ahead immediately before live checks. Supervised Gemini
+run: shared XVF3800 input/output, user-reported distance **50 cm**, firmware 2.0.9,
+pinned host preflight passed, unchanged gate **-26 dBFS / 600 ms / 280 ms / 800 ms**.
+Speaker gain/room noise were not measured in this run.
+
+- Before reconnect: **2/2 ordinary requests** heard and answered cleanly; user let
+  both replies finish without speaking and reported both OK.
+- One real `get_time` tool invocation completed.
+- A throwaway runner ended receive once, exercising normal session cleanup and a
+  new Gemini connection; it did not simulate a provider-issued GoAway. After
+  reconnect, **1/1 ordinary request** was heard and answered cleanly.
+- **1 genuine barge-in attempt**: the new request was understood, but the user
+  reported that old speech continued. The logged gate opening (320 ms) and
+  interruption event are not an audible-interruption pass. This reproduces the
+  separately tracked #36 limitation; it was not tuned or hidden here.
+- SIGTERM shut down normally, exit **0**, approximately 0.11 seconds from receive
+  exit to final health output. Both streams reported closed; final health healthy;
+  no capture drops, playback underruns/overflows, callback status faults, sink
+  rejections/failures, or cleanup failures. Maximum capture delivery age was about
+  69.4 ms. There were two sessions and one reconnect.
+- Private persisted output: **74 ordered records**, two session starts/ends, five
+  distinct turns (**4 completed, 1 interrupted**), tagged input/generated sources;
+  directory `0700`, file `0600`, one 22,826-byte JSONL segment, no PCM files. All
+  74 accepted records were written and the writer reported closed. Unfinished-turn
+  behavior was verified by deterministic tests, not claimed from this completed
+  live sample.
+- Temporary SSD transcript directory and throwaway runner were deleted after
+  metadata/state inspection; conversation contents were omitted from tool logs.
+
+This is a short functional smoke, not production/acoustic qualification. Issue #34
+was closed at the maintainer's request: the remaining audible barge-in overlap is
+tracked separately in #36 and is not a blocker for #34. Closure does not mean the
+audible-interruption criterion passed.
