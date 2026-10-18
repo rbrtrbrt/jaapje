@@ -39,6 +39,8 @@ On first run, `jaapje` prints available audio devices — pass `--input-device`/
 
 Capture is session-scoped: when a Gemini session ends, Jaapje closes the capture stream and opens a fresh one for the next session. With the same selected input/output device, capture owns one shared full-duplex stream; shutdown drains queued playback before closing it. Stream teardown errors are surfaced and audio reuse is blocked until the process restarts, rather than replacing state that a callback might still use. See [issue #33's lifecycle research and verification](docs/issue-33-stream-lifecycle-research.md).
 
+Capture buffers now contain 640 samples at 16 kHz (40 ms), matching the speech gate's calibrated frame duration. The gate retains the unchanged -26 dBFS / 600 ms window / 280 ms active / 800 ms pre-roll defaults. Its confirmation log reports captured PCM duration, **not** speech-onset-to-speaker-silence latency. Audible barge-in acceptance remains tracked in [issue #36](../../issues/36); see [timing correction and verification limits](docs/issue-34-runtime-operations.md#issue-36-capturegate-duration-correction).
+
 Text persistence is off by default. To enable it on the SSD, add `--transcript-dir /mnt/ssd/jaapje/transcripts`; `--no-transcripts` explicitly keeps it disabled. Interactive terminal output still contains conversation text. See [privacy, retention, health reports, shutdown, and the known audible barge-in limit](docs/issue-34-runtime-operations.md) before deploying under a supervisor.
 
 ### Raspberry Pi setup

@@ -6,10 +6,12 @@ from typing import cast
 import pyaudio
 import pytest
 
-from jaapje.audio import AudioHAL, _close_stream
+from jaapje.agent import JaapjeAgent
+from jaapje.audio import AudioConfig, AudioHAL, PlaybackSpeechGate, _close_stream
 from jaapje.capture import CaptureBridgeClosed
 from jaapje.domain import PCMFormat
-from jaapje.playback import InterruptiblePCMBuffer
+from jaapje.playback import InterruptiblePCMBuffer, PlaybackActivity
+from jaapje.tools import create_registry
 
 
 class FakeStream:
@@ -449,3 +451,159 @@ def test_close_stream_preserves_stop_failure_when_close_also_fails():
     with pytest.raises(OSError, match="stop failed"):
         _close_stream(cast(pyaudio.Stream, stream))
     assert stream.close_calls == 1
+
+
+@pytest.mark.parametrize("quiet_frames", [0, 8, 9, 25])
+def test_production_capture_sender_gate_pcm_durations(audio, quiet_frames):
+    """Real callback/channel extraction -> bounded bridge -> sender -> gate."""
+    hal, backend = audio
+    gate = PlaybackSpeechGate()
+    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=gate)
+
+    class Session:
+        def __init__(self):
+            self.sent = []
+            self.delivered = asyncio.Event()
+
+        async def send_realtime_input(self, *, audio):
+            self.sent.append(audio.data)
+            self.delivered.set()
+
+    async def scenario():
+        session = Session()
+        agent._start_mic()
+        stream = backend.streams[-1]
+        # Keep physical playback active throughout, without touching a device.
+        hal._playback.append(b"\x34\x12" * hal.config.input_sample_rate * 4)
+        sender = asyncio.create_task(agent._audio_sender(session))
+        captured_pcm = []
+        opening_at = None
+        released = []
+        # Eight quiet frames keep the oldest active frame within 600 ms;
+        # nine evict it. A long quiet prefix exercises the 800 ms pre-roll.
+        levels = (
+            [4000] * 6 + [100] * quiet_frames + [5000]
+            if quiet_frames in (8, 9)
+            else [100] * quiet_frames + [4000] * 7
+        )
+        try:
+            for index, level in enumerate(levels):
+                hardware, expected = capture_pcm(hal, level + index, duplex=True)
+                captured_pcm.append(expected)
+                before = len(session.sent)
+                session.delivered.clear()
+                stream.emit(hardware)
+                await asyncio.wait_for(session.delivered.wait(), 1)
+                if gate.is_open:
+                    opening_at = index + 1
+                    released = session.sent[before:]
+                    break
+                assert session.sent[before:] == [bytes(len(expected))]
+
+            frame_ms = len(captured_pcm[0]) / (2 * hal.config.input_sample_rate) * 1000
+            assert frame_ms == 40
+            if quiet_frames == 9:
+                assert opening_at is None  # Six active frames left in the window.
+                return
+            assert opening_at == len(levels)
+            first_active = quiet_frames if quiet_frames == 25 else 0
+            actual_confirmation_ms = (opening_at - first_active) * frame_ms
+            assert gate.confirmation_latency_ms == actual_confirmation_ms
+            assert actual_confirmation_ms == (600 if quiet_frames == 8 else 280)
+            retained_frames = min(opening_at, 800 // int(frame_ms))
+            assert released == captured_pcm[-retained_frames:]
+            if quiet_frames == 25:
+                assert sum(map(len, released)) / (2 * hal.config.input_sample_rate) == 0.8
+            # No duplicate/reordered pre-roll after opening.
+            hardware, expected = capture_pcm(hal, 6000, duplex=True)
+            before = len(session.sent)
+            session.delivered.clear()
+            stream.emit(hardware)
+            await asyncio.wait_for(session.delivered.wait(), 1)
+            assert session.sent[before:] == [expected]
+        finally:
+            sender.cancel()
+            await sender
+            hal.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"frames_per_buffer": 1024},
+        {"input_sample_rate": 24000},
+        {"channels": 2},
+        {"sample_width": 4},
+    ],
+)
+def test_gate_rejects_incompatible_capture_before_opening_device(monkeypatch, overrides):
+    backend = FakePortAudio(640)
+    monkeypatch.setattr(pyaudio, "PyAudio", lambda: backend)
+    hal = AudioHAL(AudioConfig(**overrides))
+    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=PlaybackSpeechGate())
+    with pytest.raises(ValueError, match="40 ms mono PCM16 capture at 16 kHz"):
+        agent._start_mic()
+    assert backend.streams == []
+
+
+def test_gate_resets_pending_speech_across_capture_restart(audio):
+    hal, backend = audio
+    clock = [0.0]
+    hal._playback_activity = PlaybackActivity(clock=lambda: clock[0])
+    gate = PlaybackSpeechGate()
+    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=gate)
+
+    class Session:
+        def __init__(self):
+            self.sent = []
+            self.delivered = asyncio.Event()
+
+        async def send_realtime_input(self, *, audio):
+            self.sent.append(audio.data)
+            self.delivered.set()
+
+    async def scenario():
+        for cycle in range(2):
+            session = Session()
+            agent._start_mic()
+            assert not gate.is_open
+            assert gate.confirmation_latency_ms == 0
+            hal._playback.append(b"\x34\x12" * hal.config.input_sample_rate)
+            stream = backend.streams[-1]
+            sender = asyncio.create_task(agent._audio_sender(session))
+            try:
+                frames = []
+                for index in range(6 if cycle == 0 else 7):
+                    hardware, expected = capture_pcm(hal, 4000 + cycle * 100 + index, duplex=True)
+                    frames.append(expected)
+                    session.delivered.clear()
+                    stream.emit(hardware)
+                    await asyncio.wait_for(session.delivered.wait(), 1)
+                    assert gate.is_open == (index == 6)
+                if cycle == 1:
+                    assert session.sent[6:] == frames  # No previous session's pre-roll.
+                    assert gate.confirmation_latency_ms == 280
+            finally:
+                sender.cancel()
+                await sender
+                hal.clear_playback()
+                agent._stop_mic()
+        # Ordinary speech still flows immediately on a fresh, silent session.
+        clock[0] += 1  # Let the real 250 ms playback tail expire.
+        agent._start_mic()
+        hardware, expected = capture_pcm(hal, 5000, duplex=True)
+        backend.streams[-1].emit(hardware)
+        session = Session()
+        sender = asyncio.create_task(agent._audio_sender(session))
+        try:
+            await asyncio.wait_for(session.delivered.wait(), 1)
+            assert session.sent == [expected]
+            assert not gate.is_open
+        finally:
+            sender.cancel()
+            await sender
+            hal.shutdown()
+
+    asyncio.run(scenario())

@@ -205,3 +205,62 @@ This is a short functional smoke, not production/acoustic qualification. Issue #
 was closed at the maintainer's request: the remaining audible barge-in overlap is
 tracked separately in #36 and is not a blocker for #34. Closure does not mean the
 audible-interruption criterion passed.
+
+## Issue #36: capture/gate duration correction
+
+The production capture default is now **640 samples at 16 kHz = 40 ms** per
+callback. Previously it was 1,024 samples = 64 ms, although the sender passed each
+callback directly to a gate that counted it as 40 ms. Seven sustained active
+chunks therefore contained 448 ms while reporting 280 ms. Historical gate logs
+from that configuration understate PCM duration; they never measured acoustic
+stopping latency.
+
+The correction uses compatible capture sizing, not a new reframing buffer or
+threshold tuning. ASR remains XVF3800 channel 1, PCM16 at 16 kHz; stereo playback
+still supplies the left-channel hardware AEC reference. The bounded eight-chunk
+capture bridge and session ownership/cleanup paths are unchanged. Its maximum
+retained PCM duration is now 320 ms rather than 512 ms. The gate's unchanged
+defaults now correspond to actual audio:
+
+| Gate quantity | Frames | PCM duration |
+| --- | ---: | ---: |
+| One input frame | 1 | 40 ms |
+| Minimum active audio | 7 | 280 ms |
+| Sliding window | 15 | 600 ms |
+| Maximum retained pre-roll | 20 | 800 ms |
+
+Gate-enabled capture rejects incompatible sample rate, channel count, sample
+width, or configured buffer duration before opening the microphone. The gate also
+rejects unexpectedly sized callback PCM rather than silently miscounting it.
+`--no-barge-in-gate` retains the unfiltered capture path.
+
+The deterministic regression in `tests/test_audio.py` crosses the actual duplex
+callback, channel extraction, bounded bridge, `receive_capture()`, sender, and gate,
+with production audio/gate configuration. It checks sustained activity, both sides
+of the sliding-window boundary, complete ordered pre-roll (including the 800 ms
+bound), and no duplicate speech after opening. A restart regression verifies that
+pending activity/pre-roll cannot leak across sessions and ordinary speech still
+flows after the acoustic tail expires.
+
+Hardware-free verification: Ruff and strict Pyright passed; **237 pytest tests
+passed**, including the retained #33/#34 lifecycle regressions. One existing Google
+SDK deprecation warning remains. A separate runtime smoke drove the real
+HAL/sender/gate using simulated PortAudio: 640 samples/frame, gate opening after
+280 ms of sustained active PCM, and 280 ms of ordered released speech. It also
+observed that local gate confirmation alone leaves queued old playback intact:
+1,720 ms remained in that synthetic scenario; explicit queue clearing made the
+next simulated callback silent. This is application-queue evidence, not a measured
+live delay or evidence that the device itself stopped.
+
+**Acoustic acceptance is still pending.** No live audio was started for this
+correction without fresh user approval. The next supervised trial must distinguish
+actual speech onset, capture delivery/gate confirmation, provider `Interrupted`,
+application queue clearing, and already-submitted device playback. PortAudio DAC
+timestamps are scheduling estimates, not a microphone measurement of speaker
+silence. Record multiple genuine interruptions and multiple uninterrupted replies,
+counts/outcomes, setup/distance, physical gain, mixer level, gate/hardware settings,
+and user acceptance. The mixer read 100% / 0 dB on both PCM channels during this
+work; physical speaker gain is unknown. An independent room recording is needed
+to measure actual speech-onset-to-audible-stop duration; the AEC-processed ASR
+channel alone cannot establish it. Do not close #36 on the duration fix alone.
+

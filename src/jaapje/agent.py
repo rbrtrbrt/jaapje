@@ -294,6 +294,14 @@ class JaapjeAgent:
 
     def _start_mic(self) -> None:
         if self.gate is not None:
+            cfg = self.hal.config
+            if (
+                cfg.input_sample_rate != 16000
+                or cfg.channels != 1
+                or cfg.sample_width != 2
+                or cfg.frames_per_buffer * 1000 != cfg.input_sample_rate * self.gate.frame_ms
+            ):
+                raise ValueError("barge-in gate requires 40 ms mono PCM16 capture at 16 kHz")
             self.gate.reset()
         self.hal.start_input_stream()
         logger.info("[Mic] Stream gestart")
@@ -321,7 +329,8 @@ class JaapjeAgent:
             )
             if self.gate is not None and self.gate.is_open and not was_open:
                 logger.info(
-                    "[Barge-in] Spraak bevestigd na %.0fms; pre-roll vrijgegeven",
+                    "[Barge-in] Spraak bevestigd; PCM-duur %.0fms "
+                    "(geen hoorbare-stoplatentie); pre-roll vrijgegeven",
                     self.gate.confirmation_latency_ms,
                 )
             for chunk in chunks:

@@ -16,7 +16,7 @@ from typing import Any
 import pyaudio
 
 from .capture import CaptureBridge, CapturedAudio
-from .config import GateConfig
+from .config import CAPTURE_FRAME_MS, GateConfig
 from .domain import CapturePublishResult, PCMFormat
 from .health import FAULT_RECOVERY_SECONDS, MAX_CAPTURE_AGE_MS
 from .playback import InterruptiblePCMBuffer, PlaybackActivity
@@ -29,7 +29,8 @@ INPUT_SAMPLE_RATE = 16000  # Respeaker mic supports 16kHz (or 48kHz with alt fir
 GEMINI_OUTPUT_RATE = 24000  # Gemini Live native output rate (always 24kHz)
 PLAYBACK_HARDWARE_RATE = 16000  # Respeaker speaker output is 16kHz
 SAMPLE_WIDTH = 2
-FRAMES_PER_BUFFER = 1024
+# The sender passes one capture callback directly to the calibrated 40 ms gate.
+FRAMES_PER_BUFFER = INPUT_SAMPLE_RATE * CAPTURE_FRAME_MS // 1000
 FORMAT = pyaudio.paInt16
 
 MAX_PLAYBACK_SECONDS = 30
@@ -234,6 +235,8 @@ class PlaybackSpeechGate:
         self._confirmation_latency_ms = 0.0
 
     def process(self, pcm: bytes, *, playback_active: bool) -> list[bytes]:
+        if len(pcm) != INPUT_SAMPLE_RATE * self.frame_ms // 1000 * SAMPLE_WIDTH:
+            raise ValueError("speech gate requires one complete 40 ms mono PCM16 frame at 16 kHz")
         if not playback_active:
             self.reset()
             return [pcm]
@@ -260,7 +263,7 @@ class PlaybackSpeechGate:
 
     @property
     def confirmation_latency_ms(self) -> float:
-        """Callback-frame time from first qualifying frame through opening."""
+        """PCM duration from first qualifying frame through opening, not audible-stop latency."""
         return self._confirmation_latency_ms
 
 
