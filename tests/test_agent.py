@@ -1,17 +1,22 @@
 import asyncio
+import json
 import struct
+import threading
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from google.genai import errors
+from google.genai import errors, types
 
 from jaapje import agent as agent_module
 from jaapje import audio as audio_module
 from jaapje.agent import JaapjeAgent
 from jaapje.audio import AudioConfig, AudioHAL
-from jaapje.tools import create_registry
+from jaapje.tools import CallContext, ToolRegistry, create_registry
+from jaapje.transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
 
 
 async def async_noop() -> None:
@@ -288,3 +293,157 @@ def test_rejected_setup_stops_only_for_permanent_errors_and_releases_clients(
     assert "operator-selected-model" in caplog.text
     assert "model/config rejected" in caplog.text
     assert "private-api-key" not in caplog.text
+
+
+def test_failed_instruction_provider_retries_without_acquiring_a_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pa = SimulatedPortAudio()
+    agent = make_agent(monkeypatch, pa)
+    configs: list[Any] = []
+    calls = 0
+
+    async def system_instruction() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # ValueError from setup means "permanently rejected"; from the
+            # provider it must stay a retryable connection failure.
+            raise ValueError("context unavailable")
+        return "Herstelde instructie"
+
+    class Client:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.aio = SimpleNamespace(
+                live=SimpleNamespace(connect=self.connect), aclose=async_noop
+            )
+
+        def connect(self, **kwargs: Any) -> Client:
+            configs.append(kwargs["config"])
+            return self
+
+        async def __aenter__(self) -> object:
+            return object()
+
+        async def __aexit__(self, *_args: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    async def receive(_session: object, current: JaapjeAgent) -> None:
+        current.request_shutdown()
+        await asyncio.Event().wait()
+
+    agent.system_instruction = system_instruction
+    monkeypatch.setattr(agent_module.genai, "Client", Client)
+    monkeypatch.setattr(agent_module, "_receive_messages", receive)
+
+    async def run() -> None:
+        clock = asyncio.create_task(render_cues(pa, agent.hal))
+        try:
+            await asyncio.wait_for(agent.run_session(), timeout=5)
+        finally:
+            clock.cancel()
+            await agent.shutdown()
+
+    asyncio.run(run())
+    assert [c.system_instruction.parts[0].text for c in configs] == ["Herstelde instructie"]
+    assert agent.health_snapshot()["counters"]["session_failures"] == 1
+
+
+def test_tool_handlers_receive_trusted_context_that_model_args_cannot_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pa = SimulatedPortAudio()
+    agent = make_agent(monkeypatch, pa)
+    spoken_at = datetime(2026, 10, 19, 21, 59, 58, tzinfo=UTC)
+    dispatched_at = datetime(2026, 10, 19, 22, 0, 3, tzinfo=UTC)
+    now = [spoken_at]
+    writer = TranscriptWriter(TranscriptConfig(tmp_path))
+    agent.transcript = ConversationTranscript(writer, clock=lambda: now[0])
+    forged = {
+        "input_at": "2000-01-01T00:00:00+00:00",
+        "run_id": "forged",
+        "session_id": "forged",
+        "turn_id": "forged",
+        "call_id": "forged",
+        "actor": "user",
+    }
+    seen: list[tuple[dict[str, Any], CallContext, bool]] = []
+    loop_thread = threading.get_ident()
+
+    def sync_handler(args: dict[str, Any], context: CallContext) -> str:
+        seen.append((args, context, threading.get_ident() != loop_thread))
+        return "sync ok"
+
+    async def async_handler(args: dict[str, Any], context: CallContext) -> str:
+        seen.append((args, context, threading.get_ident() != loop_thread))
+        return "async ok"
+
+    agent.registry = ToolRegistry()
+    agent.registry.register("sync_tool", sync_handler)
+    agent.registry.register("async_tool", async_handler)
+    responses: list[types.FunctionResponse] = []
+
+    class Session:
+        async def send_tool_response(self, *, function_responses: list[Any]) -> None:
+            responses.extend(function_responses)
+
+        async def receive(self) -> Any:
+            yield types.LiveServerMessage(
+                server_content=types.LiveServerContent(
+                    input_transcription=types.Transcription(text="Notitie voor morgen")
+                )
+            )
+            now[0] = dispatched_at
+            yield types.LiveServerMessage(
+                tool_call=types.LiveServerToolCall(
+                    function_calls=[
+                        types.FunctionCall(name="sync_tool", id="call-1", args=forged),
+                        types.FunctionCall(name="async_tool", id="call-2", args=forged),
+                    ]
+                )
+            )
+            yield types.LiveServerMessage(
+                server_content=types.LiveServerContent(
+                    output_transcription=types.Transcription(text="Genoteerd"),
+                    turn_complete=True,
+                )
+            )
+            agent.request_shutdown()
+            yield types.LiveServerMessage(server_content=types.LiveServerContent())
+
+    async def run() -> None:
+        agent.transcript.start_session()
+        await asyncio.wait_for(agent_module._receive_loop(Session(), agent), timeout=5)
+        agent.transcript.end_session()
+        assert await writer.close()
+
+    asyncio.run(run())
+    records = [
+        json.loads(line)
+        for path in tmp_path.glob("*.jsonl")
+        for line in path.read_text().splitlines()
+    ]
+    spoken = next(r for r in records if r["actor"] == "user")
+    assert [(args, off_loop) for args, _, off_loop in seen] == [(forged, True), (forged, False)]
+    assert [context for _, context, _ in seen] == [
+        CallContext(
+            input_at=spoken_at,
+            run_id=spoken["run_id"],
+            session_id=spoken["session_id"],
+            turn_id=spoken["turn_id"],
+            call_id=call_id,
+            actor="agent",
+        )
+        for call_id in ("call-1", "call-2")
+    ]
+    assert spoken["timestamp_utc"] == spoken_at.isoformat(timespec="milliseconds")
+    assert [(r.id, r.response) for r in responses] == [
+        ("call-1", {"result": "sync ok"}),
+        ("call-2", {"result": "async ok"}),
+    ]
+    turn_records = [r for r in records if r["event"] in {"text_delta", "turn_end"}]
+    assert {r["turn_id"] for r in turn_records} == {spoken["turn_id"]}
+    assert turn_records[-1]["status"] == "completed"

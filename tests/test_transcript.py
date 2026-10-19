@@ -6,7 +6,7 @@ import os
 import stat
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -159,6 +159,27 @@ def test_disabled_conversation_and_empty_events_have_no_side_effects() -> None:
     conversation.end_session()
     assert conversation.start_session() != first
     conversation.end_session()
+
+
+def test_tool_call_origin_freezes_input_time_without_persistence() -> None:
+    spoken = datetime(2026, 10, 19, 21, 59, 58, tzinfo=UTC)
+    later = datetime(2026, 10, 19, 22, 0, 5, tzinfo=UTC)
+    now = [spoken]
+    conversation = ConversationTranscript(None, clock=lambda: now[0])
+    with pytest.raises(RuntimeError):
+        conversation.tool_call_origin()
+    session = conversation.start_session()
+    conversation.input("Notitie voor morgen")
+    now[0] = later
+    conversation.output("Genoteerd")
+    origin = conversation.tool_call_origin()
+    assert (origin.session_id, origin.input_at) == (session, spoken)
+    assert conversation.tool_call_origin() == origin
+    conversation.complete_turn()
+    # Without input transcription, a tool call opens its own turn at dispatch.
+    unprompted = conversation.tool_call_origin()
+    assert unprompted.turn_id != origin.turn_id
+    assert (unprompted.run_id, unprompted.input_at) == (origin.run_id, later)
 
 
 def test_private_modes_and_nested_directory_creation(tmp_path: Path) -> None:

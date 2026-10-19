@@ -27,8 +27,14 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
     writer = TranscriptWriter(TranscriptConfig(tmp_path / "transcripts"))
     agent.transcript = ConversationTranscript(writer)
     registry = ToolRegistry()
-    registry.register("get_time", lambda _args: "Het is twaalf uur.")
+    registry.register("get_time", lambda _args, _context: "Het is twaalf uur.")
     agent.registry = registry
+    instructions = iter(["Eerste instructie", "Tweede instructie"])
+
+    async def system_instruction():
+        return next(instructions)
+
+    agent.system_instruction = system_instruction
     clients = []
     sessions = []
 
@@ -100,7 +106,8 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
             )
             clients.append(self)
 
-        def connect(self, **_kwargs):
+        def connect(self, **kwargs):
+            self.config = kwargs["config"]
             return self
 
         async def __aenter__(self):
@@ -130,6 +137,11 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
 
     asyncio.run(run())
     assert len(clients) == 2
+    # The provider is re-evaluated per connection, not frozen at first connect.
+    assert [c.config.system_instruction.parts[0].text for c in clients] == [
+        "Eerste instructie",
+        "Tweede instructie",
+    ]
     assert all(c.closed and c.async_closed and c.session_closed for c in clients)
     assert all(s.capture == [b"\x34\x12" * 4] for s in sessions)
     assert sessions[1].responses[0].response == {"result": "Het is twaalf uur."}

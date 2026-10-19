@@ -12,7 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google.genai import types
 
-from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
+from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig, static_instruction
 from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
 from .config import ConfigurationError, GateConfig, HardwareConfig
@@ -304,7 +304,7 @@ async def _run(args: argparse.Namespace) -> None:
             hal=hal,
             registry=create_registry(),
             api_key=api_key,
-            personality_prompt=personality,
+            system_instruction=static_instruction(personality),
             model=args.model,
             gate=gate,
             vad_config=VadConfig(

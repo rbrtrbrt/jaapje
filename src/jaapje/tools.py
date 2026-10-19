@@ -2,21 +2,45 @@
 
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from google.genai import types
 
 
+@dataclass(frozen=True, kw_only=True)
+class CallContext:
+    """Trusted provenance for one tool call, supplied by Python, never by Gemini.
+
+    Handlers receive it as a separate parameter from the model's arguments, so
+    arguments reusing these names cannot override it. ``input_at`` is the
+    originating input's UTC time (see ``transcript.TurnOrigin``), frozen before
+    the handler runs; ``call_id`` is Gemini's function-call ID.
+    """
+
+    input_at: datetime
+    run_id: str
+    session_id: str
+    turn_id: str
+    call_id: str | None
+    actor: Literal["user", "agent"]
+
+
+type ToolHandler = Callable[[dict[str, Any], CallContext], object]
+"""Sync or async; ``_handle_tool_calls`` awaits coroutine functions directly
+and runs plain functions in an executor."""
+
+
 class ToolRegistry:
     def __init__(self) -> None:
-        self._handlers: dict[str, Callable[..., object]] = {}
+        self._handlers: dict[str, ToolHandler] = {}
 
-    def register(self, name: str, handler: Callable[..., object]) -> None:
+    def register(self, name: str, handler: ToolHandler) -> None:
         self._handlers[name] = handler
 
-    def get(self, name: str) -> Callable[..., object] | None:
+    def get(self, name: str) -> ToolHandler | None:
         return self._handlers.get(name)
 
 
@@ -85,7 +109,7 @@ def declarations() -> list[types.Tool]:
     ]
 
 
-async def get_news(args: dict[str, Any]) -> str:
+async def get_news(args: dict[str, Any], _context: CallContext) -> str:
     source = str(args.get("source", "NOS")).lower()
     feed_urls: dict[str, str] = {
         "nos": "https://feeds.nos.nl/nosnieuwsalgemeen",
@@ -115,12 +139,12 @@ async def get_news(args: dict[str, Any]) -> str:
         return f"Er is een fout opgetreden bij het ophalen van het nieuws: {e}"
 
 
-def get_time(_args: dict[str, Any]) -> str:
+def get_time(_args: dict[str, Any], _context: CallContext) -> str:
     now = datetime.now()
     return f"Het is vandaag {now:%A %d %B}, {now:%H:%M} uur."
 
 
-async def get_weather(args: dict[str, Any]) -> str:
+async def get_weather(args: dict[str, Any], _context: CallContext) -> str:
     location = str(args.get("location", "onbekend"))
     return (
         f"Sorry, de weersinformatie voor {location} is nog niet beschikbaar. "

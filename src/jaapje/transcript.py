@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,6 +24,10 @@ from typing import cast
 
 _SEGMENT = re.compile(r"transcript-[0-9a-f]{32}-[0-9]{8}\.jsonl\Z")
 _RECORD_LIMIT = 64 * 1024
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 @dataclass(frozen=True)
@@ -367,6 +372,20 @@ def _check_record_size(value: object, limit: int) -> None:
             raise OverflowError
 
 
+@dataclass(frozen=True)
+class TurnOrigin:
+    """Ledger identity of the turn a tool call belongs to.
+
+    ``input_at`` is the UTC time the turn opened: its first user input delta,
+    or, without input transcription, its first generated delta or tool call.
+    """
+
+    run_id: str
+    session_id: str
+    turn_id: str
+    input_at: datetime
+
+
 class ConversationTranscript:
     """Assign stable identities and terminal semantics without retaining text.
 
@@ -375,14 +394,19 @@ class ConversationTranscript:
     completion without a new turn is a no-op, as are late output deltas until
     new input. The caller must skip TurnComplete in an interrupted event batch,
     since this ledger cannot distinguish an old completion from a new turn's.
-    Reconnecting ends any unfinished turn and starts a unique session.
+    Reconnecting ends any unfinished turn and starts a unique session. Turn
+    identity and timing are tracked even when persistence is disabled.
     """
 
-    def __init__(self, writer: TranscriptWriter | None) -> None:
+    def __init__(
+        self, writer: TranscriptWriter | None, clock: Callable[[], datetime] = _utc_now
+    ) -> None:
         self._writer = writer
+        self._clock = clock
         self._run_id = uuid.uuid4().hex
         self._session_id: str | None = None
         self._turn_id: str | None = None
+        self._turn_started_at: datetime | None = None
         self._sequence = 0
         self._terminal = False
         self._interrupted = False
@@ -411,6 +435,14 @@ class ConversationTranscript:
         self._ensure_turn()
         self._emit("text_delta", actor="agent", text=text, text_source="generated_not_heard")
 
+    def tool_call_origin(self) -> TurnOrigin:
+        """Return the current turn's identity; a tool call outside a turn opens one."""
+        if self._session_id is None:
+            raise RuntimeError("tool call outside a Gemini session")
+        self._ensure_turn()
+        assert self._turn_id is not None and self._turn_started_at is not None
+        return TurnOrigin(self._run_id, self._session_id, self._turn_id, self._turn_started_at)
+
     def complete_turn(self) -> None:
         self._finish("completed")
 
@@ -430,6 +462,7 @@ class ConversationTranscript:
     def _ensure_turn(self) -> None:
         if self._turn_id is None or self._terminal:
             self._turn_id = uuid.uuid4().hex
+            self._turn_started_at = self._clock()
             self._terminal = False
             self._interrupted = False
 
@@ -450,7 +483,7 @@ class ConversationTranscript:
                 "session_id": self._session_id,
                 "turn_id": self._turn_id,
                 "sequence": self._sequence,
-                "timestamp_utc": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                "timestamp_utc": self._clock().isoformat(timespec="milliseconds"),
                 "event": event,
                 "actor": None,
                 **fields,

@@ -63,11 +63,11 @@ Run `task check` (lint + typecheck + pytest + audio smoke test). For wake-word c
 
 **Gemini session lifecycle** (`agent.py`):
 
-- `JaapjeAgent.run_session()` is an outer reconnect loop (2s backoff on error) around `client.aio.live.connect()`.
+- `JaapjeAgent.run_session()` is an outer reconnect loop (2s backoff on error) around `client.aio.live.connect()`. Each connection awaits `JaapjeAgent.system_instruction` (a `SystemInstructionProvider`, #42) before connecting, so reconnects get fresh context; a provider failure is a retried connection failure, never a permanent setup rejection.
 - Each connection supervises sender and receiver together; normal receive completion/GoAway reconnects after cleanup. Capture-start, opening-cue, sender, or unsafe-cleanup failure exits instead of reusing suspect audio state; fatal paths request shutdown only after cleanup. `_receive_loop()` still re-enters `session.receive()` after each response burst.
 - **Listening cues** (#39, `cues.py` + `AudioHAL.play_opening_cue()`/`play_closing_cue()`): every connection plays a rising two-note cue after capture starts and before the sender/receiver start, and — once it reached listening — a falling cue in cleanup after the playback drain and before capture stops (covers reconnect and SIGINT/SIGTERM). Cue-era and startup capture are discarded at the opening handoff, and a 250 ms playback tail keeps the gate engaged. Cues bypass the model ring, so they never count as model audio, underrun, or convergence warm-up. Session-path tests must drive the simulated device clock (`test_agent.render_cues`, or `RuntimeRig`'s default clock) or each connection blocks until the cue timeout. For timing limits and health fields, read [listening cues](docs/issue-34-runtime-operations.md#issue-39-listening-cues).
 - `_receive_loop` dispatches `gemini_events.decode()`'s typed events; it also records transcript deltas/terminal states and ignores completion in an interrupted message. Unknown-payload diagnostics and session resumption remain omitted.
-- Tool handlers may be sync or async (`_handle_tool_calls` dispatches via `inspect.iscoroutinefunction`, running sync handlers in an executor so they don't block the event loop).
+- Tool handlers are `handler(args, context)`: `args` is Gemini's JSON, `context` a trusted `tools.CallContext` built by Python (originating input UTC time, run/session/turn IDs from `ConversationTranscript.tool_call_origin()`, Gemini call ID, `actor="agent"`). The model cannot set context fields; same-named args stay in `args`. Handlers may be sync or async (`_handle_tool_calls` dispatches via `inspect.iscoroutinefunction`, running sync handlers in an executor so they don't block the event loop).
 - Free functions (`_receive_messages`, `_receive_loop`, `_handle_tool_calls`, `_play_inline`) are deliberately kept outside the `JaapjeAgent` class so they're testable without a full class instance — this split is an intentional convention, not incidental structure.
 - `request_shutdown()` signals stop without doing I/O; `await shutdown()` owns idempotent final audio cleanup. `__main__.py` owns SIGINT/SIGTERM, final sink closing, and supervision exit status. Per-session cleanup closes both SDK client handles and never waits on console/transcript output.
 
@@ -81,7 +81,7 @@ Run `task check` (lint + typecheck + pytest + audio smoke test). For wake-word c
 
 **Tools** (`tools.py`): `get_news` fetches public RSS feeds directly (NOS/NRC/Trouw) — this is a simplified stand-in, not the PRD's authenticated Agent-Browser scraping + TTS caching pipeline. `get_weather` is currently a stub (always replies unavailable). `get_time` is fully implemented.
 
-**Personality**: Dutch system prompt loaded from `personality.txt` at the repo root at startup (`__main__.py`); `PERSONALITY_PATH` overrides it. `JaapjeAgent` has a hardcoded Dutch default (`agent.py`'s `PERSONALITY_PROMPT`) when constructed directly, but normal startup requires a readable personality file.
+**Personality**: Dutch system prompt loaded from `personality.txt` at the repo root at startup (`__main__.py`, passed as `static_instruction(personality)`); `PERSONALITY_PATH` overrides it. `JaapjeAgent` has a hardcoded Dutch default (`agent.py`'s `PERSONALITY_PROMPT`) when constructed directly, but normal startup requires a readable personality file.
 
 **Memory** — *specified in issue #31, not yet built.* Vocabulary, so terms stay consistent once implementation starts:
 
