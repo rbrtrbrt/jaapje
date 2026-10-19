@@ -89,7 +89,7 @@ class FakePortAudio:
 
 @pytest.fixture
 def audio(monkeypatch):
-    hal = AudioHAL()
+    hal = AudioHAL(AudioConfig(playback_prebuffer_ms=0))
     backend = FakePortAudio(hal.config.frames_per_buffer)
     monkeypatch.setattr(pyaudio, "PyAudio", lambda: backend)
     hal.set_input_device(1)

@@ -254,9 +254,9 @@ def test_startup_failure_releases_audio_and_reports_final_health(monkeypatch):
     monkeypatch.setenv("PERSONALITY_PATH", "/nonexistent/jaapje-personality")
     monkeypatch.setattr(entry, "ConsoleSink", lambda: ConsoleSink(stream))
     monkeypatch.setattr(
-        entry, "AudioHAL", lambda: SimpleNamespace(shutdown=lambda: released.append(1))
+        entry, "AudioHAL", lambda _config: SimpleNamespace(shutdown=lambda: released.append(1))
     )
-    args = SimpleNamespace()
+    args = SimpleNamespace(playback_prebuffer_ms=800)
     with pytest.raises(FileNotFoundError):
         asyncio.run(entry._run(args))
     assert released == [1]

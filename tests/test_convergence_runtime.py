@@ -487,7 +487,8 @@ os.environ["GEMINI_API_KEY"] = "test"
 pa = SimulatedPortAudio()
 audio.pyaudio.PyAudio = lambda: pa
 original_hal = audio.AudioHAL
-m.AudioHAL = lambda: original_hal(audio.AudioConfig(frames_per_buffer=1600))
+m.AudioHAL = lambda config: original_hal(audio.AudioConfig(
+    frames_per_buffer=1600, playback_prebuffer_ms=config.playback_prebuffer_ms))
 adapter = XVFHostAdapter(Path("/simulated/xvf_host"), runner=lambda *a, **kw: CommandResult(
     stdout="AEC_AECCONVERGED 0\n", stderr="", returncode=0), sleep=lambda _: None)
 monitor = AECConvergenceMonitor(adapter, poll_interval_seconds=.001)

@@ -16,8 +16,8 @@ from typing import Any
 import pyaudio
 
 from .capture import CaptureBridge, CapturedAudio
-from .config import CAPTURE_FRAME_MS, GateConfig
-from .domain import CapturePublishResult, PCMFormat
+from .config import CAPTURE_FRAME_MS, ConfigurationError, GateConfig
+from .domain import CapturePublishResult, PCMFormat, PlaybackRender
 from .health import FAULT_RECOVERY_SECONDS, MAX_CAPTURE_AGE_MS
 from .playback import InterruptiblePCMBuffer, PlaybackActivity
 
@@ -316,6 +316,15 @@ class AudioConfig:
     frames_per_buffer: int = FRAMES_PER_BUFFER
     format: int = FORMAT
     output_gain: float = 1.0
+    playback_prebuffer_ms: int = 800
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.playback_prebuffer_ms, int)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or isinstance(self.playback_prebuffer_ms, bool)
+            or self.playback_prebuffer_ms < 0
+        ):
+            raise ConfigurationError("--playback-prebuffer-ms must be a nonnegative integer")
 
 
 def _close_stream(stream: pyaudio.Stream) -> None:
@@ -371,9 +380,18 @@ class AudioHAL:
             channels=cfg.channels,
             sample_width=cfg.sample_width,
         )
+        # Round up to complete hardware PCM frames, independent of capture/gate timing.
+        prebuffer_frames = (cfg.playback_prebuffer_ms * self._playback_format.sample_rate + 999) // 1000
+        prebuffer_bytes = prebuffer_frames * self._playback_format.frame_bytes
+        if prebuffer_bytes > MAX_PLAYBACK_BYTES:
+            capacity_ms = self._playback_format.duration_seconds_for_bytes(MAX_PLAYBACK_BYTES) * 1000
+            raise ConfigurationError(
+                f"--playback-prebuffer-ms exceeds playback capacity ({capacity_ms:g} ms)"
+            )
         self._playback = InterruptiblePCMBuffer(
             format=self._playback_format,
             capacity_bytes=MAX_PLAYBACK_BYTES,
+            prebuffer_bytes=prebuffer_bytes,
         )
         self._playback_activity = PlaybackActivity()
         self._model_audio_observer: Callable[[int, PCMFormat], None] | None = None
@@ -398,26 +416,16 @@ class AudioHAL:
         self._model_audio_observer = observer
 
     def is_playing(self) -> bool:
+        """Whether model audio remains queued; not physical/acoustic activity."""
         return self._playback.snapshot().queued_bytes > 0
 
     def seconds_since_playback_start(self) -> float | None:
-        """Seconds since the current (or most recently ended) playback burst
-        began, or None if nothing has played yet. See ``_playback_state``."""
-        _, elapsed = self._playback_state()
-        return elapsed
-
-    def _playback_state(self) -> tuple[bool, float | None]:
-        """Atomic snapshot of (is_playing, seconds since the current burst started).
-
-        A single locked read of the burst-start timestamp, composed with a
-        buffer snapshot, so the two stay coherent with each other.
-        """
-        playing = self._playback.snapshot().queued_bytes > 0
+        """Seconds since physically starting the latest burst, or None before emission."""
         with self._playback_meta_lock:
             started_at = self._playback_started_at
         if started_at is None:
-            return playing, None
-        return playing, time.time() - started_at
+            return None
+        return time.time() - started_at
 
     def _same_device(self) -> bool:
         """True when input and output share the same physical device (requires full-duplex)."""
@@ -676,12 +684,6 @@ class AudioHAL:
         resampled = self._resampler.process(pcm_data)
         if not resampled:
             return
-        if self._playback.snapshot().queued_bytes == 0:
-            # §8 E2 — the buffer was empty, so this is the start of a new
-            # playback burst (silence -> audio), the moment the blanking
-            # window measures from.
-            with self._playback_meta_lock:
-                self._playback_started_at = time.time()
         result = self._playback.append(resampled)
         with self._health_lock:
             if result.discarded_bytes:
@@ -705,7 +707,17 @@ class AudioHAL:
         self._playback.finish_turn()
         self._resampler.reset()
 
+    def _observe_playback(self, render: PlaybackRender) -> None:
+        if render.emitted_model_audio:
+            active = self._playback_activity.is_active()
+            with self._playback_meta_lock:
+                if self._playback_started_at is None or not active:
+                    self._playback_started_at = time.time()
+        self._playback_activity.observe(render)
+
     def flush_audio(self, timeout: float = 2.0) -> None:
+        """End production and drain queued PCM while callbacks still own the stream."""
+        self.finish_turn()
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self._playback.snapshot().queued_bytes == 0:
@@ -734,7 +746,7 @@ class AudioHAL:
         ) -> tuple[bytes, int]:
             self._observe_callback_status(_status)
             render = self._playback.render(chunk_size)
-            self._playback_activity.observe(render)
+            self._observe_playback(render)
             if observer is not None:
                 observer(render.emitted_model_bytes, self._playback_format)
             if render.queued_bytes == 0:
@@ -775,7 +787,7 @@ class AudioHAL:
 
             # Output: queued data is mono; hardware stream is stereo.
             render = self._playback.render(mono_chunk_size)
-            self._playback_activity.observe(render)
+            self._observe_playback(render)
             if observer is not None:
                 observer(render.emitted_model_bytes, self._playback_format)
             mono = render.data
@@ -880,7 +892,7 @@ class AudioHAL:
                     data=in_data,
                     format=self._capture_format,
                     reservation=reservation,
-                    playback_active=self.is_playing(),
+                    playback_active=self._playback_activity.is_active(),
                 )
                 self._observe_capture_publish(result, reservation.captured_at_ns)
             return (None, pyaudio.paContinue)

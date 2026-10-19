@@ -100,6 +100,127 @@ terminal itself is blocked, no terminal report can be guaranteed observable;
 restoring it may reveal queued reports, and shutdown failure is also reflected in
 the process exit status.
 
+## Issue #38: playback prebuffer
+
+`--playback-prebuffer-ms` is an integer duration with a default of **800 ms**.
+`--playback-prebuffer-ms 0` disables waiting for the playback threshold; there is
+no additional environment variable. Startup logs the selected policy. Negative,
+noninteger, or over-capacity values produce a configuration error before audio
+hardware initialization, hardware preflight, or provider access.
+
+This is **model-output** buffering, not `--gate-preroll-ms`, which retains
+**captured input** so Gemini can hear speech preceding gate confirmation. The
+gate's calibrated -26 dBFS / 600 ms window / 280 ms active / 800 ms captured
+pre-roll remains unchanged. Matching 800 ms defaults do not couple these controls.
+
+The existing playback ring holds the audio; there is no second queue or timer.
+The duration rounds **up** to complete PCM frames in the actual hardware playback
+buffer format, after model-audio resampling and before stereo duplication. The
+rounded byte threshold must fit the existing **50,000,000-byte** capacity. At the
+normal mono 16 kHz PCM16 format, 800 ms is 12,800 frames / 25,600 bytes.
+The existing discard-oldest overflow policy is unchanged; deliberate pacing and
+backpressure remain issue #41.
+
+Playback waits for the threshold initially and again after confirmed mid-turn
+starvation. More audio arriving after a pending mid-turn gap confirms starvation
+and increments the existing underrun counter once; the subsequent restart wait
+does not create extra underruns. Turn completion releases a shorter buffered
+reply immediately, and session/shutdown draining also releases such audio.
+Interruption or local barge-in clears waiting PCM immediately, resets the next
+burst's prebuffer state, and does not wait for the threshold or a timeout.
+
+Prebuffer silence, normal completed-turn padding, and idle callbacks are not
+physical model playback or new health faults. Only model PCM actually handed to
+PortAudio advances playback activity, its existing acoustic tail, and AEC warm-up.
+Clearing a queue does not erase the tail of PCM already emitted; queued-but-unheard
+audio does not create or extend that tail. Queue duration can therefore be nonzero
+while playback is intentionally silent.
+
+Hardware-free verification (2026-10-19) exercised the real HAL, resampler, ring,
+and duplex callbacks with only PortAudio creation replaced: a 40 ms queued
+fragment emitted silence with capture marked inactive; completion released it on
+the next callback. Clearing buffered audio and restarting capture did not replay
+old PCM. A resumed mid-turn gap incremented starvation exactly once and buffered
+again; short completion released that restart. Both owned streams closed exactly
+once. CLI probes rejected negative, fractional, and over-capacity durations with
+exit status 2. These checks establish state/ordering behavior, not audible quality.
+
+A larger threshold adds initial/restart latency in exchange for a larger reserve
+against uneven delivery. Zero minimizes that added latency but provides no such
+reserve. Actual recording/playback or network conversations require explicit
+immediate operator approval.
+
+### Supervised comparison (2026-10-19)
+
+After explicit approval, `task check` passed (Ruff, strict Pyright, **305 pytest
+tests**, and the real 3-second recording/tone smoke). The operator compared 0 ms
+and 800 ms on the XVF3800 with `gemini-3.8-live` / `google-genai` 2.18.0, using the
+unchanged speech gate. A throwaway probe wrapped the real runtime and measured
+HAL enqueue entry to the first output callback containing that reply's PCM.
+It retained no conversation PCM and enabled no transcript files.
+
+| Reply | 0 ms policy: enqueue to first callback | 800 ms policy: enqueue to first callback |
+| --- | ---: | ---: |
+| Initial short color reply | 15.9 ms | 371.4 ms |
+| Story start | 34.6 ms | 207.7 ms |
+| Reply after interruption | 73.4 ms | 148.9 ms |
+| Short reply after reconnect | 31.5 ms | 134.7 ms |
+
+These are four individual observations per policy, not controlled repeated
+measurements: generated replies differed. Timing includes resampling, threshold
+accumulation, and callback scheduling; it excludes the wait before model PCM
+reaches the HAL and does not measure DAC/acoustic latency. An 800 ms audio reserve
+does not necessarily impose 800 ms wall-clock delay when generation is faster
+than playback. This trial establishes **no measured jitter improvement**.
+
+The operator reported clean short/long replies and genuine barge-in at 0 ms, and
+a clean reply without stale audio after an induced normal receive completion
+exercised real session cleanup/reconnect. At 800 ms the short reply and story
+start were fine, but the operator reported roughly **15 seconds before hearing
+the answer after “Stop, noem twee kleuren.”** The eventual reply's HAL-to-callback
+delay was only 148.9 ms; the longer delay preceded that boundary. Existing logs
+do not isolate input-turn detection versus provider response timing. This is an
+unresolved observed limit, **not a clean barge-in latency acceptance** or proof
+that the prebuffer caused the delay.
+
+Later the 800 ms session encountered `ConnectionClosedError`, 548 dropped capture
+chunks, and a maximum delivered capture age of about 316 ms. It reconnected
+automatically; the operator confirmed a clean new reply with no old audio.
+Transient health recovered. Both runs ended with zero playback underruns,
+overflows, native callback status incidents, or cleanup failures; both capture
+and playback streams closed, both processes exited 0, and final health was
+healthy. The 0 ms run had no capture drops or session failures. The 800 ms
+connection/capture incident and response delay remain recorded risks; this small
+trial does not establish durable smoothness or fix issue #36.
+
+### Delay follow-up (2026-10-19)
+
+A second approved 800 ms session tried to reproduce the long post-interruption
+wait. A throwaway text-only probe timed capture, gate, send, provider-event, and
+playback boundaries. No PCM was retained, and the probe and logs were deleted.
+None of the trials reproduced the wait:
+
+| Interruption timing | Operator | Speech end → reply output (probe) |
+| --- | --- | ---: |
+| Just after a story ended | under 2 s | ~1.3 s |
+| During the story's last sentence (gate opened) | under 2 s | ~1.1 s |
+| Overlapping the final word of “Tel tot dertig” | under 2 s | ~1.0 s |
+
+Findings for the next investigation:
+
+- Gemini sent `generation_complete` seconds before the end of local playback, but
+  `turn_complete` arrived at about the moment local playback ended. Speech during
+  playback therefore reaches a provider turn that is still open and is treated as
+  an interruption.
+- While playback is active and the gate is closed, the sender transmits silence
+  in place of captured audio. In the overlap trial the gate never opened, so the
+  start of the phrase was lost: Gemini transcribed only “twee kleuren”. It still
+  replied promptly. The original slow case had the same pattern (a
+  provider-initiated interruption with no gate confirmation), so this is the
+  leading suspect if the wait recurs.
+
+If it recurs, note when speech started relative to the end of playback.
+
 ## Ownership and shutdown
 
 - `__main__` owns final audio shutdown, health reporting, transcript persistence,

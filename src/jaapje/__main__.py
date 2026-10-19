@@ -13,9 +13,9 @@ from dotenv import load_dotenv
 from google.genai import types
 
 from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
-from .audio import AudioHAL, PlaybackSpeechGate
+from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
-from .config import GateConfig, HardwareConfig
+from .config import ConfigurationError, GateConfig, HardwareConfig
 from .console import ConsoleSink
 from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
@@ -69,6 +69,13 @@ async def main_async() -> None:
         "--output-device",
         default=None,
         help="Audio output device index, or a name fragment (e.g. XVF3800)",
+    )
+    parser.add_argument(
+        "--playback-prebuffer-ms",
+        type=int,
+        default=800,
+        help="model playback buffered before initial/restarted emission in ms "
+        "(default: 800; 0 disables; independent of captured gate pre-roll)",
     )
     parser.add_argument(
         "--vad-start-sensitivity",
@@ -144,7 +151,10 @@ async def main_async() -> None:
     )
     args = parser.parse_args()
 
-    await _run(args)
+    try:
+        await _run(args)
+    except ConfigurationError as exc:
+        parser.error(str(exc))
 
 
 async def _run_monitored_session(agent: JaapjeAgent, convergence: AECConvergenceMonitor) -> None:
@@ -216,7 +226,7 @@ async def _run(args: argparse.Namespace) -> None:
     root.handlers = [console]
     root.setLevel(level)
     health = RuntimeHealth()
-    hal = AudioHAL()
+    hal: AudioHAL | None = None
     writer: TranscriptWriter | None = None
     agent: JaapjeAgent | None = None
     health_task: asyncio.Task[None] | None = None
@@ -233,6 +243,12 @@ async def _run(args: argparse.Namespace) -> None:
             current.cancel()
 
     try:
+        hal = AudioHAL(AudioConfig(playback_prebuffer_ms=args.playback_prebuffer_ms))
+        logger.info(
+            "[Jaapje] Playback prebuffer: %dms (initial and confirmed-starvation restart; "
+            "0 disables; independent of captured gate pre-roll)",
+            args.playback_prebuffer_ms,
+        )
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(signum, stop)
             installed.append(signum)
@@ -324,7 +340,7 @@ async def _run(args: argparse.Namespace) -> None:
     finally:
         if agent is not None:
             await cleanup.run("agent shutdown", agent.shutdown(), timeout=7.0)
-        else:
+        elif hal is not None:
             await cleanup.run("startup audio cleanup", blocking(hal.shutdown))
         if health_task is not None:
             await cleanup.tasks((health_task,))
