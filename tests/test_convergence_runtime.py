@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from google.genai import types
-from test_agent import SimulatedPortAudio, make_agent
+from test_agent import SimulatedPortAudio, make_agent, render_cues
 from test_xvf import AdapterHarness
 
 from jaapje import __main__ as entry
@@ -57,6 +57,7 @@ class RuntimeRig:
         self.clients = []
         self.sessions = []
         self.runtime = None
+        self.clock = None
         rig = self
 
         class Session:
@@ -109,12 +110,31 @@ class RuntimeRig:
     def queries(self):
         return len(self.harness.runner.calls)
 
-    async def start(self):
+    async def start(self, *, manual_cues=False):
         self.runtime = asyncio.create_task(
             entry._run_monitored_session(self.agent, self.monitor), name="test-runtime-owner"
         )
         await eventually(lambda: bool(self.pa.streams))
         assert self.agent.health_snapshot()["aec_convergence"]["state"] == "monitoring"
+        if not manual_cues:
+            self.run_clock()
+            await self.ready()
+
+    def run_clock(self):
+        """Act as the device clock whenever a listening cue is pending."""
+        if self.clock is None:
+            self.clock = asyncio.create_task(render_cues(self.pa, self.agent.hal))
+
+    async def ready(self):
+        """Wait until the current connection's opening cue has handed off."""
+        hal = self.agent.hal
+        await eventually(
+            lambda: (
+                not hal._cues.pending
+                and hal.health_snapshot()["opening_cues"] == len(self.sessions)
+                and self.agent.health.snapshot()["connection"] == "listening"
+            )
+        )
 
     async def deliver(self, message):
         processed = asyncio.Event()
@@ -167,6 +187,7 @@ class RuntimeRig:
 
     async def close(self):
         try:
+            self.run_clock()
             self.agent.request_shutdown()
             if self.runtime is not None:
                 await asyncio.wait_for(asyncio.gather(self.runtime, return_exceptions=True), 4)
@@ -184,6 +205,8 @@ class RuntimeRig:
             }
             assert not [t for t in asyncio.all_tasks() if t.get_name() in owned and not t.done()]
         finally:
+            if self.clock is not None:
+                self.clock.cancel()
             self.harness.close()
 
 
@@ -273,6 +296,7 @@ def test_one_monitor_preserves_emission_and_fresh_capture_across_goaway(monkeypa
                 types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="0s"))
             )
             await eventually(lambda: len(rig.pa.streams) == 2)
+            await rig.ready()
             assert rig.clients[0].released == ["session", "async_client", "client"]
             assert rig.pa.streams[0].closed
             assert rig.monitor.emitted_seconds == 4
@@ -478,7 +502,7 @@ def test_cli_runtime_convergence_failure_exits_nonzero_without_hardware():
 import asyncio, os, sys
 from types import SimpleNamespace
 sys.path.insert(0, "tests")
-from test_agent import SimulatedPortAudio
+from test_agent import SimulatedPortAudio, render_cues
 from jaapje import __main__ as m, audio, agent
 from jaapje.xvf import AECConvergenceMonitor, CommandResult, XVFHostAdapter
 from google.genai import types
@@ -487,8 +511,13 @@ os.environ["GEMINI_API_KEY"] = "test"
 pa = SimulatedPortAudio()
 audio.pyaudio.PyAudio = lambda: pa
 original_hal = audio.AudioHAL
-m.AudioHAL = lambda config: original_hal(audio.AudioConfig(
-    frames_per_buffer=1600, playback_prebuffer_ms=config.playback_prebuffer_ms))
+hal = None
+def make_hal(config):
+    global hal
+    hal = original_hal(audio.AudioConfig(
+        frames_per_buffer=1600, playback_prebuffer_ms=config.playback_prebuffer_ms))
+    return hal
+m.AudioHAL = make_hal
 adapter = XVFHostAdapter(Path("/simulated/xvf_host"), runner=lambda *a, **kw: CommandResult(
     stdout="AEC_AECCONVERGED 0\n", stderr="", returncode=0), sleep=lambda _: None)
 monitor = AECConvergenceMonitor(adapter, poll_interval_seconds=.001)
@@ -511,7 +540,9 @@ class Session:
 class Client:
     def __init__(self, **kw):
         self.aio=SimpleNamespace(live=SimpleNamespace(connect=lambda **kw:self), aclose=self.aclose)
-    async def __aenter__(self): return Session()
+    async def __aenter__(self):
+        self.clock = asyncio.create_task(render_cues(pa, hal))
+        return Session()
     async def __aexit__(self, *args): pass
     async def aclose(self): pass
     def close(self): pass

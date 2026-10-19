@@ -12,7 +12,7 @@ HEALTH_REPORT_INTERVAL_SECONDS = 60.0
 FAULT_RECOVERY_SECONDS = 60.0
 MAX_CAPTURE_AGE_MS = 120.0
 CONNECTION_STATES = frozenset(
-    {"startup", "connecting", "connected", "reconnecting", "stopping", "stopped"}
+    {"startup", "connecting", "connected", "listening", "reconnecting", "stopping", "stopped"}
 )
 _IDENTIFIER = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*\Z")
 

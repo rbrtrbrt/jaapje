@@ -326,7 +326,9 @@ async def _run(args: argparse.Namespace) -> None:
         if args.output_device is not None:
             agent.set_output_device(resolve_device(hal, args.output_device))
         console.write(
-            "\n=== Jaapje — Spraakgestuurd ===\nSpreek in de microfoon. Ctrl+C om te stoppen."
+            "\n=== Jaapje — Spraakgestuurd ===\n"
+            "Spreek na de stijgende toon; een dalende toon betekent dat de microfoon dicht is. "
+            "Ctrl+C om te stoppen."
         )
         health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
         await _run_monitored_session(agent, preflight.convergence)

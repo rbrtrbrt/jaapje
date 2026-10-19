@@ -576,3 +576,120 @@ performed on hardware; those paths are covered by deterministic integrated
 regressions. Distance, room noise, and speaker gain were not measured. This is a
 functional smoke, not acoustic qualification or a new #36 audible-barge-in trial.
 
+## Issue #39: listening cues
+
+Every listening interval is bracketed by two-note cues (-12 dBFS peak, 10 ms
+ramps per note, speaker/system gain unchanged):
+
+| Cue | Notes | When |
+| --- | --- | --- |
+| Opening (rising) | 660 Hz → 880 Hz, 100 ms each | After each successful Gemini connection, including reconnects, before any microphone audio is sent. |
+| Closing (falling) | 880 Hz → 660 Hz, 100 ms each | When that connection's listening ends for any reason: reconnect/GoAway, provider error, convergence failure, SIGINT/SIGTERM. |
+
+Startup instructions ask the user to speak after the rising tone and explain the
+falling one. The opening cue plays only after static XVF3800 preflight, a
+successful Live setup, and started capture; a failed setup or capture start plays
+neither cue. A connection that never reached listening (including a stop during
+the opening cue) plays no closing cue. The cues are not wake-word detection, a
+notification framework, or an AEC convergence claim: the #37 monitor still waits
+for emitted model audio.
+
+Order within `JaapjeAgent._connection()`:
+
+1. Gemini session entered (`connection: connected`), capture started.
+2. `AudioHAL.play_opening_cue()` arms the rising cue. Output callbacks render it
+   through the normal selected output: mono hardware PCM, duplicated to L/R in
+   duplex mode, so the left AEC reference carries it.
+3. Capture from callbacks while a cue is rendering is never published. The
+   callback after the one carrying the final cue sample is the handoff: it
+   discards its own input and everything still queued from startup.
+4. `connection: listening`, then the microphone sender and receiver start. The
+   first frame Gemini receives was captured after the handoff.
+5. On exit, cleanup stops the sender/receiver and drains queued model playback
+   (existing bound), then `AudioHAL.play_closing_cue()` plays the falling cue
+   while capture still owns the speaker, and only then stops capture.
+
+Cue completion proves PortAudio consumed the final cue buffer, not that sound
+left the speaker. Measured device loop latency is about 140 ms (#36 loopback).
+Capture for the next **250 ms** is therefore tagged playback-active, the same
+acoustic tail used for model playback. With the barge-in gate enabled, a short
+cue-echo burst stays below the gate's sustained-speech rule and is replaced by
+silence; speech that starts immediately and satisfies the rule releases the
+gate's captured pre-roll, so its beginning is not clipped. Speech in the tail
+that does **not** confirm before the tail ends loses those frames (at most
+250 ms). Gate calibration is unchanged. With `--no-barge-in-gate`, tail capture
+is forwarded.
+
+Cues bypass the model playback ring: they create no transcript text, prebuffer
+state, underrun, playback activity, or convergence warm-up. Audio health adds
+`opening_cues` and `closing_cues` (completed cues), `cue_capture_discarded`
+(cue-era plus cleared startup frames), and `cue_pending`. Intentional discards
+are not capture drops or delivery gaps, and pending-cue silence at the sender is
+not stale capture.
+
+The session owns each wait; `CUE_TIMEOUT_SECONDS` (2 s) bounds it. An opening
+cue timeout or failed output records `opening_cue_failure`, releases the
+session's resources through normal cleanup, and exits nonzero rather than
+reusing suspect audio. A closing cue failure records `closing_cue_failure` and
+cleanup continues; it is not a resource-release failure. Operator stop or
+cancellation ends an opening-cue wait immediately; a capture/output stream
+stopped by another path fails it. Cue state is reset on every exit, so no partial
+cue or captured audio crosses into the next connection. Fatal audio failures
+(capture start, opening cue, sender) request shutdown after cleanup, so the stop
+waiter cannot cancel cleanup and report them as an operator stop.
+
+A stop while the model is still speaking first drains queued playback (up to the
+existing drain bound) and then plays the falling cue; the cue does not cut off
+the reply. A second Ctrl+C requests the same stop and does not skip the cue.
+
+### Verification — 2026-10-19
+
+`task check` passed: Ruff, strict Pyright (**0 errors/warnings**), **319 pytest
+tests**, and the real-device AudioHAL smoke (**96,000 bytes in 3.01 s**, tone
+played). `tests/test_cues.py` drives real HAL callbacks, agent connection
+ownership, and the convergence monitor with simulated device/provider endpoints:
+
+- note direction of both cues;
+- exact L/R rendering of both cues in both output modes;
+- exact fresh post-cue PCM, with startup and cue-era capture discarded;
+- no gap/drop/underrun/warm-up accounting from cues;
+- tail gating of a cue-echo burst versus unclipped immediate speech;
+- rising → capture → falling on the old stream before it closes, per reconnect,
+  and falling on operator stop;
+- refusal before capture, cancellation, and a cross-thread stream stop;
+- a stalled opening cue (fatal, released, nonzero) and a silent closing cue
+  (fault only, released);
+- operator stop mid-opening-cue (no closing cue);
+- real-process SIGINT and SIGTERM through the entrypoint's signal handlers: the
+  falling cue is rendered before the stream closes, and the process exits 0.
+
+The stalled-output test first reproduced the stop race: with shutdown requested
+before cleanup, the failure was swallowed and the runtime returned normally.
+
+Supervised real-device trial after explicit go-ahead, about **1.5 minutes**:
+
+- Setup: shared XVF3800 input/output, firmware **2.0.9**, host revision
+  `e4c2073e1470180746580a6ba5468c9bf45026e1`, gate
+  **-26 dBFS / 600 / 280 / 800 ms**, `gemini-3.8-live`, transcripts disabled.
+- A throwaway in-memory wrapper ended receive once after 60 s to force a
+  reconnect. This was not a provider GoAway.
+- The user heard all four two-note cues with the intended direction: rising at
+  start, falling then rising at reconnect, and falling after SIGINT.
+- Each opening cue completed about **240 ms** after capture start. The closing
+  cue was logged about **200 ms** after receive ended. Each cue discarded **6**
+  frames.
+- The user asked "Hoe laat is het?" after the first rising cue and "Waar ligt
+  Riga?" after the second. Both answers were prompt, correct, and clear.
+- Gemini's input transcription read "What's it?" and "Daar ligt Riga." Those are
+  transcript inaccuracies, not misunderstood requests.
+- No user turn appeared without speech.
+- SIGINT exited **0**, with the falling cue before capture stopped. Final health:
+  `stopped`, `healthy`, **2 sessions / 1 reconnect**, `opening_cues` **2**,
+  `closing_cues` **2**, and no faults. It also reported zero capture
+  drops/delivery gaps, underruns, callback-status events, and cleanup failures.
+
+No audio or transcript files were written. Cue-timeout and output-failure paths
+were not injected on hardware; they are covered by the deterministic tests.
+Speech starting inside the 250 ms tail was not exercised on hardware. Distance,
+room noise, and speaker gain were not measured. This is a functional smoke, not
+acoustic qualification.

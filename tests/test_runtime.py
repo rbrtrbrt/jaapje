@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from google.genai import types
-from test_agent import SimulatedPortAudio, make_agent
+from test_agent import SimulatedPortAudio, make_agent, render_cues
 
 from jaapje import __main__ as entry
 from jaapje import agent as agent_module
@@ -120,7 +120,11 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
     monkeypatch.setattr(agent_module.genai, "Client", Client)
 
     async def run():
-        await asyncio.wait_for(agent.run_session(), 8)
+        clock = asyncio.create_task(render_cues(pa, agent.hal))
+        try:
+            await asyncio.wait_for(agent.run_session(), 8)
+        finally:
+            clock.cancel()
         await agent.shutdown()
         assert await writer.close()
 
@@ -337,8 +341,12 @@ def test_operator_shutdown_does_not_hide_session_cleanup_failure(monkeypatch):
     monkeypatch.setattr(agent_module, "_receive_messages", receive)
 
     async def run():
-        with pytest.raises(ExceptionGroup):
-            await agent.run_session()
+        clock = asyncio.create_task(render_cues(pa, agent.hal))
+        try:
+            with pytest.raises(ExceptionGroup):
+                await agent.run_session()
+        finally:
+            clock.cancel()
         await agent.shutdown()
 
     asyncio.run(run())

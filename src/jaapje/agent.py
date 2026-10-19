@@ -33,6 +33,8 @@ from .transcript import ConversationTranscript
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemini-3.8-live"
+CUE_TIMEOUT_SECONDS = 2.0
+"""Bound for rendering a 200 ms listening cue; a silent output path fails closed."""
 
 
 @dataclass
@@ -208,6 +210,8 @@ class JaapjeAgent:
         session_cm: Any = None
         entered = False
         setup_rejected = False
+        audio_failed = False
+        listening = False
         tasks: list[asyncio.Task[None]] = []
         primary: BaseException | None = None
         cleanup = Cleanup()
@@ -223,8 +227,19 @@ class JaapjeAgent:
                 self._start_mic()
             except Exception:
                 self.health.fault("capture_start_failure")
-                self.request_shutdown()
+                audio_failed = True
                 raise
+            try:
+                # Microphone transmission starts only after the rising cue's
+                # physical handoff; earlier capture is discarded, never replayed.
+                await self.hal.play_opening_cue(timeout=CUE_TIMEOUT_SECONDS)
+            except Exception:
+                self.health.fault("opening_cue_failure")
+                audio_failed = True
+                raise
+            listening = True
+            self.health.connection("listening")
+            logger.info("[Jaapje] Openingstoon afgespeeld; microfoon luistert")
             tasks = [
                 asyncio.create_task(self._audio_sender(session), name="audio-sender"),
                 asyncio.create_task(_receive_messages(session, self), name="gemini-receiver"),
@@ -233,7 +248,7 @@ class JaapjeAgent:
             for task in done:
                 task.result()
             if tasks[0] in done and not self._shutdown:
-                self.request_shutdown()
+                audio_failed = True
                 raise RuntimeError("audio sender stopped unexpectedly")
         except BaseException as exc:
             primary = exc
@@ -258,6 +273,10 @@ class JaapjeAgent:
             # Drain while duplex callbacks still own the speaker, then stop both
             # device modes. Native waits never block the event loop.
             await cleanup.run("playback drain", blocking(self.hal.flush_audio, timeout=3.0))
+            if listening:
+                # Every listening interval ends audibly, including operator
+                # stop: the sender is gone, but capture still owns the speaker.
+                await self._close_listening()
             stopped = await cleanup.run("capture stop", blocking(self._stop_mic))
             if not stopped and isinstance(cleanup.errors[-1], TimeoutError):
                 # Native close may still be running. Never race another close
@@ -289,8 +308,9 @@ class JaapjeAgent:
                 # let the outer stop race swallow a failed resource release.
                 primary = None
         # Signal only after cleanup: otherwise the stop waiter can cancel this
-        # task mid-cleanup and swallow the setup error as an operator stop.
-        if setup_rejected:
+        # task mid-cleanup and swallow the setup or audio error as an operator
+        # stop. Suspect audio state exits rather than being reused.
+        if setup_rejected or audio_failed:
             self.request_shutdown()
         cleanup.finish(primary)
 
@@ -340,6 +360,20 @@ class JaapjeAgent:
     def _stop_mic(self) -> None:
         self.hal.stop_input_stream()
         logger.info("[Mic] Stream gestopt")
+
+    async def _close_listening(self) -> None:
+        """Play the falling cue before capture stops.
+
+        A missing cue is a fault, not a resource-release failure: cleanup and
+        reconnect proceed either way, and the cue wait is itself bounded.
+        """
+        try:
+            await self.hal.play_closing_cue(timeout=CUE_TIMEOUT_SECONDS)
+        except Exception as exc:
+            self.health.fault("closing_cue_failure")
+            logger.error("[Jaapje] Afsluittoon mislukt (%s)", type(exc).__name__)
+        else:
+            logger.info("[Jaapje] Afsluittoon afgespeeld; microfoon dicht")
 
     async def _audio_sender(self, session: Any) -> None:
         while True:

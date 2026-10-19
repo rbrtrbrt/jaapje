@@ -94,6 +94,20 @@ def make_agent(monkeypatch: pytest.MonkeyPatch, pa: SimulatedPortAudio) -> Jaapj
     return JaapjeAgent(hal=hal, registry=create_registry(), api_key="test")
 
 
+async def render_cues(pa: SimulatedPortAudio, hal: AudioHAL) -> None:
+    """Simulated device clock: run output callbacks only while a cue is pending.
+
+    Session-path tests that are not about cues still need the opening cue's
+    handoff before the sender starts and the closing cue before capture stops.
+    """
+    while True:
+        for _ in range(64):
+            if not hal._cues.pending:
+                break
+            pa.streams[-1].render()
+        await asyncio.sleep(0.001)
+
+
 class TestAgentShutdown:
     def test_queued_pcm_is_rendered_before_duplex_closes_and_shutdown_is_idempotent(
         self, monkeypatch: pytest.MonkeyPatch
@@ -192,8 +206,16 @@ class TestSessionTeardown:
             current._shutdown = True
 
         monkeypatch.setattr(agent_module, "_receive_messages", receive)
+
+        async def run() -> None:
+            clock = asyncio.create_task(render_cues(pa, agent.hal))
+            try:
+                await agent.run_session()
+            finally:
+                clock.cancel()
+
         with pytest.raises(ExceptionGroup):
-            asyncio.run(agent.run_session())
+            asyncio.run(run())
 
         assert exited
         assert pa.streams[0].stop_calls == 1
@@ -245,6 +267,7 @@ def test_rejected_setup_stops_only_for_permanent_errors_and_releases_clients(
     monkeypatch.setattr(agent_module, "_receive_messages", receive)
 
     async def run() -> None:
+        clock = asyncio.create_task(render_cues(pa, agent.hal))
         try:
             if permanent:
                 with pytest.raises(errors.APIError) as caught:
@@ -253,6 +276,7 @@ def test_rejected_setup_stops_only_for_permanent_errors_and_releases_clients(
             else:
                 await asyncio.wait_for(agent.run_session(), timeout=5)
         finally:
+            clock.cancel()
             await agent.shutdown()
 
     asyncio.run(run())
