@@ -34,6 +34,7 @@ def declarations() -> list[types.Tool]:
             function_declarations=[
                 types.FunctionDeclaration(
                     name="get_news",
+                    behavior=types.Behavior.BLOCKING,
                     description=(
                         "Haalt de laatste nieuwskoppen op van een nieuwsbron. "
                         "Gebruik deze functie wanneer de gebruiker vraagt naar het nieuws, "
@@ -51,6 +52,7 @@ def declarations() -> list[types.Tool]:
                 ),
                 types.FunctionDeclaration(
                     name="get_time",
+                    behavior=types.Behavior.BLOCKING,
                     description=(
                         "Geeft de huidige datum en tijd. Gebruik deze functie wanneer "
                         "de gebruiker vraagt hoe laat het is, welke dag het is, "
@@ -59,6 +61,7 @@ def declarations() -> list[types.Tool]:
                 ),
                 types.FunctionDeclaration(
                     name="get_weather",
+                    behavior=types.Behavior.BLOCKING,
                     description=(
                         "Geeft het huidige weer voor een locatie. Gebruik deze functie "
                         "wanneer de gebruiker vraagt naar het weer, de temperatuur, "

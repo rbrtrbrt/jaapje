@@ -2,17 +2,27 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import signal
-import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from dotenv import load_dotenv
+from google.genai import types
 
-from .agent import JaapjeAgent
-from .audio import AudioHAL
+from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
+from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
+from .calibration import GATE_THRESHOLD_ENV_KEY
+from .config import ConfigurationError, GateConfig, HardwareConfig
+from .console import ConsoleSink
+from .health import RuntimeHealth
+from .lifecycle import Cleanup, blocking
 from .tools import create_registry
+from .transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
+from .usb_watchdog import find_alsa_capture_device, probe_capture_health
+from .xvf import AECConvergenceMonitor, XVFPreflightError, preflight_hardware
 
 logger = logging.getLogger("jaapje")
 
@@ -20,60 +30,351 @@ ENV_PATH = Path(__file__).parent.parent.parent / ".env"
 PERSONALITY_PATH = Path(__file__).parent.parent.parent / "personality.txt"
 
 
+def resolve_device(hal: AudioHAL, value: str) -> int:
+    """Accept a device index or a name fragment (e.g. "XVF3800") and resolve to an index."""
+    try:
+        return int(value)
+    except ValueError:
+        return hal.find_device(value)
+
+
+def resolve_xvf_host_path(cli_value: str | None) -> Path:
+    """--xvf-host-path, then XVF_HOST_PATH, then HardwareConfig's own default
+    (jaapje's flat tools/xvf3800/xvf_host)."""
+    if cli_value is not None:
+        return Path(cli_value).expanduser()
+    env_value = os.getenv("XVF_HOST_PATH")
+    if env_value is not None:
+        return Path(env_value).expanduser()
+    return HardwareConfig().xvf_host_path
+
+
 async def main_async() -> None:
     load_dotenv(ENV_PATH)
 
     parser = argparse.ArgumentParser(description="Jaapje — voice-first AI assistant")
-    parser.add_argument("--input-device", type=int, default=None, help="Audio input device index")
-    parser.add_argument("--output-device", type=int, default=None, help="Audio output device index")
+    parser.add_argument(
+        "--model",
+        default=os.getenv("JAAPJE_GEMINI_MODEL", DEFAULT_MODEL),
+        help="Gemini Live model (then JAAPJE_GEMINI_MODEL in .env; "
+        f"default: {DEFAULT_MODEL}); no automatic fallback",
+    )
+    parser.add_argument(
+        "--input-device",
+        default=None,
+        help="Audio input device index, or a name fragment (e.g. XVF3800) — "
+        "prefer the name, since ALSA card indices shift across a USB re-plug",
+    )
+    parser.add_argument(
+        "--output-device",
+        default=None,
+        help="Audio output device index, or a name fragment (e.g. XVF3800)",
+    )
+    parser.add_argument(
+        "--playback-prebuffer-ms",
+        type=int,
+        default=800,
+        help="model playback buffered before initial/restarted emission in ms "
+        "(default: 800; 0 disables; independent of captured gate pre-roll)",
+    )
+    parser.add_argument(
+        "--vad-start-sensitivity",
+        choices=["low", "high"],
+        default="low",
+        help="Gemini's own server-side VAD sensitivity for committing to "
+        "'user started speaking' (default: low, to resist residual-echo blips)",
+    )
+    parser.add_argument(
+        "--vad-prefix-padding-ms",
+        type=int,
+        default=400,
+        help="ms of speech-like audio Gemini's VAD requires before committing to start-of-speech",
+    )
+    parser.add_argument(
+        "--silence-ms",
+        type=int,
+        default=600,
+        help="ms of server-side VAD silence needed to finish a user turn (default: 600)",
+    )
+    parser.add_argument(
+        "--no-barge-in-gate",
+        action="store_true",
+        help="disable PlaybackSpeechGate entirely — forward every captured "
+        "frame unfiltered (no residual-echo suppression at all)",
+    )
+    parser.add_argument(
+        "--gate-threshold-dbfs",
+        type=float,
+        default=float(os.getenv(GATE_THRESHOLD_ENV_KEY, "-26.0")),
+        help="dBFS level a 40ms frame must reach to count as active speech "
+        f"(default: -26.0, then {GATE_THRESHOLD_ENV_KEY} in .env — see "
+        "scripts/calibrate.py)",
+    )
+    parser.add_argument(
+        "--gate-window-ms",
+        type=int,
+        default=int(os.getenv("JAAPJE_GATE_WINDOW_MS", "600")),
+        help="sliding window over which active frames are counted "
+        "(default: 600, then JAAPJE_GATE_WINDOW_MS in .env)",
+    )
+    parser.add_argument(
+        "--gate-min-active-ms",
+        type=int,
+        default=int(os.getenv("JAAPJE_GATE_MIN_ACTIVE_MS", "280")),
+        help="active frame duration within the window required to open the "
+        "gate (default: 280, then JAAPJE_GATE_MIN_ACTIVE_MS in .env)",
+    )
+    parser.add_argument(
+        "--gate-preroll-ms",
+        type=int,
+        default=int(os.getenv("JAAPJE_GATE_PREROLL_MS", "800")),
+        help="captured audio retained and released once the gate opens, so "
+        "Gemini hears the start of real speech instead of just what's left "
+        "after confirmation (default: 800, then JAAPJE_GATE_PREROLL_MS in .env)",
+    )
+    parser.add_argument(
+        "--xvf-host-path",
+        default=None,
+        help="path to the pinned xvf_host executable (then XVF_HOST_PATH env "
+        "var, then tools/xvf3800/xvf_host)",
+    )
+    persistence = parser.add_mutually_exclusive_group()
+    persistence.add_argument(
+        "--transcript-dir",
+        type=Path,
+        help="opt in to private JSONL text persistence in this directory (prefer SSD)",
+    )
+    persistence.add_argument(
+        "--no-transcripts",
+        action="store_true",
+        help="explicitly disable text persistence (the default)",
+    )
     args = parser.parse_args()
 
+    try:
+        await _run(args)
+    except ConfigurationError as exc:
+        parser.error(str(exc))
+
+
+async def _run_monitored_session(agent: JaapjeAgent, convergence: AECConvergenceMonitor) -> None:
+    """Own hardware assurance across all provider sessions, including backoff."""
+    agent.hal.set_model_audio_observer(convergence.observe)
+    agent.health.aec_convergence("monitoring", emitted_seconds=convergence.emitted_seconds)
+
+    async def check_convergence() -> None:
+        try:
+            emitted = await convergence.run()
+        except Exception as exc:
+            agent.health.aec_convergence("failed", emitted_seconds=convergence.emitted_seconds)
+            agent.health.fault("aec_convergence_failure")
+            logger.error("[Jaapje] AEC convergence failed: %s", exc)
+            logger.info("[Health] %s", json.dumps(agent.health_snapshot(), sort_keys=True))
+            agent.hal.clear_playback()
+            agent.request_shutdown()
+            raise
+        agent.health.aec_convergence("converged", emitted_seconds=emitted)
+        logger.info("[Jaapje] AEC converged after %.3fs emitted model audio", emitted)
+        logger.info("[Health] %s", json.dumps(agent.health_snapshot(), sort_keys=True))
+
+    monitor = asyncio.create_task(check_convergence(), name="aec-convergence")
+    voice = asyncio.create_task(agent.run_session(), name="voice-runtime")
+    primary: BaseException | None = None
+    cleanup = Cleanup()
+    try:
+        watched = {monitor, voice}
+        while True:
+            done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+            # Inspect hardware first even if voice completion races its result.
+            if monitor in done:
+                monitor.result()
+                watched.remove(monitor)
+            if voice in done:
+                voice.result()
+                break
+    except BaseException as exc:
+        primary = exc
+    finally:
+        agent.request_shutdown()
+        if not voice.done():
+            # Give the existing per-session cleanup stages their bounded chance
+            # to finish before resorting to bounded task cancellation.
+            await cleanup.run("voice runtime stop", asyncio.shield(voice), timeout=25.0)
+        elif not voice.cancelled():
+            error = voice.exception()
+            if isinstance(error, Exception) and error is not primary:
+                cleanup.errors.append(error)
+        # Retrieve a monitor failure racing voice completion or cancellation.
+        if monitor.done() and not monitor.cancelled():
+            error = monitor.exception()
+            if isinstance(error, Exception) and error is not primary:
+                if primary is None or isinstance(primary, asyncio.CancelledError):
+                    primary = error
+                else:
+                    cleanup.errors.append(error)
+        await cleanup.tasks((monitor, voice))
+    cleanup.finish(primary)
+
+
+async def _run(args: argparse.Namespace) -> None:
     level = logging.DEBUG if os.getenv("JAAPJE_DEBUG") else logging.INFO
-    logging.basicConfig(level=level, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
-
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        logger.error("GEMINI_API_KEY is niet ingesteld in .env")
-        sys.exit(1)
-
-    hal = AudioHAL()
-    personality = PERSONALITY_PATH.read_text(encoding="utf-8")
-
-    agent = JaapjeAgent(
-        hal=hal, registry=create_registry(), api_key=api_key, personality_prompt=personality
-    )
-    agent.print_devices()
-
-    if args.input_device is not None:
-        agent.set_input_device(args.input_device)
-    if args.output_device is not None:
-        agent.set_output_device(args.output_device)
-
+    console = ConsoleSink()
+    console.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s"))
+    root = logging.getLogger()
+    previous_handlers = root.handlers[:]
+    previous_level = root.level
+    root.handlers = [console]
+    root.setLevel(level)
+    health = RuntimeHealth()
+    hal: AudioHAL | None = None
+    writer: TranscriptWriter | None = None
+    agent: JaapjeAgent | None = None
+    health_task: asyncio.Task[None] | None = None
+    primary: BaseException | None = None
+    cleanup = Cleanup()
     loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    installed: list[signal.Signals] = []
 
-    def _on_sigint() -> None:
-        logger.info("\nAfsluiten...")
-        loop.call_soon_threadsafe(agent.shutdown)
-
-    loop.add_signal_handler(signal.SIGINT, _on_sigint)
-
-    print("\n=== Jaapje — Spraakgestuurd ===\n")
-    print("Spreek in de microfoon. Druk Ctrl+C om te stoppen.\n")
-    print("Bijvoorbeeld: 'Jaapje, hoe laat is het?' of 'Wat is er in het nieuws?'\n")
+    def stop() -> None:
+        if agent is not None:
+            agent.request_shutdown()
+        elif current is not None:
+            current.cancel()
 
     try:
-        await agent.run_session()
+        hal = AudioHAL(AudioConfig(playback_prebuffer_ms=args.playback_prebuffer_ms))
+        logger.info(
+            "[Jaapje] Playback prebuffer: %dms (initial and confirmed-starvation restart; "
+            "0 disables; independent of captured gate pre-roll)",
+            args.playback_prebuffer_ms,
+        )
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(signum, stop)
+            installed.append(signum)
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY is niet ingesteld in .env")
+        personality = Path(os.getenv("PERSONALITY_PATH", str(PERSONALITY_PATH))).read_text(
+            encoding="utf-8"
+        )
+        logger.info("[Jaapje] Gemini model: %s; google-genai: %s", args.model, version("google-genai"))
+        hardware_config = HardwareConfig(xvf_host_path=resolve_xvf_host_path(args.xvf_host_path))
+        try:
+            preflight = preflight_hardware(hardware_config)
+        except XVFPreflightError as exc:
+            logger.error("[Jaapje] XVF3800 preflight mislukt: %s", exc)
+            raise
+        logger.info(
+            "[Jaapje] XVF3800 preflight OK: firmware %s, host_tool revision %s",
+            ".".join(str(part) for part in preflight.report.firmware),
+            preflight.report.host_tool_revision,
+        )
+        alsa_device = find_alsa_capture_device()
+        if alsa_device is None:
+            raise RuntimeError("Kon geen ALSA-opnameapparaat voor de XVF3800 vinden")
+        capture_health = probe_capture_health(alsa_device)
+        if not capture_health.healthy:
+            raise RuntimeError(
+                "XVF3800 opname reageert niet. Koppel USB opnieuw aan, of draai "
+                "scripts/xvf3800_watchdog.py --reset."
+            )
+        logger.info("[Jaapje] XVF3800 opname OK (%s)", alsa_device)
+        if args.transcript_dir is not None:
+            writer = TranscriptWriter(TranscriptConfig(directory=args.transcript_dir.expanduser()))
+        transcript = ConversationTranscript(writer)
+        gate = None
+        if not args.no_barge_in_gate:
+            gate = PlaybackSpeechGate(
+                GateConfig(
+                    threshold_dbfs=args.gate_threshold_dbfs,
+                    window_ms=args.gate_window_ms,
+                    min_active_ms=args.gate_min_active_ms,
+                    preroll_ms=args.gate_preroll_ms,
+                )
+            )
+        logger.info(
+            "[Jaapje] Barge-in gate: %s",
+            f"enabled (threshold={args.gate_threshold_dbfs}dBFS, window={args.gate_window_ms}ms, "
+            f"min_active={args.gate_min_active_ms}ms, preroll={args.gate_preroll_ms}ms)"
+            if gate is not None
+            else "disabled",
+        )
+        agent = JaapjeAgent(
+            hal=hal,
+            registry=create_registry(),
+            api_key=api_key,
+            personality_prompt=personality,
+            model=args.model,
+            gate=gate,
+            vad_config=VadConfig(
+                start_sensitivity=(
+                    types.StartSensitivity.START_SENSITIVITY_LOW
+                    if args.vad_start_sensitivity == "low"
+                    else types.StartSensitivity.START_SENSITIVITY_HIGH
+                ),
+                prefix_padding_ms=args.vad_prefix_padding_ms,
+                silence_duration_ms=args.silence_ms,
+            ),
+            health=health,
+            transcript=transcript,
+            console=console,
+        )
+        agent.print_devices()
+        if args.input_device is not None:
+            agent.set_input_device(resolve_device(hal, args.input_device))
+        if args.output_device is not None:
+            agent.set_output_device(resolve_device(hal, args.output_device))
+        console.write(
+            "\n=== Jaapje — Spraakgestuurd ===\n"
+            "Spreek na de stijgende toon; een dalende toon betekent dat de microfoon dicht is. "
+            "Ctrl+C om te stoppen."
+        )
+        health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
+        await _run_monitored_session(agent, preflight.convergence)
     except asyncio.CancelledError:
+        # SIGINT/SIGTERM before session startup are also operator shutdown.
         pass
-    except Exception as e:
-        logger.error("Onverwachte fout: %s", e)
+    except BaseException as exc:
+        primary = exc
+        health.fault("runtime_failure")
+        logger.error("[Jaapje] Runtime gestopt (%s)", type(exc).__name__)
     finally:
-        agent.shutdown()
-        logger.info("Tool calls uitgevoerd: %d", agent.tool_call_count)
+        if agent is not None:
+            await cleanup.run("agent shutdown", agent.shutdown(), timeout=7.0)
+        elif hal is not None:
+            await cleanup.run("startup audio cleanup", blocking(hal.shutdown))
+        if health_task is not None:
+            await cleanup.tasks((health_task,))
+        if writer is not None and not await writer.close():
+            health.fault("transcript_failure")
+            cleanup.errors.append(RuntimeError("transcript persistence or flush failed"))
+        if cleanup.errors:
+            health.increment("cleanup_failures", len(cleanup.errors))
+        health.connection("stopped")
+        snapshot = agent.health_snapshot(final=True) if agent else health.snapshot(final=True)
+        snapshot["transcript"] = writer.snapshot() if writer else {"enabled": False}
+        snapshot["console"] = console.snapshot()
+        logger.info("[Health] %s", json.dumps(snapshot, sort_keys=True))
+        if agent is not None:
+            logger.info("Tool calls uitgevoerd: %d", agent.tool_call_count)
+        for signum in installed:
+            loop.remove_signal_handler(signum)
+        # Close output last: it cannot delay releasing audio, sessions or clients.
+        if not await console.aclose():
+            cleanup.errors.append(RuntimeError("console output failed or close timed out"))
+        root.handlers = previous_handlers
+        root.setLevel(previous_level)
+        console.close()
+    cleanup.finish(primary)
 
 
 def main() -> None:
-    asyncio.run(main_async())
+    try:
+        asyncio.run(main_async())
+    except Exception, KeyboardInterrupt:
+        # The output sink may itself be blocked. Do not write synchronously here.
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

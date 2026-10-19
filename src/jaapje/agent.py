@@ -4,18 +4,48 @@ import asyncio
 import base64
 import contextlib
 import inspect
+import json
 import logging
-import traceback
+from dataclasses import dataclass
 from typing import Any
 
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
-from .audio import AudioHAL, apply_gain
-from .audio import downsample_24k_to_16k as downsample
+from .audio import AudioHAL, PlaybackSpeechGate, apply_gain
+from .capture import CaptureBridgeClosed
+from .console import ConsoleSink
+from .gemini_events import (
+    GoAway,
+    InputTranscriptDelta,
+    Interrupted,
+    ModelAudio,
+    OutputTranscriptDelta,
+    ToolCall,
+    TurnComplete,
+    decode,
+)
+from .health import RuntimeHealth
+from .lifecycle import Cleanup, blocking
 from .tools import ToolRegistry, declarations
+from .transcript import ConversationTranscript
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MODEL = "gemini-3.8-live"
+CUE_TIMEOUT_SECONDS = 2.0
+"""Bound for rendering a 200 ms listening cue; a silent output path fails closed."""
+
+
+@dataclass
+class VadConfig:
+    """Gemini's own server-side VAD sensitivity — see spike-22-aec-plan.md §0.3."""
+
+    start_sensitivity: types.StartSensitivity = types.StartSensitivity.START_SENSITIVITY_LOW
+    end_of_speech_sensitivity: types.EndSensitivity = types.EndSensitivity.END_SENSITIVITY_LOW
+    prefix_padding_ms: int = 400
+    silence_duration_ms: int = 600
+
 
 PERSONALITY_PROMPT = """Je bent Jaapje, een stemassistent voor visueel beperkte gebruikers in Nederland.
 
@@ -37,15 +67,30 @@ class JaapjeAgent:
         registry: ToolRegistry,
         api_key: str,
         personality_prompt: str = PERSONALITY_PROMPT,
-        model: str = "gemini-3.1-flash-live-preview",
+        model: str = DEFAULT_MODEL,
+        vad_config: VadConfig | None = None,
+        gate: PlaybackSpeechGate | None = None,
+        health: RuntimeHealth | None = None,
+        transcript: ConversationTranscript | None = None,
+        console: ConsoleSink | None = None,
     ) -> None:
         self.hal = hal
         self.registry = registry
         self.api_key = api_key
         self.personality_prompt = personality_prompt
         self.model = model
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self.vad_config = vad_config or VadConfig()
+        # None means --no-barge-in-gate: forward every captured frame
+        # unfiltered, with no residual-echo suppression at all.
+        self.gate = gate
+        self.health = health or RuntimeHealth()
+        self.transcript = transcript or ConversationTranscript(None)
+        self.console = console
+        self._stop = asyncio.Event()
+        self._close_task: asyncio.Task[None] | None = None
+        self._audio_cleanup_wedged = False
+        self.model_turn_open = False
+        self.discard_model_audio = False
 
         self.tool_call_count = 0
         self._shutdown = False
@@ -59,7 +104,7 @@ class JaapjeAgent:
         devices = self.hal.list_devices()
         default_input = self.hal.get_default_input_device()
 
-        print("\nBeschikbare audio apparaten:")
+        self.say("\nBeschikbare audio apparaten:")
         for dev in devices:
             icon = ""
             if dev["max_input_channels"] > 0 and dev["max_output_channels"] == 0:
@@ -71,9 +116,9 @@ class JaapjeAgent:
             marker = ""
             if default_input and dev["index"] == default_input["index"]:
                 marker = " ← standaard mic"
-            print(f"  {icon} [{dev['index']}] {dev['name']}{marker}")
+            self.say(f"  {icon} [{dev['index']}] {dev['name']}{marker}")
 
-        print(
+        self.say(
             f"\nMic sample rate: {self.hal.config.input_sample_rate} Hz, "
             f"Gemini output: {self.hal.config.output_sample_rate} Hz, "
             f"Speaker: {self.hal.config.playback_hardware_rate} Hz, "
@@ -82,30 +127,30 @@ class JaapjeAgent:
         )
 
         if default_input and default_input["max_output_channels"] > 0:
-            print(
+            self.say(
                 f"\n⚠️  Standaard microfoon is '{default_input['name']}' — "
                 f"dit lijkt een koptelefoon/headset."
             )
             for dev in devices:
                 if dev["max_input_channels"] > 0 and dev["max_output_channels"] == 0:
-                    print(f"   Gebruik straks --input-device {dev['index']} voor '{dev['name']}'")
+                    self.say(
+                        f"   Gebruik straks --input-device {dev['index']} voor '{dev['name']}'"
+                    )
                     break
 
     def set_input_device(self, index: int) -> None:
         self.hal.set_input_device(index)
         for dev in self.hal.list_devices():
             if dev["index"] == index:
-                print(f"Microfoon ingesteld op: [{index}] {dev['name']}")
+                self.say(f"Microfoon ingesteld op: [{index}] {dev['name']}")
 
     def set_output_device(self, index: int) -> None:
         self.hal.set_output_device(index)
         for dev in self.hal.list_devices():
             if dev["index"] == index:
-                print(f"Speaker ingesteld op: [{index}] {dev['name']}")
+                self.say(f"Speaker ingesteld op: [{index}] {dev['name']}")
 
     async def run_session(self) -> None:
-        self._loop = asyncio.get_running_loop()
-
         config = types.LiveConnectConfig(
             response_modalities=[types.Modality.AUDIO],
             tools=declarations(),
@@ -116,84 +161,288 @@ class JaapjeAgent:
             output_audio_transcription=types.AudioTranscriptionConfig(),
             realtime_input_config=types.RealtimeInputConfig(
                 turn_coverage=types.TurnCoverage.TURN_INCLUDES_ONLY_ACTIVITY,
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=self.vad_config.start_sensitivity,
+                    end_of_speech_sensitivity=self.vad_config.end_of_speech_sensitivity,
+                    prefix_padding_ms=self.vad_config.prefix_padding_ms,
+                    silence_duration_ms=self.vad_config.silence_duration_ms,
+                ),
             ),
         )
 
         while not self._shutdown:
-            client = genai.Client(api_key=self.api_key)
-            logger.info("[Jaapje] Live sessie starten...")
+            self.health.connection("connecting")
+            connection = asyncio.create_task(self._connection(config), name="gemini-session")
+            stopped = asyncio.create_task(self._stop.wait(), name="session-stop")
             try:
-                session_cm = client.aio.live.connect(model=self.model, config=config)
-                session = await session_cm.__aenter__()
-                logger.info("[Jaapje] Verbonden met Gemini Live")
-                self._start_mic()
-                audio_task = asyncio.create_task(self._audio_sender(session))
-
+                done, _ = await asyncio.wait(
+                    (connection, stopped), return_when=asyncio.FIRST_COMPLETED
+                )
+                if stopped in done and not connection.done():
+                    connection.cancel()
                 try:
-                    await _receive_messages(session, self)
-                finally:
-                    audio_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await audio_task
-                    self._stop_mic()
-                    with contextlib.suppress(Exception):
-                        await session_cm.__aexit__(None, None, None)
-
-            except Exception as e:
-                logger.error("[Jaapje] Sessie fout: %s\n%s", e, traceback.format_exc())
-
+                    await connection
+                except asyncio.CancelledError:
+                    if not self._shutdown:
+                        raise
+            except Exception as exc:
+                if self._shutdown:
+                    raise
+                self.health.increment("session_failures")
+                self.health.fault("connection_failure")
+                logger.error(
+                    "[Jaapje] Sessie met model %s mislukt (%s); opnieuw verbinden",
+                    self.model,
+                    type(exc).__name__,
+                )
+            finally:
+                cleanup = Cleanup()
+                await cleanup.tasks((connection, stopped))
+                cleanup.finish()
             if not self._shutdown:
-                await asyncio.sleep(2)
+                self.health.connection("reconnecting")
+                self.health.increment("reconnects")
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=2.0)
+
+    async def _connection(self, config: types.LiveConnectConfig) -> None:
+        client: Any = None
+        session_cm: Any = None
+        entered = False
+        setup_rejected = False
+        audio_failed = False
+        listening = False
+        tasks: list[asyncio.Task[None]] = []
+        primary: BaseException | None = None
+        cleanup = Cleanup()
+        try:
+            client = genai.Client(api_key=self.api_key)
+            session_cm = client.aio.live.connect(model=self.model, config=config)
+            session = await session_cm.__aenter__()
+            entered = True
+            self.health.connection("connected")
+            self.health.increment("sessions")
+            self.transcript.start_session()
+            try:
+                self._start_mic()
+            except Exception:
+                self.health.fault("capture_start_failure")
+                audio_failed = True
+                raise
+            try:
+                # Microphone transmission starts only after the rising cue's
+                # physical handoff; earlier capture is discarded, never replayed.
+                await self.hal.play_opening_cue(timeout=CUE_TIMEOUT_SECONDS)
+            except Exception:
+                self.health.fault("opening_cue_failure")
+                audio_failed = True
+                raise
+            listening = True
+            self.health.connection("listening")
+            logger.info("[Jaapje] Openingstoon afgespeeld; microfoon luistert")
+            tasks = [
+                asyncio.create_task(self._audio_sender(session), name="audio-sender"),
+                asyncio.create_task(_receive_messages(session, self), name="gemini-receiver"),
+            ]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if tasks[0] in done and not self._shutdown:
+                audio_failed = True
+                raise RuntimeError("audio sender stopped unexpectedly")
+        except BaseException as exc:
+            primary = exc
+            if not entered and isinstance(exc, (errors.APIError, ValueError)):
+                # The SDK maps rejected Live setup websocket closes to APIError.
+                # Retry transient transport/quota failures, not invalid setup/access.
+                setup_rejected = isinstance(exc, ValueError) or exc.code in {
+                    400, 401, 403, 404, 1007, 1008
+                }
+                detail = str(exc).replace(self.api_key, "[REDACTED]") if self.api_key else str(exc)
+                logger.error(
+                    "[Jaapje] Gemini setup afgewezen voor model %s (%s): %s; %s",
+                    self.model,
+                    type(exc).__name__,
+                    detail,
+                    "controleer modeltoegang en sessieconfiguratie; geen fallback"
+                    if setup_rejected
+                    else "opnieuw verbinden",
+                )
+        finally:
+            await cleanup.tasks(tasks)
+            # Drain while duplex callbacks still own the speaker, then stop both
+            # device modes. Native waits never block the event loop.
+            await cleanup.run("playback drain", blocking(self.hal.flush_audio, timeout=3.0))
+            if listening:
+                # Every listening interval ends audibly, including operator
+                # stop: the sender is gone, but capture still owns the speaker.
+                await self._close_listening()
+            stopped = await cleanup.run("capture stop", blocking(self._stop_mic))
+            if not stopped and isinstance(cleanup.errors[-1], TimeoutError):
+                # Native close may still be running. Never race another close
+                # against its callback-owned state, including at final shutdown.
+                self._audio_cleanup_wedged = True
+            else:
+                await cleanup.run("output stop", blocking(self.hal.stop_output_stream))
+                if cleanup.errors and isinstance(cleanup.errors[-1], TimeoutError):
+                    self._audio_cleanup_wedged = True
+            self.hal.clear_playback()
+            self.transcript.end_session()
+            if entered:
+                await cleanup.run(
+                    "session close",
+                    session_cm.__aexit__(
+                        type(primary) if primary else None,
+                        primary,
+                        primary.__traceback__ if primary else None,
+                    ),
+                )
+            if client is not None:
+                await cleanup.run("async client close", client.aio.aclose())
+                await cleanup.run("client close", blocking(client.close))
+        if cleanup.errors:
+            self.health.increment("cleanup_failures", len(cleanup.errors))
+            self.request_shutdown()
+            if isinstance(primary, asyncio.CancelledError):
+                # An operator stop is expected; cleanup failure is not. Do not
+                # let the outer stop race swallow a failed resource release.
+                primary = None
+        # Signal only after cleanup: otherwise the stop waiter can cancel this
+        # task mid-cleanup and swallow the setup or audio error as an operator
+        # stop. Suspect audio state exits rather than being reused.
+        if setup_rejected or audio_failed:
+            self.request_shutdown()
+        cleanup.finish(primary)
+
+    def say(self, text: str) -> None:
+        if self.console is not None:
+            self.console.write(text)
+
+    def health_snapshot(self, *, final: bool = False) -> dict[str, object]:
+        snapshot = self.health.snapshot(final=final)
+        audio = self.hal.health_snapshot()
+        transcript = self.transcript.snapshot()
+        snapshot["audio"] = audio
+        snapshot["transcript"] = transcript
+        degraded = audio["state"] == "degraded" or bool(transcript.get("failure_reason"))
+        if self.console is not None:
+            console = self.console.snapshot()
+            snapshot["console"] = console
+            degraded = degraded or bool(
+                console["failed"] or console["dropped"] or console["close_timed_out"]
+            )
+        if degraded:
+            snapshot["state"] = "degraded"
+        return snapshot
+
+    async def report_health(self, interval: float = 30.0) -> None:
+        while not self._shutdown:
+            logger.info("[Health] %s", json.dumps(self.health_snapshot(), sort_keys=True))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
 
     def _start_mic(self) -> None:
-        loop = self._loop
-        queue = self._audio_queue
-
-        def on_chunk(pcm: bytes) -> None:
-            if loop:
-                asyncio.run_coroutine_threadsafe(queue.put(pcm), loop)
-
-        self.hal.start_input_stream(on_chunk)
+        if self.gate is not None:
+            cfg = self.hal.config
+            if (
+                cfg.input_sample_rate != 16000
+                or cfg.channels != 1
+                or cfg.sample_width != 2
+                or cfg.frames_per_buffer * 1000 != cfg.input_sample_rate * self.gate.frame_ms
+            ):
+                raise ValueError("barge-in gate requires 40 ms mono PCM16 capture at 16 kHz")
+            self.gate.reset()
+        self.model_turn_open = False
+        self.discard_model_audio = False
+        self.hal.start_input_stream()
         logger.info("[Mic] Stream gestart")
 
     def _stop_mic(self) -> None:
         self.hal.stop_input_stream()
         logger.info("[Mic] Stream gestopt")
 
+    async def _close_listening(self) -> None:
+        """Play the falling cue before capture stops.
+
+        A missing cue is a fault, not a resource-release failure: cleanup and
+        reconnect proceed either way, and the cue wait is itself bounded.
+        """
+        try:
+            await self.hal.play_closing_cue(timeout=CUE_TIMEOUT_SECONDS)
+        except Exception as exc:
+            self.health.fault("closing_cue_failure")
+            logger.error("[Jaapje] Afsluittoon mislukt (%s)", type(exc).__name__)
+        else:
+            logger.info("[Jaapje] Afsluittoon afgespeeld; microfoon dicht")
+
     async def _audio_sender(self, session: Any) -> None:
         while True:
             try:
-                pcm = await self._audio_queue.get()
+                captured = await self.hal.receive_capture()
+            except CaptureBridgeClosed:
+                break
             except asyncio.CancelledError:
                 break
             if self._shutdown:
                 break
-            try:
-                await session.send_realtime_input(
-                    audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000"),
+            self.health.capture(captured)
+            was_open = self.gate.is_open if self.gate is not None else False
+            chunks = (
+                self.gate.process(captured.chunk.data, playback_active=captured.playback_active)
+                if self.gate is not None
+                else [captured.chunk.data]
+            )
+            if self.gate is not None and self.gate.is_open and not was_open:
+                # Yield before the first network await. Clearing alone is not
+                # enough: old-turn audio may still arrive until its terminal event.
+                self.discard_model_audio = self.model_turn_open
+                self.hal.clear_playback()
+                logger.info(
+                    "[Barge-in] Spraak bevestigd; PCM-duur %.0fms "
+                    "(geen hoorbare-stoplatentie); afspeelwachtrij lokaal gewist; "
+                    "pre-roll vrijgegeven",
+                    self.gate.confirmation_latency_ms,
                 )
-            except Exception as e:
-                logger.error("[Audio Sender] Fout: %s", e)
-                break
+            for chunk in chunks:
+                await session.send_realtime_input(
+                    audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"),
+                )
             self._debug_chunk_counter += 1
             if self._debug_chunk_counter % 13 == 0:
                 logger.debug("[Mic] %d chunks verzonden", self._debug_chunk_counter)
 
-    def shutdown(self) -> None:
+    def request_shutdown(self) -> None:
         self._shutdown = True
-        self._stop_mic()
-        self.hal.flush_audio()
-        self.hal.shutdown()
+        self._stop.set()
+
+    async def shutdown(self) -> None:
+        self.request_shutdown()
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_audio(), name="audio-shutdown")
+        await asyncio.shield(self._close_task)
+
+    async def _close_audio(self) -> None:
+        self.health.connection("stopping")
+        cleanup = Cleanup()
+        if self._audio_cleanup_wedged:
+            cleanup.errors.append(
+                TimeoutError("audio cleanup remains pending; process restart required")
+            )
+        else:
+            await cleanup.run("playback drain", blocking(self.hal.flush_audio, timeout=3.0))
+            await cleanup.run("audio shutdown", blocking(self.hal.shutdown))
+        if cleanup.errors:
+            self.health.increment("cleanup_failures", len(cleanup.errors))
+        self.health.connection("stopped")
+        cleanup.finish()
 
 
 # ── Free functions (no self, testable in isolation) ──────────────────────────
 
 
 async def _receive_messages(session: Any, agent: JaapjeAgent) -> None:
-    """Run re-entrant receive loop. Use async with to stay cancellable."""
-    receive_task = asyncio.create_task(_receive_loop(session, agent))
-    with contextlib.suppress(asyncio.CancelledError):
-        await receive_task
+    """Keep the re-entrant receiver as a free function for isolated testing."""
+    await _receive_loop(session, agent)
 
 
 async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
@@ -202,62 +451,60 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
             async for response in session.receive():
                 if agent.is_shutdown:
                     return
-                if response.go_away:
-                    logger.warning("[Jaapje] GoAway: %s", response.go_away)
-                    return
-                if response.session_resumption_update:
-                    logger.debug(
-                        "[Jaapje] Resumption update: %s", response.session_resumption_update
-                    )
-
-                sc = response.server_content
-                tc = response.tool_call
-
-                if sc:
-                    if sc.model_turn:
-                        agent.hal.set_model_speaking(True)
-                        for part in sc.model_turn.parts:
-                            if part.inline_data and part.inline_data.data:
-                                _play_inline(agent.hal, part.inline_data.data)
-                    if sc.input_transcription and sc.input_transcription.text:
-                        user_text = sc.input_transcription.text
-                        print(f"\n🎤 Jij: {user_text}")
-                        logger.info("[Jaapje] Gebruiker zei: %s", user_text)
-                    if sc.output_transcription and sc.output_transcription.text:
-                        model_text = sc.output_transcription.text
-                        print(f"🤖 Jaapje: {model_text}")
-                    if sc.turn_complete:
+                events = decode(response)
+                interrupted = any(isinstance(event, Interrupted) for event in events)
+                for event in events:
+                    if isinstance(event, GoAway):
+                        logger.warning("[Jaapje] GoAway: %s", event.time_left)
+                        return
+                    if isinstance(event, ModelAudio):
+                        agent.model_turn_open = True
+                        if not agent.discard_model_audio:
+                            _play_inline(agent.hal, event.data, event.sample_rate)
+                    elif isinstance(event, InputTranscriptDelta):
+                        agent.transcript.input(event.text)
+                        agent.say(f"\n🎤 Jij: {event.text}")
+                    elif isinstance(event, OutputTranscriptDelta):
+                        agent.transcript.output(event.text)
+                        agent.say(f"🤖 Jaapje: {event.text}")
+                    elif isinstance(event, TurnComplete):
+                        if interrupted:
+                            continue
+                        agent.model_turn_open = False
+                        agent.discard_model_audio = False
                         logger.debug("[Jaapje] Turn complete")
-                        await asyncio.sleep(0.5)
-                        agent.hal.set_model_speaking(False)
-                    if sc.interrupted:
-                        logger.info("[Jaapje] Onderbroken")
-                        agent.hal.set_model_speaking(False)
+                        agent.hal.finish_turn()
+                        agent.transcript.complete_turn()
+                    elif isinstance(event, Interrupted):
+                        agent.model_turn_open = False
+                        agent.discard_model_audio = False
+                        elapsed = agent.hal.seconds_since_playback_start()
+                        if elapsed is None:
+                            logger.info("[Jaapje] Onderbroken")
+                        else:
+                            logger.info("[Jaapje] Onderbroken (%.2fs in burst)", elapsed)
                         agent.hal.clear_playback()
-
-                if tc:
-                    await _handle_tool_calls(session, tc, agent)
+                        agent.transcript.interrupt()
+                    else:
+                        await _handle_tool_calls(session, event, agent)
 
             logger.debug("[Jaapje] Iterator ended, re-entering...")
             await asyncio.sleep(0.1)
 
     except asyncio.CancelledError:
-        logger.debug("[Jaapje] Receive cancelled")
-    except Exception as e:
-        logger.error("[Jaapje] Receive fout: %s\n%s", e, traceback.format_exc())
+        raise
     finally:
-        agent.hal.set_model_speaking(False)
         logger.info("[Jaapje] Receive loop exiting")
 
 
-async def _handle_tool_calls(session: Any, tool_call: Any, agent: JaapjeAgent) -> None:
+async def _handle_tool_calls(session: Any, tool_call: ToolCall, agent: JaapjeAgent) -> None:
     function_responses = []
     for fc in tool_call.function_calls:
         func_name: str = fc.name
-        args: dict[str, Any] = dict(fc.args or {})
+        args: dict[str, Any] = dict(fc.args)
 
         agent.tool_call_count += 1
-        logger.info("[Jaapje] Functie-aanroep: %s(%s)", func_name, args)
+        logger.info("[Jaapje] Functie-aanroep: %s", func_name)
 
         handler = agent.registry.get(func_name)
         if handler is None:
@@ -270,12 +517,12 @@ async def _handle_tool_calls(session: Any, tool_call: Any, agent: JaapjeAgent) -
                     result = await handler(args)
                 else:
                     result = await loop.run_in_executor(None, lambda h=handler, a=args: h(a))
-                logger.info("[Jaapje] Resultaat (%s): %.100s", func_name, result)
+                logger.info("[Jaapje] Functie voltooid: %s", func_name)
             except Exception as e:
                 result = f"Fout: {e}"
-                logger.error("[Jaapje] Fout bij %s: %s", func_name, e)
+                logger.error("[Jaapje] Functie mislukt: %s", func_name)
 
-        print(f"\n🔧 {func_name} → {result}")
+        agent.say(f"\n🔧 {func_name} → {result}")
         function_responses.append(
             types.FunctionResponse(name=func_name, id=fc.id, response={"result": result})
         )
@@ -283,7 +530,7 @@ async def _handle_tool_calls(session: Any, tool_call: Any, agent: JaapjeAgent) -
     await session.send_tool_response(function_responses=function_responses)
 
 
-def _play_inline(hal: AudioHAL, data: str | bytes) -> None:
+def _play_inline(hal: AudioHAL, data: str | bytes, sample_rate: int) -> None:
     if isinstance(data, bytes):
         pcm = data
     else:
@@ -291,6 +538,5 @@ def _play_inline(hal: AudioHAL, data: str | bytes) -> None:
         if missing_padding:
             data += "=" * (4 - missing_padding)
         pcm = base64.b64decode(data)
-    pcm = downsample(pcm)
     pcm = apply_gain(pcm, hal.config.output_gain)
-    hal.enqueue_audio(pcm)
+    hal.enqueue_audio(pcm, sample_rate)

@@ -45,16 +45,15 @@ This matters because it rules out the failure mode I originally flagged
 the loop entirely, audio only has one place to go: through the XVF3800's own
 USB playback interface, out its own DAC, to the JST speaker.
 
-**Open question the research didn't resolve:** whether the JST speaker output
-is fed from the same internal signal the `AUDIO_MGR_*` routing controls (in
-which case everything below applies directly), or whether it's a separate
-fixed analog path off the board's onboard amp that bypasses the audio-manager
-mux entirely. Seeed's documented `AUDIO_MGR_SYS_DELAY` fix for "poor AEC with
-a speaker on the 3.5mm jack" (below) is written specifically about the jack —
-it may or may not transfer to the JST port unchanged. This is worth checking
-against Seeed's XVF3800 hardware/pinout wiki page (not covered by this
-research pass) before assuming the same tuning applies, and is the kind of
-thing the debug-tap technique below can help settle empirically.
+**~~Open question the research didn't resolve:~~ SETTLED 2026-08-05 — the JST
+port is not the problem.** The question was whether the JST speaker output is
+fed from the same internal signal the `AUDIO_MGR_*` routing controls, or
+whether it bypasses the audio-manager mux entirely. Measured answer: the
+far-end reference is derived from the **USB playback stream**, independently of
+which physical output drives the speaker, so the JST wiring never mattered.
+What starved the AEC was a single control parameter — see
+"`I2S_DAC_DSP_ENABLE` — the root cause" below. **No hardware change is needed;
+the speaker can stay on JST.**
 
 ---
 
@@ -76,14 +75,29 @@ control commands**, not firmware rebuilds.
   *(high confidence)*
 - **Device identity:** USB VID `0x2886` / PID `0x001A` (matches what
   `scripts/setup-pi.sh` already checks for).
+- **Permissions (measured 2026-08-05).** The raw USB node is root-only by
+  default, so `xvf_host` fails with *"Failed to open device"* as an ordinary
+  user. Fixed by `scripts/99-xvf3800.rules` (`MODE="0660" GROUP="plugdev"`),
+  installed by `setup-pi.sh`. Use the udev rule rather than `sudo` — an
+  apply-on-boot unit or the jaapje service itself cannot escalate.
 - **Discovery/scripting:**
-  - `xvf_host --list-commands` — enumerate every control command.
-  - `xvf_host --dump-params` — read every current parameter value off the
-    live device.
-  - `xvf_host --execute-command-list <file>.txt` — replay a saved sequence
-    of commands, i.e. a scriptable way to apply/restore a full tuned
-    configuration without touching firmware. *(high confidence, verbatim
-    match to primary docs)*
+  - `xvf_host --list-commands` — enumerate every control command. 218 lines on
+    firmware 2.0.9; the authoritative list of what this build actually exposes.
+  - `xvf_host --dump-params` — read every current parameter value. ⚠️ **It
+    aborts partway through**, at `SERIAL_NUMBER` with
+    `control_ret_t error 65, SERVICER_WRONG_COMMAND_ID`, yielding only ~34
+    parameters. Treat its output as a fragment, not a full dump, and read the
+    parameters you care about individually.
+  - `xvf_host --execute-command-list <file>.txt` — replay a saved sequence of
+    commands. ⚠️ **Do not use it for a list of this length.** Two measured
+    limitations: it **rejects comment lines** (`Command # does not exist`), and
+    it **overruns the device's control queue** part-way through — reproducibly
+    at around the twelfth write, failing with `control_ret_t error 68,
+    SERVICER_QUEUE_FULL` and aborting, which leaves the DSP half-configured.
+    `setup-pi.sh` therefore applies `configs/xvf3800-aec.txt` one command at a
+    time with a short pause, which also lets that file carry comments and lets
+    a failure name the command that failed. `xvf_host` does exit non-zero (68)
+    on the error, so it is at least detectable.
 - **Direct-from-Python alternative (USB only):** the USB device can also be
   driven straight from Python via `pyusb` vendor control transfers
   (`usb.core.Device.ctrl_transfer` with `CTRL_TYPE_VENDOR` /
@@ -92,16 +106,54 @@ control commands**, not firmware rebuilds.
   documents this specifically for LED control, but it's a general mechanism.
   *(high confidence)*
 
-**Persistence across reboot/reset — genuinely uncertain, do not assume
-either way.** The XMOS docs appear to describe a `REBOOT` command and
-volatile parameter behavior, but that specific claim (all params reset to
-firmware default on any reset) was explicitly **refuted** during adversarial
-verification (0-3 vote) — the source material didn't actually support it as
-read. This is directly relevant to spike #22's acceptance criterion ("DSP
-configuration persists across reboots and USB re-plugs") — **don't assume
-you need a reapply-on-boot script, but don't assume you don't, either.**
-Test empirically: set a non-default parameter, power-cycle, `--dump-params`,
-compare.
+**Persistence — SETTLED 2026-08-05: parameters DO persist.** Measured, not
+inferred. `SAVE_CONFIGURATION 1` writes the current writable parameters to
+flash, and they survive USB re-enumeration: `I2S_DAC_DSP_ENABLE 0` was saved,
+the cable was physically unplugged and re-plugged, and the value read back
+unchanged along with every other tuned parameter. Independent corroboration:
+`AEC_ASROUTGAIN 5.0` and `PP_AGCGAIN 10.0`, written during the abandoned
+2026-08-03 session, were still live on the device two days and many reboots
+later.
+
+Spike #22's §3.1 claim that "`SAVE_CONFIGURATION` did not persist across USB
+re-plug" is **withdrawn** — that observation is confounded by a firmware
+re-flash performed in the same session, which does reset the configuration.
+
+Practical consequence: no reapply-on-boot script is required for correctness.
+`configs/xvf3800-aec.txt` is still committed and still applied by
+`setup-pi.sh`, because config that lives only in a chip's flash is
+unreproducible after a board swap — but it is a reproducibility measure, not a
+correctness one.
+
+⚠️ **A firmware re-flash resets saved configuration.** Re-apply the command
+list after any `dfu-util` run.
+
+### About `configs/xvf3800-aec.txt`
+
+`--execute-command-list` **rejects comment lines** (`Command # does not exist`),
+so the file is bare commands and its documentation lives here.
+
+Its purpose is to reproduce *exactly the device state under which C2 was
+measured* — not to express an idealised configuration. That distinction
+matters, because the state includes parameters nobody has vetted:
+
+- **The fix**: `I2S_DAC_DSP_ENABLE 0`. Everything else is context.
+- **Asserted defaults**: `AUDIO_MGR_SYS_DELAY 12`, `REF_GAIN 8.0`,
+  `MIC_GAIN 90`, `SHF_BYPASS 0`, `PP_ECHOONOFF 1`, `PP_DTSENSITIVE 0`, and both
+  output muxes. These were already at these values and were *not* tuned; they
+  are pinned so a re-flashed or replacement board lands in the same state.
+  `AUDIO_MGR_OP_R 7 3` in particular must not be left at the category-0
+  silence Seeed's table calls the right-channel default, or the app loses its
+  ASR feed.
+- ⚠️ **Unvetted leftovers**: `PP_AGCONOFF 1`, `PP_AGCMAXGAIN 10.0`,
+  `PP_AGCGAIN 10.0`, `AEC_ASROUTGAIN 5.0`. These were written by the abandoned
+  2026-08-03 session while chasing output volume, and they were live during the
+  passing C2 measurement. They are included **because omitting them would make
+  the file reproduce a state that was never measured** — not because they are
+  known good. Seeed's defaults are `64.0` / `2.0` / `1.0`. Re-measuring with
+  those restored is the first job of spike #22 §6 Phase C; `AEC_ASROUTGAIN`
+  needs care, since lowering it makes the ASR feed quieter and may affect
+  recognition.
 
 ---
 
@@ -119,33 +171,76 @@ I actually turn" map.
   far-end reference signal (e.g. to tell the AEC about host-side volume
   attenuation it wouldn't otherwise know about).
 
-### Timing (high confidence claim that the parameter exists and does this;
-**exact numeric range/default explicitly refuted, see below**)
-- `AUDIO_MGR_SYS_DELAY` — delay applied to the reference path to
-  time-align it with the mic path before the AEC does its thing. This is
-  Seeed's documented fix for poor AEC when the output has meaningful
-  amp/DAC latency (their own example is the 3.5mm jack). Seeed's shipped
-  default value on this board is `12`. **The specific numeric range (-64 to
-  256 samples) and alternate default (-32) that turned up during research
-  were checked and rejected by adversarial verification — don't trust those
-  two numbers specifically, only the parameter's existence and purpose.**
+### Timing (measured 2026-08-05)
+- `AUDIO_MGR_SYS_DELAY` — `int32`, *"Delay, measured in samples, that is
+  applied to the reference signal before passing to SHF algorithm"* (verbatim
+  from `--list-commands` on firmware 2.0.9). Live value on this board: **`12`**,
+  Seeed's shipped default, never modified. The refuted range (-64..256) and
+  alternate default (-32) remain unconfirmed — `--list-commands` does not
+  publish bounds for this parameter, unlike the `PP_*` family. **It has not
+  needed tuning:** with the reference path fixed, the echo margin is already at
+  the noise floor at the default of 12.
 
-### Suppression/AGC tuning (high confidence, from Seeed's shipped defaults)
-- `PP_DTSENSITIVE` — double-talk sensitivity; Seeed's note is to adjust this
-  for stronger echo suppression in conference-style use.
-- `PP_FMIN_SPEINDEX` (Seeed default `1300.0`), `PP_AGCMAXGAIN` (`64.0`),
-  `PP_AGCGAIN` (`2.0`), `AEC_ASROUTGAIN` (`1.0`) — factory-tuned AGC/output
-  values shipped on this board specifically, differing from XMOS baseline
-  defaults.
+### Suppression/AGC tuning (ranges measured 2026-08-05 via `--list-commands`)
+- `PP_DTSENSITIVE` — `int32`, tradeoff between echo suppression and
+  double-talk performance. Lower prefers echo suppression. **Valid range
+  `[0..5, 10..15]`** — a two-digit value additionally engages a near-end
+  speech detector. Live value on this board: **`0`**, i.e. already biased
+  fully toward suppression, which is the direction spike #22 §1.1 wants.
+- `PP_FMIN_SPEINDEX` — Seeed default `1300.0`, live value `1300.0`. Range
+  `[0.0..7999.0]`.
+- `PP_AGCMAXGAIN` / `PP_AGCGAIN` — range `[1.0..1000.0]` each. Seeed defaults
+  `64.0` / `2.0`; **live values are `10.0` / `10.0`** and `AEC_ASROUTGAIN` is
+  **`5.0`** (Seeed default `1.0`). These three are *not* factory values — they
+  are leftovers from the abandoned 2026-08-03 session's attempts to raise
+  output volume, saved to flash. They are untuned relative to a working
+  reference path and are the obvious first candidates for §6 Phase C.
+- `SHF_BYPASS` (`0` = AEC active) and `PP_ECHOONOFF` (`1` = echo suppression
+  on) — neither appears in the vendor docs consulted during the research pass,
+  but both exist and are the fastest way to confirm the canceller is even
+  enabled. Both are correct on this board.
+- `AEC_AECCONVERGED` (read-only) and `AEC_SPENERGY_VALUES` (per-beam speech
+  energy, a VAD-like signal) also exist and may be useful for barge-in work.
 
-### I2S-specific reference-path controls (medium confidence — split 2-1 vote)
-- `I2S_DAC_DSP_ENABLE` (read/write) — whether the incoming I2S signal is
-  used as pipeline input (i.e. as the AEC reference), reportedly relevant
-  even in USB-transport configuration.
+### `I2S_DAC_DSP_ENABLE` — the root cause (measured 2026-08-05, high confidence)
+
+**This one parameter is why hardware AEC never worked. Its sense is the
+opposite of what it reads like.**
+
+Firmware description: *"Indicates if the DAC performs DSP on the far-end
+reference signal. If enabled (1), use the I2S signal as input to the audio
+pipeline, even in the UA configuration."*
+
+Read it carefully: `1` does not mean "enable the reference". It means **take
+the reference from I2S**. This board has nothing feeding I2S — the speaker
+hangs off the JST connector driven by the onboard amp — so `1` points the
+echo canceller at a dead input and it cancels against silence.
+
+Measured, with the mux debug tap and a mic tap as a methodology control:
+
+| `I2S_DAC_DSP_ENABLE` | cat 4 (far end raw) | cat 12 (what the SHF cores get) |
+|---|---|---|
+| `1` | −120.00 dBFS (digital silence) | −120.00 dBFS (digital silence) |
+| `0` | −27.27 dBFS | −9.20 dBFS |
+
+Resulting echo margin on the ASR channel, 30 s of playback, audible output
+confirmed by ear:
+
+| `I2S_DAC_DSP_ENABLE` | echo margin | verdict |
+|---|---|---|
+| `1` | +15.40 dB | no useful cancellation |
+| `0` | **−0.23 dB** | residual echo *at* the noise floor — §2 C2 met |
+
+**Set it to `0` on this board.** The abandoned 2026-08-03 session set it to `1`
+and saved that to flash, which is why every subsequent attempt failed: the
+device was actively configured to starve its own echo canceller.
+
+### Other I2S controls
 - `I2S_INPUT_PACKED` (read/write) — packed input mode on I2S/USB channels.
-- `I2S_INACTIVE` (read-only) — whether the I2S interface is actually
-  exchanging samples (0 = active, 1 = inactive). Useful as a first-pass
-  sanity check that *something* is on the I2S line at all.
+  Live value `AUDIO_MGR_OP_PACKED 0 0` (unpacked).
+- `I2S_INACTIVE` (read-only) — 0 = active. **Reads `0` on this board even when
+  the reference is dead**, so it is *not* a usable proxy for "is the AEC
+  getting a reference". Only the category-12 tap answers that.
 
 ---
 
@@ -183,14 +278,16 @@ Examples from the docs: `AUDIO_MGR_OP_L 1 3` routes the left output to the
 4th raw mic; `AUDIO_MGR_OP_L 8 0` restores the default; `AUDIO_MGR_OP_R 5 0`
 is literally a documented reference-debugging example.
 
-**Concrete diagnostic:** `xvf_host AUDIO_MGR_OP_R 12 0`, then `arecord` the
-right channel while TTS is playing. Silence means the reference genuinely
-isn't reaching the AEC — a routing/wiring problem, not a tuning problem, and
-no amount of AEC_*/AGC adjustment will fix it. Audio present means you can
-inspect level and timing directly instead of guessing. Remember to restore
-the default mux afterward (`AUDIO_MGR_OP_R` back to its original value) —
-and per the persistence uncertainty above, verify whether that restoration
-needs to happen again after every power cycle.
+**Concrete diagnostic — now automated.** `scripts/aec_probe.py compare-taps`
+walks categories 4/5/10/12 and reports the level on each, restoring the mux
+afterward. **This board's baseline is `AUDIO_MGR_OP_R 7 3`** (AEC residual /
+ASR output for beam 3) — *not* the category-0 silence that Seeed's own table
+calls the right-channel default. Restore to `7 3`, not to `0 0`, or the app
+loses its ASR feed.
+
+The survey includes mic taps (categories 3 and 6) as a **methodology control**.
+Without them, "every reference tap is silent" is unfalsifiable — a broken tap
+technique looks identical to a dead reference path. Do not skip them.
 
 **Convergence (high confidence, near-verbatim match to XMOS's
 troubleshooting section):** the AEC needs several seconds of *live* reference
@@ -284,8 +381,10 @@ tired 2am debugging session doesn't re-introduce them as fact:
 
 1. `AUDIO_MGR_SYS_DELAY` range **-64 to 256 samples**, default **-32** — the
    parameter is real (see above), these specific numbers are not confirmed.
-2. "All control parameters are volatile and reset via a `REBOOT` command" —
-   unconfirmed either way; test empirically, see persistence note above.
+2. ~~"All control parameters are volatile and reset via a `REBOOT` command"~~ —
+   **now settled empirically, 2026-08-05: false.** Parameters saved with
+   `SAVE_CONFIGURATION` persist to flash across USB re-plug. See the
+   persistence section above.
 3. `DOA_VALUE`, `AEC_MIC_ARRAY_GEO`, `LED_COLOR`/`LED_BRIGHTNESS` as
    commands confirmed exposed over the USB control channel via
    `xvf_host.py` — LED_* are separately confirmed via a different source
@@ -303,20 +402,28 @@ tired 2am debugging session doesn't re-introduce them as fact:
 
 ---
 
-## Open questions worth resolving before/while doing spike #22
+## Open questions — status after 2026-08-05
 
-- Does the JST speaker port carry the same audio-manager-controlled signal
-  the debug-tap technique above assumes, or is it a fixed separate analog
-  path? (See "Current physical setup" above.)
-- Does `AUDIO_MGR_SYS_DELAY`'s documented 3.5mm-jack fix transfer to the JST
-  output, and if so, what value actually compensates its latency? (Seeed's
-  `12` default may or may not be right for this specific speaker.)
-- Do control parameters survive a reboot/USB replug, or does spike #22 need
-  a reapply-on-boot step? (Directly gates one of spike #22's stated
-  acceptance criteria.)
-- No third-party project (Pi voice assistant, HA/ESPHome/Wyoming satellite)
-  with a documented working AEC config was found — if one turns up later,
-  it would be the first non-vendor cross-check of anything in this doc.
+- ~~Does the JST speaker port carry the same audio-manager-controlled signal?~~
+  **Resolved.** Irrelevant: the reference derives from the USB playback stream,
+  not from whichever physical output drives the speaker. No hardware change
+  needed.
+- ~~Does `AUDIO_MGR_SYS_DELAY`'s 3.5mm-jack fix transfer to JST, and what
+  value?~~ **Moot for now.** At the default `12`, with the reference path
+  fixed, residual echo already sits at the noise floor. Revisit only if Phase C
+  needs more.
+- ~~Do control parameters survive a reboot/USB replug?~~ **Resolved: yes**,
+  they persist to flash. Note that a *firmware re-flash* does reset them.
+- **Still open — ALSA card index is not stable.** After a USB re-plug the
+  ReSpeaker moved from `card 2` to `card 1`. Anything that hardcodes `hw:2,0`
+  or `--input-device 2` (`setup-pi.sh`, the documented `task start`
+  invocation) will target the wrong device after an unattended re-plug or
+  power cut. Select the device by *name* instead — `aec_probe.py` already
+  does. This bears directly on spike #22 §1.2 ("the device must come up
+  correct after a power cut without a caregiver touching anything").
+- **Still open** — no third-party project (Pi voice assistant,
+  HA/ESPHome/Wyoming satellite) with a documented working AEC config was
+  found; if one turns up it would be the first non-vendor cross-check here.
 
 ---
 

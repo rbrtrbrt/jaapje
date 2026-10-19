@@ -43,7 +43,7 @@ tasks:
       - uv run pytest -q
 
   start:
-    desc: Start the Jaapje agent (--input-device N to select mic)
+    desc: Start the Jaapje agent (--input-device XVF3800 to select mic by name)
     aliases: [agent, run]
     cmds:
       - uv run python -m jaapje {{.CLI_ARGS}}
@@ -52,6 +52,16 @@ tasks:
     desc: Test audio HAL (lists devices, records 3s, plays tone)
     cmds:
       - uv run python -m jaapje.test_audio
+
+  aec-probe:
+    desc: "Measure XVF3800 echo cancellation (echo-floor | reference-tap | compare-taps)"
+    cmds:
+      - uv run python scripts/aec_probe.py {{.CLI_ARGS}}
+
+  calibrate:
+    desc: "Re-derive PlaybackSpeechGate's threshold for this room/user, persist it, confirm live"
+    cmds:
+      - uv run python scripts/calibrate.py {{.CLI_ARGS}}
 
   test-wake-word:
     desc: Run wake word benchmark (with stub detector by default)

@@ -1,12 +1,28 @@
 """PyAudio-based Hardware Abstraction Layer for audio I/O."""
 
+import asyncio
+import logging
+import math
+import sys
 import threading
 import time
+from array import array
+from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
 import pyaudio
+
+from .capture import CaptureBridge, CapturedAudio
+from .config import CAPTURE_FRAME_MS, ConfigurationError, GateConfig
+from .cues import CuePlayer, closing_cue, opening_cue
+from .domain import CapturePublishResult, PCMFormat, PlaybackRender
+from .health import FAULT_RECOVERY_SECONDS, MAX_CAPTURE_AGE_MS
+from .playback import InterruptiblePCMBuffer, PlaybackActivity
+
+logger = logging.getLogger(__name__)
 
 CHANNELS = 1
 XVF3800_HARDWARE_CHANNELS = 2
@@ -14,43 +30,30 @@ INPUT_SAMPLE_RATE = 16000  # Respeaker mic supports 16kHz (or 48kHz with alt fir
 GEMINI_OUTPUT_RATE = 24000  # Gemini Live native output rate (always 24kHz)
 PLAYBACK_HARDWARE_RATE = 16000  # Respeaker speaker output is 16kHz
 SAMPLE_WIDTH = 2
-FRAMES_PER_BUFFER = 1024
+# The sender passes one capture callback directly to the calibrated 40 ms gate.
+FRAMES_PER_BUFFER = INPUT_SAMPLE_RATE * CAPTURE_FRAME_MS // 1000
 FORMAT = pyaudio.paInt16
 
+MAX_PLAYBACK_BYTES = 50_000_000
+"""Fixed 50 MB playback ring-buffer payload, preallocated per AudioHAL.
 
-def downsample_24k_to_16k(data: bytes) -> bytes:
-    """Downsample 16-bit mono PCM from 24kHz to 16kHz (3:2 ratio).
+Queued PCM is mono at the hardware playback rate. At 16 kHz PCM16 this holds
+1,562.5 seconds; generation faster than playback can still fill it. Overflow
+retains the newest frames and discards older queued audio; see issue #41.
+"""
 
-    For every 3 input samples, produces 2 output samples using linear interpolation.
-    Output[0] = Input[0], Output[1] = (Input[1] + Input[2]) / 2.
-    """
-    if not data:
-        return data
-    result = bytearray()
-    # Process 3 samples (6 bytes) at a time, producing 2 samples (4 bytes)
-    for i in range(0, len(data) - 4, 6):
-        lo0 = data[i]
-        hi0 = data[i + 1]
-        lo1 = data[i + 2]
-        hi1 = data[i + 3]
-        lo2 = data[i + 4]
-        hi2 = data[i + 5]
-        # Output sample 0 = input sample 0
-        result.append(lo0)
-        result.append(hi0)
-        # Output sample 1 = (input1 + input2) / 2
-        s1 = hi1 << 8 | lo1
-        if s1 >= 0x8000:
-            s1 -= 0x10000
-        s2 = hi2 << 8 | lo2
-        if s2 >= 0x8000:
-            s2 -= 0x10000
-        avg = (s1 + s2) >> 1
-        if avg < 0:
-            avg += 0x10000
-        result.append(avg & 0xFF)
-        result.append((avg >> 8) & 0xFF)
-    return bytes(result)
+PLAY_IDLE_TIMEOUT_SECONDS = 0.5
+"""How long the separate (non-full-duplex) output stream may sit empty
+before self-terminating, matching jaapje's prior on-demand stream lifecycle."""
+
+CAPTURE_STALL_SECONDS = 1.0
+_STATUS_FLAGS = (
+    (0x01, "input_underflow"),
+    (0x02, "input_overflow"),
+    (0x04, "output_underflow"),
+    (0x08, "output_overflow"),
+    (0x10, "priming_output"),
+)
 
 
 def apply_gain(data: bytes, gain: float) -> bytes:
@@ -75,7 +78,12 @@ def apply_gain(data: bytes, gain: float) -> bytes:
 
 
 def select_pcm_channel(data: bytes, channel_index: int, channels: int) -> bytes:
-    """Extract one channel from interleaved 16-bit PCM."""
+    """Extract one channel from interleaved 16-bit PCM.
+
+    Superseded by ``extract_asr_channel`` for the live full-duplex path (it
+    also handles S32_LE capture); kept because scripts/aec_probe.py still
+    uses it for its offline probes.
+    """
     if channels == 1:
         return data
     frame_width = channels * SAMPLE_WIDTH
@@ -88,8 +96,25 @@ def select_pcm_channel(data: bytes, channel_index: int, channels: int) -> bytes:
     return bytes(result[:out])
 
 
+def find_device_index(pa: pyaudio.PyAudio, name_fragment: str) -> int:
+    """Index of the first device whose name contains ``name_fragment`` (case-insensitive).
+
+    ALSA card numbers are not stable across a USB re-plug (observed moving 2 -> 1
+    on the XVF3800), so device selection must go by name, never a hardcoded index.
+    """
+    for index in range(pa.get_device_count()):
+        info = pa.get_device_info_by_index(index)
+        if name_fragment.lower() in str(info["name"]).lower():
+            return index
+    raise ValueError(f"No audio device matching {name_fragment!r}")
+
+
 def mono_to_stereo(data: bytes) -> bytes:
-    """Duplicate 16-bit mono PCM into stereo PCM for XVF3800 hardware playback."""
+    """Duplicate 16-bit mono PCM into stereo PCM for XVF3800 hardware playback.
+
+    Superseded by ``mono_pcm16_to_stereo`` for the live full-duplex path;
+    kept because scripts/aec_probe.py still uses it for its offline probes.
+    """
     if not data:
         return data
     result = bytearray(len(data) * 2)
@@ -100,6 +125,185 @@ def mono_to_stereo(data: bytes) -> bytes:
         result[out + SAMPLE_WIDTH : out + (SAMPLE_WIDTH * 2)] = sample
         out += SAMPLE_WIDTH * 2
     return bytes(result)
+
+
+def _little_endian_array(typecode: str, data: bytes) -> array[int]:
+    values: array[int] = array(typecode)
+    values.frombytes(data)
+    if sys.byteorder != "little":
+        values.byteswap()
+    return values
+
+
+def _as_little_endian_bytes(values: array[int]) -> bytes:
+    if sys.byteorder == "little":
+        return values.tobytes()
+    copy = array(values.typecode, values)
+    copy.byteswap()
+    return copy.tobytes()
+
+
+def extract_asr_channel(
+    interleaved: bytes,
+    *,
+    channels: int,
+    sample_width: int,
+    asr_channel: int = 1,
+) -> bytes:
+    """Extract XVF3800 channel 1 and return signed little-endian PCM16.
+
+    The USB firmware exposes conference audio on channel 0 and the processed
+    ASR/AEC beam on channel 1. Its native samples are commonly S32_LE, though
+    ALSA/PortAudio may also expose an S16_LE conversion.
+    """
+    if channels < 2:
+        raise ValueError("XVF3800 capture must expose at least two channels")
+    if not 0 <= asr_channel < channels:
+        raise ValueError("ASR channel is outside the interleaved stream")
+
+    if sample_width == 2:
+        source = _little_endian_array("h", interleaved)
+        mono = array("h", source[asr_channel::channels])
+    elif sample_width == 4:
+        source = _little_endian_array("i", interleaved)
+        mono = array(
+            "h",
+            (max(-32768, min(32767, value >> 16)) for value in source[asr_channel::channels]),
+        )
+    else:
+        raise ValueError(f"unsupported sample width: {sample_width}")
+    return _as_little_endian_bytes(mono)
+
+
+def mono_pcm16_to_stereo(pcm: bytes, *, output_sample_width: int) -> bytes:
+    """Duplicate Gemini mono PCM onto L and R for XVF3800 playback.
+
+    The left playback channel is the hardware AEC reference. Duplicating is
+    intentional: the user hears normal mono and the reference is never empty.
+    """
+    source = _little_endian_array("h", pcm)
+    if output_sample_width == 2:
+        stereo = array("h")
+        for value in source:
+            stereo.extend((value, value))
+    elif output_sample_width == 4:
+        stereo = array("i")
+        for value in source:
+            expanded = value << 16
+            stereo.extend((expanded, expanded))
+    else:
+        raise ValueError(f"unsupported sample width: {output_sample_width}")
+    return _as_little_endian_bytes(stereo)
+
+
+def pcm16_rms_dbfs(pcm: bytes) -> float:
+    samples = _little_endian_array("h", pcm)
+    if not samples:
+        return -120.0
+    power = sum(value * value for value in samples) / len(samples)
+    return 10 * math.log10(max(power, 1e-12) / (32768**2))
+
+
+class PlaybackSpeechGate:
+    """Suppress short residual-echo bursts while retaining real barge-in.
+
+    The gate is active only while physical playback is active. It keeps a
+    pre-roll and opens after enough energetic 40 ms frames occur in a sliding
+    window. Before opening it emits equal-duration silence, keeping Gemini's
+    realtime input stream continuous.
+    """
+
+    def __init__(
+        self,
+        config: GateConfig | None = None,
+    ) -> None:
+        gate_config = config or GateConfig()
+        self.threshold_dbfs = gate_config.threshold_dbfs
+        self.frame_ms = gate_config.frame_ms
+        self.window_frames = gate_config.window_ms // gate_config.frame_ms
+        self.required_frames = gate_config.min_active_ms // gate_config.frame_ms
+        self.preroll_frames = gate_config.preroll_ms // gate_config.frame_ms
+        self._activity: deque[bool] = deque(maxlen=self.window_frames)
+        self._preroll: deque[bytes] = deque(maxlen=self.preroll_frames)
+        self._open = False
+        self._confirmation_latency_ms = 0.0
+
+    def reset(self) -> None:
+        self._activity.clear()
+        self._preroll.clear()
+        self._open = False
+        self._confirmation_latency_ms = 0.0
+
+    def process(self, pcm: bytes, *, playback_active: bool) -> list[bytes]:
+        if len(pcm) != INPUT_SAMPLE_RATE * self.frame_ms // 1000 * SAMPLE_WIDTH:
+            raise ValueError("speech gate requires one complete 40 ms mono PCM16 frame at 16 kHz")
+        if not playback_active:
+            self.reset()
+            return [pcm]
+        if self._open:
+            return [pcm]
+
+        self._preroll.append(pcm)
+        active = pcm16_rms_dbfs(pcm) >= self.threshold_dbfs
+        self._activity.append(active)
+        if sum(self._activity) >= self.required_frames:
+            self._open = True
+            first_active = next(
+                index for index, frame_active in enumerate(self._activity) if frame_active
+            )
+            self._confirmation_latency_ms = (len(self._activity) - first_active) * self.frame_ms
+            buffered = list(self._preroll)
+            self._preroll.clear()
+            return buffered
+        return [bytes(len(pcm))]
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    @property
+    def confirmation_latency_ms(self) -> float:
+        """PCM duration from first qualifying frame through opening, not audible-stop latency."""
+        return self._confirmation_latency_ms
+
+
+class StreamingLinearResampler:
+    """Stateful mono PCM16 resampler suitable for Gemini's small chunks."""
+
+    def __init__(self, input_rate: int, output_rate: int) -> None:
+        if input_rate <= 0 or output_rate <= 0:
+            raise ValueError("sample rates must be positive")
+        self.input_rate = input_rate
+        self.output_rate = output_rate
+        self._step = input_rate / output_rate
+        self._samples: list[int] = []
+        self._position = 0.0
+
+    def reset(self) -> None:
+        self._samples.clear()
+        self._position = 0.0
+
+    def process(self, pcm: bytes) -> bytes:
+        incoming = _little_endian_array("h", pcm)
+        self._samples.extend(incoming)
+        output = array("h")
+
+        while self._position + 1 < len(self._samples):
+            left_index = int(self._position)
+            fraction = self._position - left_index
+            left = self._samples[left_index]
+            right = self._samples[left_index + 1]
+            value = round(left + (right - left) * fraction)
+            output.append(max(-32768, min(32767, value)))
+            self._position += self._step
+
+        # Retain one sample before the next interpolation point so adjacent
+        # Gemini chunks remain phase-continuous.
+        discard = min(int(self._position), max(0, len(self._samples) - 1))
+        if discard:
+            del self._samples[:discard]
+            self._position -= discard
+        return _as_little_endian_bytes(output)
 
 
 @dataclass
@@ -113,6 +317,26 @@ class AudioConfig:
     frames_per_buffer: int = FRAMES_PER_BUFFER
     format: int = FORMAT
     output_gain: float = 1.0
+    playback_prebuffer_ms: int = 800
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.playback_prebuffer_ms, int)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or isinstance(self.playback_prebuffer_ms, bool)
+            or self.playback_prebuffer_ms < 0
+        ):
+            raise ConfigurationError("--playback-prebuffer-ms must be a nonnegative integer")
+
+
+def _close_stream(stream: pyaudio.Stream) -> None:
+    """Attempt both operations without replacing the primary teardown error."""
+    try:
+        stream.stop_stream()
+    except Exception:
+        with suppress(Exception):
+            stream.close()
+        raise
+    stream.close()
 
 
 class AudioHAL:
@@ -123,21 +347,92 @@ class AudioHAL:
         self._pa: pyaudio.PyAudio | None = None
         self._input_stream: pyaudio.Stream | None = None
         self._output_stream: pyaudio.Stream | None = None
-        self._play_buffer: bytearray = bytearray()
-        self._play_buffer_lock = threading.Lock()
-        self._play_idle_timeout: float = 0.5
-        self._play_last_enqueue: float = 0.0
+        # Capture owns the input stream; duplex output aliases that same stream.
+        # A failed teardown leaves callback state intact and forbids reuse.
+        self._teardown_failed = False
+        self._unsafe_streams: list[pyaudio.Stream] = []
+        self._teardown_error: Exception | None = None
+        self._health_lock = threading.Lock()
+        self._health_counts = {
+            "capture_published": 0,
+            "capture_dropped": 0,
+            "capture_delivered": 0,
+            "capture_queue_high_water": 0,
+            "playback_overflows": 0,
+            "playback_overflow_bytes": 0,
+            "playback_underruns": 0,
+            "callback_status_events": 0,
+            "cleanup_failures": 0,
+            "opening_cues": 0,
+            "closing_cues": 0,
+            "cue_capture_discarded": 0,
+        }
+        self._status_counts = [0] * len(_STATUS_FLAGS)
+        self._unknown_status_events = 0
+        self._last_audio_fault_ns: int | None = None
+        self._capture_started_ns: int | None = None
+        self._last_capture_ns: int | None = None
+        self._last_delivery_capture_ns: int | None = None
+        self._delivery_age_ms: float | None = None
+        self._max_delivery_age_ms = 0.0
         self._input_device_index: int | None = None
         self._output_device_index: int | None = None
-        self._input_callback: Callable[[bytes], None] | None = None
-        self._model_speaking: bool = False
 
-    def set_model_speaking(self, speaking: bool) -> None:
-        self._model_speaking = speaking
+        cfg = self.config
+        self._playback_format = PCMFormat(
+            sample_rate=cfg.playback_hardware_rate,
+            channels=cfg.channels,
+            sample_width=cfg.sample_width,
+        )
+        # Round up to complete hardware PCM frames, independent of capture/gate timing.
+        prebuffer_frames = (cfg.playback_prebuffer_ms * self._playback_format.sample_rate + 999) // 1000
+        prebuffer_bytes = prebuffer_frames * self._playback_format.frame_bytes
+        if prebuffer_bytes > MAX_PLAYBACK_BYTES:
+            capacity_ms = self._playback_format.duration_seconds_for_bytes(MAX_PLAYBACK_BYTES) * 1000
+            raise ConfigurationError(
+                f"--playback-prebuffer-ms exceeds playback capacity ({capacity_ms:g} ms)"
+            )
+        self._playback = InterruptiblePCMBuffer(
+            format=self._playback_format,
+            capacity_bytes=MAX_PLAYBACK_BYTES,
+            prebuffer_bytes=prebuffer_bytes,
+        )
+        self._playback_activity = PlaybackActivity()
+        self._cues = CuePlayer()
+        self._opening_cue_pcm = opening_cue(cfg.playback_hardware_rate)
+        self._closing_cue_pcm = closing_cue(cfg.playback_hardware_rate)
+        self._model_audio_observer: Callable[[int, PCMFormat], None] | None = None
+        self._playback_meta_lock = threading.Lock()
+        self._playback_started_at: float | None = None
+        self._play_last_enqueue: float = 0.0
+        self._resampler = StreamingLinearResampler(GEMINI_OUTPUT_RATE, cfg.playback_hardware_rate)
+
+        self._capture_format = PCMFormat(
+            sample_rate=cfg.input_sample_rate,
+            channels=1,
+            sample_width=cfg.sample_width,
+        )
+        self._capture_bridge: CaptureBridge | None = None
+
+    def set_model_audio_observer(self, observer: Callable[[int, PCMFormat], None] | None) -> None:
+        """Configure emitted-model accounting before starting audio streams.
+
+        Stream callbacks capture this observer at setup. It must stay bounded
+        and must not perform control I/O.
+        """
+        self._model_audio_observer = observer
 
     def is_playing(self) -> bool:
-        with self._play_buffer_lock:
-            return len(self._play_buffer) > 0
+        """Whether model audio remains queued; not physical/acoustic activity."""
+        return self._playback.snapshot().queued_bytes > 0
+
+    def seconds_since_playback_start(self) -> float | None:
+        """Seconds since physically starting the latest burst, or None before emission."""
+        with self._playback_meta_lock:
+            started_at = self._playback_started_at
+        if started_at is None:
+            return None
+        return time.time() - started_at
 
     def _same_device(self) -> bool:
         """True when input and output share the same physical device (requires full-duplex)."""
@@ -153,20 +448,192 @@ class AudioHAL:
         return self._pa
 
     def shutdown(self) -> None:
-        self._stop_all()
-        if self._pa is not None:
-            self._pa.terminate()
+        """Release independent resources; never terminate around unsafe callbacks."""
+        error: Exception | None = None
+        try:
+            self._stop_all()
+        except Exception as exc:
+            error = exc
+        if not self._unsafe_streams and self._pa is not None:
+            pa = self._pa
             self._pa = None
+            try:
+                pa.terminate()
+            except Exception as exc:
+                self._cleanup_failure(exc)
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
 
     def _stop_all(self) -> None:
-        if self._output_stream is not None:
-            self._output_stream.stop_stream()
-            self._output_stream.close()
-            self._output_stream = None
-        if self._input_stream is not None:
-            self._input_stream.stop_stream()
-            self._input_stream.close()
-            self._input_stream = None
+        error: Exception | None = None
+        try:
+            self.stop_input_stream()
+        except Exception as exc:
+            error = exc
+        try:
+            if self._output_stream is not self._input_stream:
+                self.stop_output_stream()
+        except Exception as exc:
+            if error is None:
+                error = exc
+        if error is not None:
+            raise error
+
+    def _cleanup_failure(self, error: Exception) -> None:
+        self._teardown_failed = True
+        if self._teardown_error is None:
+            self._teardown_error = error
+        with self._health_lock:
+            self._health_counts["cleanup_failures"] += 1
+            self._last_audio_fault_ns = time.monotonic_ns()
+
+    def _close_owned_stream(self, stream: pyaudio.Stream) -> None:
+        if any(stream is unsafe for unsafe in self._unsafe_streams):
+            assert self._teardown_error is not None
+            raise self._teardown_error
+        try:
+            _close_stream(stream)
+        except Exception as exc:
+            self._unsafe_streams.append(stream)
+            self._cleanup_failure(exc)
+            raise
+
+    def _observe_callback_status(self, status: int) -> None:
+        if not status:
+            return
+        with self._health_lock:
+            self._health_counts["callback_status_events"] += 1
+            for index, (bit, _) in enumerate(_STATUS_FLAGS):
+                if status & bit:
+                    self._status_counts[index] += 1
+            if status & ~0x1F:
+                self._unknown_status_events += 1
+            # PortAudio's priming flag describes initialization, not a fault.
+            if status & ~0x10:
+                self._last_audio_fault_ns = time.monotonic_ns()
+
+    def _observe_capture_publish(self, result: CapturePublishResult, captured_at_ns: int) -> None:
+        with self._health_lock:
+            self._health_counts["capture_published"] += 1
+            self._health_counts["capture_dropped"] += result.dropped_before
+            self._health_counts["capture_queue_high_water"] = max(
+                self._health_counts["capture_queue_high_water"], result.queued_chunks
+            )
+            self._last_capture_ns = captured_at_ns
+            if result.dropped_before:
+                self._last_audio_fault_ns = time.monotonic_ns()
+
+    def _observe_cue_capture_discard(self, captured_at_ns: int) -> None:
+        with self._health_lock:
+            self._health_counts["cue_capture_discarded"] += 1
+            self._last_capture_ns = captured_at_ns
+
+    def _cue_completed(self, bridge: CaptureBridge | None, opening: bool) -> None:
+        """Callback-thread completion; an opening cue hands capture to the sender."""
+        if not opening:
+            with self._health_lock:
+                self._health_counts["closing_cues"] += 1
+            return
+        cleared = 0
+        if bridge is not None:
+            cleared = bridge.clear()
+            # With the queue empty, a second clear also marks reserved but
+            # suppressed cue-era sequences delivered: discarding them on
+            # purpose is not a capture delivery gap.
+            cleared += bridge.clear()
+        now = time.monotonic_ns()
+        with self._health_lock:
+            self._health_counts["opening_cues"] += 1
+            self._health_counts["cue_capture_discarded"] += cleared
+            # Delivery to the sender is expected from the handoff onwards.
+            self._capture_started_ns = now
+            self._last_delivery_capture_ns = None
+
+    def _playback_audible(self) -> bool:
+        """Capture tag for the speech gate: model playback or the cue's tail."""
+        return self._playback_activity.is_active() or self._cues.tail_active()
+
+    def health_snapshot(self) -> dict[str, object]:
+        """Poll native stream activity outside callbacks and retain lifetime totals."""
+        now = time.monotonic_ns()
+        states: dict[str, str] = {}
+        for name, stream in (
+            ("capture_stream", self._input_stream),
+            ("playback_stream", self._output_stream),
+        ):
+            if stream is None:
+                states[name] = "closed"
+            elif any(stream is unsafe for unsafe in self._unsafe_streams):
+                states[name] = "failed"
+            else:
+                try:
+                    states[name] = "active" if stream.is_active() else "inactive"
+                except Exception:
+                    states[name] = "failed"
+        bridge = self._capture_bridge
+        queue_depth = bridge.snapshot().queued_chunks if bridge is not None else 0
+        playback = self._playback.snapshot()
+        cue_pending = self._cues.pending
+        with self._health_lock:
+            capture_origin = self._last_capture_ns
+            if capture_origin is None:
+                capture_origin = self._capture_started_ns
+            delivery_origin = self._last_delivery_capture_ns
+            if delivery_origin is None:
+                delivery_origin = self._capture_started_ns
+            capture_age_ms = (
+                max(0.0, (now - capture_origin) / 1_000_000) if capture_origin is not None else None
+            )
+            delivery_age_ms = (
+                max(0.0, (now - delivery_origin) / 1_000_000)
+                if delivery_origin is not None
+                else None
+            )
+            capture_expected = self._input_stream is not None
+            capture_stalled = capture_expected and (
+                states["capture_stream"] != "active"
+                or (capture_age_ms is not None and capture_age_ms > CAPTURE_STALL_SECONDS * 1000)
+            )
+            # The sender intentionally receives nothing until the cue hands off.
+            capture_stale = (
+                capture_expected
+                and not cue_pending
+                and (delivery_age_ms is not None and delivery_age_ms > MAX_CAPTURE_AGE_MS)
+            )
+            recent_fault = self._last_audio_fault_ns is not None and (
+                now - self._last_audio_fault_ns < FAULT_RECOVERY_SECONDS * 1_000_000_000
+            )
+            return {
+                "state": (
+                    "degraded"
+                    if (
+                        recent_fault
+                        or capture_stalled
+                        or capture_stale
+                        or "failed" in states.values()
+                    )
+                    else "healthy"
+                ),
+                **states,
+                **self._health_counts,
+                "capture_queue_depth": queue_depth,
+                "capture_age_ms": capture_age_ms,
+                "capture_delivery_age_ms": self._delivery_age_ms,
+                "capture_max_age_ms": self._max_delivery_age_ms,
+                "capture_delivery_idle_ms": delivery_age_ms,
+                "capture_stale": capture_stale,
+                "capture_stalled": capture_stalled,
+                "playback_queue_bytes": playback.queued_bytes,
+                "playback_queue_ms": playback.queued_duration_seconds * 1000,
+                "cue_pending": cue_pending,
+                "callback_status_flags": {
+                    name: self._status_counts[index]
+                    for index, (_, name) in enumerate(_STATUS_FLAGS)
+                },
+                "callback_unknown_status_events": self._unknown_status_events,
+            }
 
     def set_input_device(self, device_index: int | None) -> None:
         """Set a specific input device by index. None = default."""
@@ -175,6 +642,10 @@ class AudioHAL:
     def set_output_device(self, device_index: int | None) -> None:
         """Set a specific output device by index. None = default."""
         self._output_device_index = device_index
+
+    def find_device(self, name_fragment: str) -> int:
+        """Resolve a device index by (fragment of) its name. See ``find_device_index``."""
+        return find_device_index(self._ensure_initialized(), name_fragment)
 
     def list_devices(self) -> list[dict[str, Any]]:
         pa = self._ensure_initialized()
@@ -213,6 +684,7 @@ class AudioHAL:
             rate=cfg.input_sample_rate,
             input=True,
             frames_per_buffer=cfg.frames_per_buffer,
+            input_device_index=self._input_device_index,
         )
 
         frames: list[bytes] = []
@@ -237,38 +709,79 @@ class AudioHAL:
             rate=cfg.playback_hardware_rate,
             output=True,
             frames_per_buffer=cfg.frames_per_buffer,
+            output_device_index=self._output_device_index,
         )
 
         stream.write(pcm_data)
         stream.stop_stream()
         stream.close()
 
-    def enqueue_audio(self, pcm_data: bytes) -> None:
-        with self._play_buffer_lock:
-            self._play_buffer.extend(pcm_data)
+    def enqueue_audio(self, pcm_data: bytes, source_rate: int) -> None:
+        """Resample model audio (at ``source_rate``) to the hardware playback
+        rate and enqueue it."""
+        if source_rate != self._resampler.input_rate:
+            self._resampler = StreamingLinearResampler(
+                source_rate, self.config.playback_hardware_rate
+            )
+        resampled = self._resampler.process(pcm_data)
+        if not resampled:
+            return
+        result = self._playback.append(resampled)
+        with self._health_lock:
+            if result.discarded_bytes:
+                self._health_counts["playback_overflows"] += 1
+                self._health_counts["playback_overflow_bytes"] += result.discarded_bytes
+            if result.underrun_confirmed:
+                self._health_counts["playback_underruns"] += 1
+            if result.discarded_bytes or result.underrun_confirmed:
+                self._last_audio_fault_ns = time.monotonic_ns()
+        with self._playback_meta_lock:
             self._play_last_enqueue = time.time()
         self._ensure_output_stream()
 
     def clear_playback(self) -> None:
-        with self._play_buffer_lock:
-            self._play_buffer.clear()
+        self._playback.interrupt()
+        self._resampler.reset()
+        with self._playback_meta_lock:
+            self._playback_started_at = None
+
+    def finish_turn(self) -> None:
+        self._playback.finish_turn()
+        self._resampler.reset()
+
+    def _observe_playback(self, render: PlaybackRender) -> None:
+        if render.emitted_model_audio:
+            active = self._playback_activity.is_active()
+            with self._playback_meta_lock:
+                if self._playback_started_at is None or not active:
+                    self._playback_started_at = time.time()
+        self._playback_activity.observe(render)
 
     def flush_audio(self, timeout: float = 2.0) -> None:
+        """End production and drain queued PCM while callbacks still own the stream."""
+        self.finish_turn()
         deadline = time.time() + timeout
         while time.time() < deadline:
-            with self._play_buffer_lock:
-                if len(self._play_buffer) == 0:
-                    return
+            if self._playback.snapshot().queued_bytes == 0:
+                return
             time.sleep(0.05)
 
     def _ensure_output_stream(self) -> None:
+        if self._teardown_failed:
+            raise RuntimeError("Audio teardown failed; restart the process")
         if self._output_stream is not None:
-            return
+            if self._output_stream is self._input_stream or self._output_stream.is_active():
+                return
+            # paComplete ends callbacks, not ownership of native resources.
+            self.stop_output_stream()
 
         pa = self._ensure_initialized()
         cfg = self.config
         chunk_size = cfg.frames_per_buffer * cfg.sample_width * cfg.channels
-        silence = b"\x00" * chunk_size
+        observer = self._model_audio_observer
+
+        def _cue_completed(opening: bool) -> None:
+            self._cue_completed(self._capture_bridge, opening)
 
         def _callback(
             _in_data: bytes | None,
@@ -276,24 +789,22 @@ class AudioHAL:
             _time_info: Mapping[str, float],
             _status: int,
         ) -> tuple[bytes, int]:
-            nonlocal chunk_size, silence
-            with self._play_buffer_lock:
-                if len(self._play_buffer) >= chunk_size:
-                    data = bytes(self._play_buffer[:chunk_size])
-                    del self._play_buffer[:chunk_size]
-                    return (data, pyaudio.paContinue)
-
-                if len(self._play_buffer) > 0:
-                    padded = bytes(self._play_buffer) + silence[len(self._play_buffer) :]
-                    self._play_buffer.clear()
-                    return (padded, pyaudio.paContinue)
-
-                elapsed = time.time() - self._play_last_enqueue
-                if elapsed > self._play_idle_timeout:
-                    self._output_stream = None
-                    return (silence, pyaudio.paComplete)
-
-            return (silence, pyaudio.paContinue)
+            self._observe_callback_status(_status)
+            # The cue bypasses the model ring: no prebuffer/underrun state,
+            # no playback activity, and no convergence warm-up.
+            cue = self._cues.render(chunk_size, _cue_completed)
+            if cue.data is not None:
+                return (cue.data, pyaudio.paContinue)
+            render = self._playback.render(chunk_size)
+            self._observe_playback(render)
+            if observer is not None:
+                observer(render.emitted_model_bytes, self._playback_format)
+            if render.queued_bytes == 0:
+                with self._playback_meta_lock:
+                    last_enqueue = self._play_last_enqueue
+                if time.time() - last_enqueue > PLAY_IDLE_TIMEOUT_SECONDS:
+                    return (render.data, pyaudio.paComplete)
+            return (render.data, pyaudio.paContinue)
 
         self._output_stream = pa.open(
             format=cfg.format,
@@ -306,52 +817,71 @@ class AudioHAL:
         )
         self._output_stream.start_stream()
 
-    def _start_full_duplex(self) -> None:
-        """Open a single full-duplex stream when input and output share the same device."""
+    def _start_full_duplex(self, bridge: CaptureBridge) -> None:
+        """Open a shared stream, owned by capture and aliased by output."""
         pa = self._ensure_initialized()
         cfg = self.config
         mono_chunk_size = cfg.frames_per_buffer * cfg.sample_width * cfg.channels
-        hardware_chunk_size = (
-            cfg.frames_per_buffer * cfg.sample_width * cfg.xvf3800_hardware_channels
-        )
-        silence = b"\x00" * hardware_chunk_size
+        observer = self._model_audio_observer
+
+        def _cue_completed(opening: bool) -> None:
+            self._cue_completed(bridge, opening)
 
         def _callback(
             in_data: bytes | None,
             _frame_count: int,
             _time_info: Mapping[str, float],
             _status: int,
-        ) -> tuple[bytes | None, int]:
+        ) -> tuple[bytes, int]:
+            # Reserve sequence/timestamp immediately on entry, before any
+            # processing — see capture.py's CaptureBridge.reserve().
+            reservation = bridge.reserve()
+            self._observe_callback_status(_status)
+
+            # Output: queued data is mono; hardware stream is stereo. The cue
+            # takes the same mono -> L/R path, so it also feeds the AEC
+            # reference, but bypasses the model ring and convergence warm-up.
+            cue = self._cues.render(mono_chunk_size, _cue_completed)
+            if cue.data is not None:
+                mono = cue.data
+            else:
+                render = self._playback.render(mono_chunk_size)
+                self._observe_playback(render)
+                if observer is not None:
+                    observer(render.emitted_model_bytes, self._playback_format)
+                mono = render.data
+
             # The XVF3800 USB firmware exposes two processed input channels:
-            # channel 0 = conference, channel 1 = ASR. Gemini should receive ASR.
-            if (
-                in_data
-                and self._input_callback
-                and not self.is_playing()
-                and not self._model_speaking
-            ):
-                self._input_callback(
-                    select_pcm_channel(
-                        in_data, channel_index=1, channels=cfg.xvf3800_hardware_channels
-                    )
+            # channel 0 = conference, channel 1 = ASR. Gemini should receive
+            # ASR. No gating decision is made here — every captured frame is
+            # published, tagged with whether playback is acoustically active;
+            # PlaybackSpeechGate makes the forward/suppress decision
+            # downstream, in the async consumer (agent.py's audio sender),
+            # since it needs a sliding window of frames to decide, not a
+            # single callback's worth.
+            if in_data and cue.discard_capture:
+                # Captured while cue output was being consumed: never sent.
+                self._observe_cue_capture_discard(reservation.captured_at_ns)
+            elif in_data:
+                near = extract_asr_channel(
+                    in_data,
+                    channels=cfg.xvf3800_hardware_channels,
+                    sample_width=cfg.sample_width,
                 )
+                result = bridge.publish(
+                    data=near,
+                    format=self._capture_format,
+                    reservation=reservation,
+                    playback_active=self._playback_audible(),
+                )
+                self._observe_capture_publish(result, reservation.captured_at_ns)
 
-            # Output: queued data is mono; hardware stream is stereo.
-            with self._play_buffer_lock:
-                if len(self._play_buffer) >= mono_chunk_size:
-                    data = bytes(self._play_buffer[:mono_chunk_size])
-                    del self._play_buffer[:mono_chunk_size]
-                    return (mono_to_stereo(data), pyaudio.paContinue)
+            return (
+                mono_pcm16_to_stereo(mono, output_sample_width=cfg.sample_width),
+                pyaudio.paContinue,
+            )
 
-                if len(self._play_buffer) > 0:
-                    mono_silence = b"\x00" * mono_chunk_size
-                    padded_mono = bytes(self._play_buffer) + mono_silence[len(self._play_buffer) :]
-                    self._play_buffer.clear()
-                    return (mono_to_stereo(padded_mono), pyaudio.paContinue)
-
-            return (silence, pyaudio.paContinue)
-
-        self._output_stream = pa.open(
+        self._input_stream = pa.open(
             format=cfg.format,
             channels=cfg.xvf3800_hardware_channels,
             rate=cfg.playback_hardware_rate,
@@ -361,22 +891,48 @@ class AudioHAL:
             input_device_index=self._input_device_index,
             output_device_index=self._output_device_index,
             stream_callback=_callback,
+            start=False,
         )
-        self._output_stream.start_stream()
+        self._output_stream = self._input_stream
+        self._input_stream.start_stream()
 
     def play_async(self, pcm_data: bytes) -> threading.Thread:
         thread = threading.Thread(target=self.play, args=(pcm_data,), daemon=True)
         thread.start()
         return thread
 
-    def start_input_stream(self, callback: Callable[[bytes], None]) -> None:
-        if self._input_stream is not None or self._output_stream is not None:
+    def start_input_stream(self) -> None:
+        """Start mic capture. Delivered chunks are pulled via ``receive_capture``."""
+        if self._teardown_failed:
+            raise RuntimeError("Audio teardown failed; restart the process")
+        if self._input_stream is not None:
             return
+        if self._same_device():
+            # Playback may have opened an output-only stream before capture.
+            self.stop_output_stream()
 
-        self._input_callback = callback
+        loop = asyncio.get_running_loop()
+
+        def _schedule(callback: Callable[[], None]) -> None:
+            loop.call_soon_threadsafe(callback)
+
+        bridge = CaptureBridge(schedule=_schedule)
+        self._capture_bridge = bridge
+        with self._health_lock:
+            self._capture_started_ns = time.monotonic_ns()
+            self._last_capture_ns = None
+            self._last_delivery_capture_ns = None
 
         if self._same_device():
-            self._start_full_duplex()
+            try:
+                self._start_full_duplex(bridge)
+            except Exception as primary:
+                try:
+                    self.stop_input_stream()
+                except Exception as cleanup:
+                    primary.add_note("Capture cleanup also failed")
+                    raise primary from cleanup
+                raise
             return
 
         pa = self._ensure_initialized()
@@ -388,30 +944,118 @@ class AudioHAL:
             _time_info: Mapping[str, float],
             _status: int,
         ) -> tuple[None, int]:
-            if in_data:
-                callback(in_data)
+            reservation = bridge.reserve()
+            self._observe_callback_status(_status)
+            if in_data and self._cues.pending:
+                self._observe_cue_capture_discard(reservation.captured_at_ns)
+            elif in_data:
+                # Separate input/output devices can't self-echo, so there's
+                # nothing to gate here — always publish, unlike the
+                # full-duplex callback.
+                result = bridge.publish(
+                    data=in_data,
+                    format=self._capture_format,
+                    reservation=reservation,
+                    playback_active=self._playback_audible(),
+                )
+                self._observe_capture_publish(result, reservation.captured_at_ns)
             return (None, pyaudio.paContinue)
 
-        self._input_stream = pa.open(
-            format=cfg.format,
-            channels=cfg.channels,
-            rate=cfg.input_sample_rate,
-            input=True,
-            frames_per_buffer=cfg.frames_per_buffer,
-            input_device_index=self._input_device_index,
-            stream_callback=_callback,
-        )
-        self._input_stream.start_stream()
+        try:
+            self._input_stream = pa.open(
+                format=cfg.format,
+                channels=cfg.channels,
+                rate=cfg.input_sample_rate,
+                input=True,
+                frames_per_buffer=cfg.frames_per_buffer,
+                input_device_index=self._input_device_index,
+                stream_callback=_callback,
+                start=False,
+            )
+            self._input_stream.start_stream()
+        except Exception as primary:
+            try:
+                self.stop_input_stream()
+            except Exception as cleanup:
+                primary.add_note("Capture cleanup also failed")
+                raise primary from cleanup
+            raise
+
+    async def receive_capture(self) -> CapturedAudio:
+        """Receive the oldest retained capture chunk. Raises ``CaptureBridgeClosed``
+        once a closed bridge has delivered every pending frame."""
+        assert self._capture_bridge is not None
+        captured = await self._capture_bridge.receive()
+        age_ms = max(0.0, (time.monotonic_ns() - captured.chunk.captured_at_ns) / 1_000_000)
+        with self._health_lock:
+            self._health_counts["capture_delivered"] += 1
+            self._last_delivery_capture_ns = captured.chunk.captured_at_ns
+            self._delivery_age_ms = age_ms
+            self._max_delivery_age_ms = max(self._max_delivery_age_ms, age_ms)
+            if age_ms > MAX_CAPTURE_AGE_MS:
+                self._last_audio_fault_ns = time.monotonic_ns()
+        return captured
+
+    async def play_opening_cue(self, *, timeout: float) -> None:
+        """Play the rising cue on the selected output, then hand capture off.
+
+        Capture published before the cue is discarded at the handoff and
+        capture overlapping cue output is never published, so the next
+        ``receive_capture`` returns post-cue audio, tagged as playback-active
+        for the acoustic tail.
+        """
+        await self._play_cue(self._opening_cue_pcm, opening=True, timeout=timeout)
+
+    async def play_closing_cue(self, *, timeout: float) -> None:
+        """Play the falling cue on the selected output while capture is still open."""
+        await self._play_cue(self._closing_cue_pcm, opening=False, timeout=timeout)
+
+    async def _play_cue(self, pcm: bytes, *, opening: bool, timeout: float) -> None:
+        """Return when the output callback after the final cue sample runs.
+
+        Requires started capture. Capture overlapping cue output is never
+        published. Cancellation and timeout leave no cue pending; stopping
+        the stream fails the wait.
+        """
+        if self._input_stream is None or self._capture_bridge is None:
+            raise RuntimeError("capture must be started before playing a listening cue")
+        fmt = self._playback_format
+        if fmt.channels != 1 or fmt.sample_width != 2:
+            raise RuntimeError("listening cues require mono PCM16 playback")
+        # A separate output stream self-completes when idle; keep a fresh one
+        # alive until the armed cue's first callback.
+        with self._playback_meta_lock:
+            self._play_last_enqueue = time.time()
+        self._ensure_output_stream()
+        future = self._cues.start(pcm, asyncio.get_running_loop(), opening=opening)
+        try:
+            async with asyncio.timeout(timeout):
+                await future
+        except TimeoutError:
+            self._cues.cancel()
+            raise TimeoutError(f"listening cue was not rendered within {timeout:g}s") from None
+        except BaseException:
+            self._cues.cancel()
+            raise
 
     def stop_input_stream(self) -> None:
-        if self._same_device():
-            return  # Full-duplex stream stops via stop_output_stream
+        self._cues.abort(RuntimeError("capture stopped before the listening cue completed"))
+        if self._input_stream is None and self._unsafe_streams:
+            assert self._teardown_error is not None
+            raise self._teardown_error
         if self._input_stream is not None:
-            self._input_stream.stop_stream()
-            self._input_stream.close()
+            stream = self._input_stream
+            self._close_owned_stream(stream)
+            if self._output_stream is stream:
+                self._output_stream = None
             self._input_stream = None
+        if self._capture_bridge is not None:
+            self._capture_bridge.close()
+            self._capture_bridge = None
 
     def start_output_stream(self, callback: Callable[[], bytes | None]) -> None:
+        if self._teardown_failed:
+            raise RuntimeError("Audio teardown failed; restart the process")
         if self._output_stream is not None:
             return
 
@@ -424,6 +1068,7 @@ class AudioHAL:
             _time_info: Mapping[str, float],
             _status: int,
         ) -> tuple[bytes, int]:
+            self._observe_callback_status(_status)
             data = callback()
             if data is None:
                 return (b"", pyaudio.paComplete)
@@ -442,11 +1087,14 @@ class AudioHAL:
 
     def stop_output_stream(self) -> None:
         if self._output_stream is not None:
-            self._output_stream.stop_stream()
-            self._output_stream.close()
-            self._output_stream = None
+            if self._output_stream is self._input_stream:
+                self.stop_input_stream()
+            else:
+                self._cues.abort(RuntimeError("output stopped before the listening cue completed"))
+                self._close_owned_stream(self._output_stream)
+                self._output_stream = None
 
-    def __enter__(self) -> "AudioHAL":
+    def __enter__(self) -> AudioHAL:
         self._ensure_initialized()
         return self
 

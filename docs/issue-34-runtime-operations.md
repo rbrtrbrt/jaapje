@@ -1,0 +1,695 @@
+# Runtime health, transcripts, and shutdown (#34)
+
+## Running and privacy
+
+File transcript persistence is **off by default**. Opt in with a dedicated directory
+on the SSD, not the SD card:
+
+```bash
+task start -- --input-device XVF3800 --output-device XVF3800 \
+  --transcript-dir /mnt/ssd/jaapje/transcripts
+```
+
+Omit `--transcript-dir`, or pass `--no-transcripts`, to disable persistence. These
+options are mutually exclusive. There is no implicit home-directory fallback or
+environment variable that silently enables storage. Choosing opt-in is deliberate:
+Jaapje's conversations can contain sensitive personal information.
+
+The flags control the JSONL writer only. The existing interactive terminal still
+shows user transcription, generated assistant text, and tool results. A supervisor
+that saves terminal output can therefore retain conversation contents independently
+of transcript settings; configure its access and retention accordingly. Health
+snapshots themselves contain no text, PCM, tool arguments/results, credentials, or
+exception payloads. Transcripts are records, not agent memory.
+
+The writer creates nested directories as needed, secures the selected directory to
+`0700` and matching files to `0600`, and rejects symlink paths, foreign-owned
+storage, unsafe parents, and nonregular/multiply-linked matching segments. Use a
+dedicated directory: existing matching transcript files have their permissions
+secured and may be removed under retention policy. Files outside the matching
+`transcript-<32 hex digits>-<8 digits>.jsonl` namespace are left alone. There is no
+application encryption; protect the SSD, account, backups, and any terminal logs.
+
+Default storage limits (`TranscriptConfig` for embedded callers):
+
+| Control | Limit |
+| --- | --- |
+| Segment size | 10 MiB |
+| Total matching segment size | 100 MiB |
+| Retention age | 30 days |
+| Queued records | 256 |
+| One encoded record | 64 KiB, including JSON metadata/newline |
+
+Rotation keeps records whole. Age/total-size pruning runs on startup and writes;
+segments are also rescanned on rotation. Retention can remove older portions of a
+conversation; this is not an archival database. Oversized records and submissions
+to a full queue are rejected, counted, and reflected in health. Records are
+best-effort writes, without fsync or a power-loss durability promise. A partial
+filesystem write followed by failure can leave a truncated last JSONL line.
+
+Routine conversations retain **no PCM**. `task test-audio` records only in memory;
+explicit calibration/echo diagnostic commands have their own artifact policies.
+Changing transcript settings neither starts PCM recording nor changes those tools.
+
+## Transcript interpretation
+
+Each record carries `schema_version`, `run_id`, `session_id`, `turn_id`, monotonic
+`sequence` within the run, and UTC `timestamp_utc`. Lifecycle records have no actor;
+text records use `actor: user | agent` and `event: text_delta`. Concatenate deltas
+in sequence within their identities, rather than sorting by wall-clock timestamp.
+Input text is tagged `input_transcription`; assistant text is tagged
+`generated_not_heard`. The latter never proves which words reached the speaker.
+
+`turn_end` records distinguish `completed`, `interrupted`, and `unfinished`.
+A disconnect ends an open turn as unfinished before ending the session; reconnect
+opens a new session identity without claiming conversation resumption. Interruption
+is terminal and cannot subsequently become completion. A completion carried in an
+interrupted provider message is ignored; new input can open a new turn. Late output
+following an interruption is ignored until new input. Sequence gaps and rejected/
+dropped counters mean persistence was incomplete, not that omitted text never
+existed. These files are not fed back into the model.
+
+## Health and recovery
+
+`[Health]` log messages contain structured JSON approximately every 30 seconds and
+once after core cleanup and transcript flush. `final: true` identifies the latter.
+Snapshots include:
+
+- Connection state and lifetime session/reconnect/failure counters.
+- Capture publications, delivery, queue high-water/drop counts, age, staleness, and
+  inactive/stalled stream state. Drops are counted at publication even if no later
+  chunk is delivered. Stale delivery means over 120 ms; capture stall means over
+  one second without capture, or an unexpectedly inactive stream.
+- Playback queue duration, overflow bytes/incidents, confirmed mid-turn starvation,
+  native callback status flags, and stream ownership/activity.
+- Transcript queue/write/rejection/flush status and console loss/failure status.
+- Cleanup failure counters and sanitized fault categories.
+
+Expected silence, initial prebuffering, completed-turn padding, closed capture
+between sessions, and PortAudio output priming are not faults. Starvation is only
+confirmed when more model audio arrives after a pending mid-turn gap, avoiding a
+false underrun at normal completion. Counters last for the process lifetime;
+transient runtime/audio fault indicators recover after 60 seconds without another
+incident. A persistent writer failure, console failure/loss, or currently stale/
+stalled capture keeps the combined snapshot degraded. Health is operational
+instrumentation, not an acoustic quality verdict or proof of prompt audible barge-in.
+
+Persistence and console producers never wait for filesystem/terminal I/O. A full or
+failed sink is visible in snapshots while voice interaction continues. If the
+terminal itself is blocked, no terminal report can be guaranteed observable;
+restoring it may reveal queued reports, and shutdown failure is also reflected in
+the process exit status.
+
+## Issue #38: playback prebuffer
+
+`--playback-prebuffer-ms` is an integer duration with a default of **800 ms**.
+`--playback-prebuffer-ms 0` disables waiting for the playback threshold; there is
+no additional environment variable. Startup logs the selected policy. Negative,
+noninteger, or over-capacity values produce a configuration error before audio
+hardware initialization, hardware preflight, or provider access.
+
+This is **model-output** buffering, not `--gate-preroll-ms`, which retains
+**captured input** so Gemini can hear speech preceding gate confirmation. The
+gate's calibrated -26 dBFS / 600 ms window / 280 ms active / 800 ms captured
+pre-roll remains unchanged. Matching 800 ms defaults do not couple these controls.
+
+The existing playback ring holds the audio; there is no second queue or timer.
+The duration rounds **up** to complete PCM frames in the actual hardware playback
+buffer format, after model-audio resampling and before stereo duplication. The
+rounded byte threshold must fit the existing **50,000,000-byte** capacity. At the
+normal mono 16 kHz PCM16 format, 800 ms is 12,800 frames / 25,600 bytes.
+The existing discard-oldest overflow policy is unchanged; deliberate pacing and
+backpressure remain issue #41.
+
+Playback waits for the threshold initially and again after confirmed mid-turn
+starvation. More audio arriving after a pending mid-turn gap confirms starvation
+and increments the existing underrun counter once; the subsequent restart wait
+does not create extra underruns. Turn completion releases a shorter buffered
+reply immediately, and session/shutdown draining also releases such audio.
+Interruption or local barge-in clears waiting PCM immediately, resets the next
+burst's prebuffer state, and does not wait for the threshold or a timeout.
+
+Prebuffer silence, normal completed-turn padding, and idle callbacks are not
+physical model playback or new health faults. Only model PCM actually handed to
+PortAudio advances playback activity, its existing acoustic tail, and AEC warm-up.
+Clearing a queue does not erase the tail of PCM already emitted; queued-but-unheard
+audio does not create or extend that tail. Queue duration can therefore be nonzero
+while playback is intentionally silent.
+
+Hardware-free verification (2026-10-19) exercised the real HAL, resampler, ring,
+and duplex callbacks with only PortAudio creation replaced: a 40 ms queued
+fragment emitted silence with capture marked inactive; completion released it on
+the next callback. Clearing buffered audio and restarting capture did not replay
+old PCM. A resumed mid-turn gap incremented starvation exactly once and buffered
+again; short completion released that restart. Both owned streams closed exactly
+once. CLI probes rejected negative, fractional, and over-capacity durations with
+exit status 2. These checks establish state/ordering behavior, not audible quality.
+
+A larger threshold adds initial/restart latency in exchange for a larger reserve
+against uneven delivery. Zero minimizes that added latency but provides no such
+reserve. Actual recording/playback or network conversations require explicit
+immediate operator approval.
+
+### Supervised comparison (2026-10-19)
+
+After explicit approval, `task check` passed (Ruff, strict Pyright, **305 pytest
+tests**, and the real 3-second recording/tone smoke). The operator compared 0 ms
+and 800 ms on the XVF3800 with `gemini-3.8-live` / `google-genai` 2.18.0, using the
+unchanged speech gate. A throwaway probe wrapped the real runtime and measured
+HAL enqueue entry to the first output callback containing that reply's PCM.
+It retained no conversation PCM and enabled no transcript files.
+
+| Reply | 0 ms policy: enqueue to first callback | 800 ms policy: enqueue to first callback |
+| --- | ---: | ---: |
+| Initial short color reply | 15.9 ms | 371.4 ms |
+| Story start | 34.6 ms | 207.7 ms |
+| Reply after interruption | 73.4 ms | 148.9 ms |
+| Short reply after reconnect | 31.5 ms | 134.7 ms |
+
+These are four individual observations per policy, not controlled repeated
+measurements: generated replies differed. Timing includes resampling, threshold
+accumulation, and callback scheduling; it excludes the wait before model PCM
+reaches the HAL and does not measure DAC/acoustic latency. An 800 ms audio reserve
+does not necessarily impose 800 ms wall-clock delay when generation is faster
+than playback. This trial establishes **no measured jitter improvement**.
+
+The operator reported clean short/long replies and genuine barge-in at 0 ms, and
+a clean reply without stale audio after an induced normal receive completion
+exercised real session cleanup/reconnect. At 800 ms the short reply and story
+start were fine, but the operator reported roughly **15 seconds before hearing
+the answer after “Stop, noem twee kleuren.”** The eventual reply's HAL-to-callback
+delay was only 148.9 ms; the longer delay preceded that boundary. Existing logs
+do not isolate input-turn detection versus provider response timing. This is an
+unresolved observed limit, **not a clean barge-in latency acceptance** or proof
+that the prebuffer caused the delay.
+
+Later the 800 ms session encountered `ConnectionClosedError`, 548 dropped capture
+chunks, and a maximum delivered capture age of about 316 ms. It reconnected
+automatically; the operator confirmed a clean new reply with no old audio.
+Transient health recovered. Both runs ended with zero playback underruns,
+overflows, native callback status incidents, or cleanup failures; both capture
+and playback streams closed, both processes exited 0, and final health was
+healthy. The 0 ms run had no capture drops or session failures. The 800 ms
+connection/capture incident and response delay remain recorded risks; this small
+trial does not establish durable smoothness or fix issue #36.
+
+### Delay follow-up (2026-10-19)
+
+A second approved 800 ms session tried to reproduce the long post-interruption
+wait. A throwaway text-only probe timed capture, gate, send, provider-event, and
+playback boundaries. No PCM was retained, and the probe and logs were deleted.
+None of the trials reproduced the wait:
+
+| Interruption timing | Operator | Speech end → reply output (probe) |
+| --- | --- | ---: |
+| Just after a story ended | under 2 s | ~1.3 s |
+| During the story's last sentence (gate opened) | under 2 s | ~1.1 s |
+| Overlapping the final word of “Tel tot dertig” | under 2 s | ~1.0 s |
+
+Findings for the next investigation:
+
+- Gemini sent `generation_complete` seconds before the end of local playback, but
+  `turn_complete` arrived at about the moment local playback ended. Speech during
+  playback therefore reaches a provider turn that is still open and is treated as
+  an interruption.
+- While playback is active and the gate is closed, the sender transmits silence
+  in place of captured audio. In the overlap trial the gate never opened, so the
+  start of the phrase was lost: Gemini transcribed only “twee kleuren”. It still
+  replied promptly. The original slow case had the same pattern (a
+  provider-initiated interruption with no gate confirmation), so this is the
+  leading suspect if the wait recurs.
+
+If it recurs, note when speech started relative to the end of playback.
+
+## Ownership and shutdown
+
+- `__main__` owns final audio shutdown, health reporting, transcript persistence,
+  console output, and the SIGINT/SIGTERM handlers.
+- Each Gemini connection owns its sender/receiver tasks and capture interval,
+  session context, and both async and synchronous SDK client handles. Both client
+  handles are closed: SDK `Client.close()` does not close `Client.aio`.
+- Capture owns the shared full-duplex stream when input/output devices match.
+  Reconnect drains playback while callbacks remain active, closes streams, discards
+  session-local playback, and starts fresh capture. It retains #33's callback-bound
+  bridge and fail-closed teardown contract.
+- Cleanup attempts independent stages after a failure. An original runtime failure
+  remains primary, with cleanup failures chained. Unsafe stream stop/close is not
+  retried; PortAudio termination is withheld when callback quiescence is uncertain.
+
+SIGINT and SIGTERM request the same coordinated stop, including while connecting
+or in reconnect backoff. Task cancellation waits at most two seconds. Native
+cleanup waits at most two seconds (playback drain has a three-second allowance),
+async session/client cleanup stages at most four seconds, and final audio cleanup
+has a seven-second outer allowance. Transcript and console closing each wait at
+most two seconds. These are per-stage bounds, not one global shutdown deadline.
+Repeated audio shutdown awaits the same cleanup result rather than closing again.
+
+Native/terminal/filesystem calls run on daemon threads, not the default asyncio
+executor. Python cannot safely kill a blocked native call: a timed-out thread may
+remain until process exit. A timed-out stream close forbids another audio close or
+reuse racing that thread; session/client cleanup still proceeds. This is a fail-
+closed process-restart condition, not a claim that a wedged driver was repaired.
+
+Expected operator shutdown exits 0. Startup failures, unsafe audio teardown, other
+fatal runtime failures, and failed final sink flush/close exit nonzero. Provider
+session errors and GoAway retain Jaapje's existing reconnect behavior with a
+2-second backoff; there is no new retry budget, supervisor policy, or session
+resumption implementation. Persistence failure does not stop an active voice
+session but is reported at shutdown as a failed persistence/flush result.
+
+## Prototype inspiration and deliberate omissions
+
+The sibling checkout was a source of operational contracts, not copied source.
+The new modules are implemented independently around Jaapje's existing callers.
+
+| Prototype idea | Jaapje implementation/decision |
+| --- | --- |
+| Structured health and lifetime counters | `health.py` plus observations at `AudioHAL`'s existing capture/playback seams; `JaapjeAgent.health_snapshot()` combines sinks and audio. |
+| Bounded asynchronous transcript persistence | `transcript.py`: a private directory-fd-based JSONL writer and a separate session/turn event ledger; opt-in instead of the prototype's default-on policy. |
+| Cleanup ownership and primary-error preservation | `lifecycle.py` bounded operations; per-session orchestration remains in `agent.py`; final ownership remains in `__main__.py`. |
+| Nonblocking console and output-last shutdown | `console.py` bounded daemon writer handles both logging and interactive output; final console close follows core cleanup. |
+| Prototype application and GoAway exit | Omitted. No second runtime, no `app.py` replacement, no exit-on-GoAway adoption. |
+| Release qualification framework and broader decoder diagnostics | Omitted. No wholesale release gates, unknown-payload logging, resumption, or acoustic qualification claim. |
+
+Personality, tool registry/declarations, provider packages, hardware preflight,
+calibration, USB capture-health tooling, and AEC/gate constants remain unchanged.
+Wake-word wiring, memory, NRC voice integration, and audible barge-in tuning (#36)
+are outside this change.
+
+## Verification — 2026-10-17
+
+`task check` passed: Ruff, strict Pyright, **228 pytest tests**, and the real-device
+AudioHAL smoke. The latter recorded 96,256 bytes in 3.02 seconds and completed tone
+playback. One pre-existing Google SDK `_UnionGenericAlias` deprecation warning was
+reported. Standard ALSA/JACK enumeration warnings did not prevent audio operation.
+`uv run python -m jaapje --help` exposed the opt-in/disable controls.
+
+Fault regressions exercise publication-time capture drops, stale/inactive capture,
+callback faults, expected padding/prebuffering, starvation confirmation, independent
+cleanup failures, original-exception preservation, real-process SIGINT/SIGTERM,
+blocked/full/failing sinks, continued microphone delivery under blocked persistence,
+secure storage, rotation/retention, turn interruption, and reconnect identities.
+The hardware-free runtime integration drives actual `AudioHAL`, agent event/tool
+handling and transcript persistence with simulated PortAudio/provider endpoints.
+
+The user explicitly approved recording/playback and temporary text persistence,
+then separately gave a go-ahead immediately before live checks. Supervised Gemini
+run: shared XVF3800 input/output, user-reported distance **50 cm**, firmware 2.0.9,
+pinned host preflight passed, unchanged gate **-26 dBFS / 600 ms / 280 ms / 800 ms**.
+Speaker gain/room noise were not measured in this run.
+
+- Before reconnect: **2/2 ordinary requests** heard and answered cleanly; user let
+  both replies finish without speaking and reported both OK.
+- One real `get_time` tool invocation completed.
+- A throwaway runner ended receive once, exercising normal session cleanup and a
+  new Gemini connection; it did not simulate a provider-issued GoAway. After
+  reconnect, **1/1 ordinary request** was heard and answered cleanly.
+- **1 genuine barge-in attempt**: the new request was understood, but the user
+  reported that old speech continued. The logged gate opening (320 ms) and
+  interruption event are not an audible-interruption pass. This reproduces the
+  separately tracked #36 limitation; it was not tuned or hidden here.
+- SIGTERM shut down normally, exit **0**, approximately 0.11 seconds from receive
+  exit to final health output. Both streams reported closed; final health healthy;
+  no capture drops, playback underruns/overflows, callback status faults, sink
+  rejections/failures, or cleanup failures. Maximum capture delivery age was about
+  69.4 ms. There were two sessions and one reconnect.
+- Private persisted output: **74 ordered records**, two session starts/ends, five
+  distinct turns (**4 completed, 1 interrupted**), tagged input/generated sources;
+  directory `0700`, file `0600`, one 22,826-byte JSONL segment, no PCM files. All
+  74 accepted records were written and the writer reported closed. Unfinished-turn
+  behavior was verified by deterministic tests, not claimed from this completed
+  live sample.
+- Temporary SSD transcript directory and throwaway runner were deleted after
+  metadata/state inspection; conversation contents were omitted from tool logs.
+
+This is a short functional smoke, not production/acoustic qualification. Issue #34
+was closed at the maintainer's request: the remaining audible barge-in overlap is
+tracked separately in #36 and is not a blocker for #34. Closure does not mean the
+audible-interruption criterion passed.
+
+## Issue #36: capture/gate duration correction
+
+The production capture default is now **640 samples at 16 kHz = 40 ms** per
+callback. Previously it was 1,024 samples = 64 ms, although the sender passed each
+callback directly to a gate that counted it as 40 ms. Seven sustained active
+chunks therefore contained 448 ms while reporting 280 ms. Historical gate logs
+from that configuration understate PCM duration; they never measured acoustic
+stopping latency.
+
+The correction uses compatible capture sizing, not a new reframing buffer or
+threshold tuning. ASR remains XVF3800 channel 1, PCM16 at 16 kHz; stereo playback
+still supplies the left-channel hardware AEC reference. The bounded eight-chunk
+capture bridge and session ownership/cleanup paths are unchanged. Its maximum
+retained PCM duration is now 320 ms rather than 512 ms. The gate's unchanged
+defaults now correspond to actual audio:
+
+| Gate quantity | Frames | PCM duration |
+| --- | ---: | ---: |
+| One input frame | 1 | 40 ms |
+| Minimum active audio | 7 | 280 ms |
+| Sliding window | 15 | 600 ms |
+| Maximum retained pre-roll | 20 | 800 ms |
+
+Gate-enabled capture rejects incompatible sample rate, channel count, sample
+width, or configured buffer duration before opening the microphone. The gate also
+rejects unexpectedly sized callback PCM rather than silently miscounting it.
+`--no-barge-in-gate` retains the unfiltered capture path.
+
+The deterministic regression in `tests/test_audio.py` crosses the actual duplex
+callback, channel extraction, bounded bridge, `receive_capture()`, sender, and gate,
+with production audio/gate configuration. It checks sustained activity, both sides
+of the sliding-window boundary, complete ordered pre-roll (including the 800 ms
+bound), and no duplicate speech after opening. A restart regression verifies that
+pending activity/pre-roll cannot leak across sessions and ordinary speech still
+flows after the acoustic tail expires.
+
+Hardware-free verification of the duration correction: Ruff and strict Pyright
+passed, and the full pytest suite passed with the #33/#34 lifecycle regressions.
+One existing Google SDK deprecation warning remains. A runtime smoke drove the
+real HAL/sender/gate through simulated PortAudio: 640 samples/frame, gate opening
+after 280 ms of sustained active PCM, and 280 ms of ordered released speech.
+
+### Local yield on gate confirmation
+
+Opening the gate now clears queued playback in `_audio_sender()` **before** the
+first network send of pre-roll, instead of waiting for Gemini's `Interrupted`.
+Model audio that arrives afterwards for the same provider turn is discarded until
+that turn's terminal event (`Interrupted` or `TurnComplete`). If the provider turn
+had already completed and only queued audio remained, nothing is suppressed; the
+next reply plays normally. Turn state resets when capture starts, so it cannot leak
+across reconnects. The thresholds are unchanged.
+
+`tests/test_audio.py::test_local_barge_in_yields_before_network_and_preserves_next_reply`
+drives the real duplex callback, sender, gate, and receiver. In-flight old audio,
+already-completed turns, and reconnects are each covered, with blocked pre-roll
+sending. It checks for silence on the next callback, ordered pre-roll, and playback
+of the following reply.
+
+### Supervised trials — 2026-10-18
+
+Setup: shared XVF3800 input/output, speaking distance 50 cm, speaker gain
+unchanged, XVF3800 PCM mixer 100% / 0 dB, firmware 2.0.9, pinned host preflight
+passed, gate -26 dBFS / 600 ms / 280 ms / 800 ms, 640-sample capture. A temporary
+in-memory probe recorded numeric milestones only (no PCM or text files).
+
+| Attempt | Build | User verdict | Gate → queue clear | Gate → `Interrupted` | Gate → silent callback |
+| --- | --- | --- | ---: | ---: | ---: |
+| 1 | Duration fix only | Talked over instruction; answered colours | 375.8 ms | 375.3 ms | 398 ms |
+| 2 | + local yield | Still talked over instruction | <1 ms | 322 ms | 38 ms |
+
+In attempt 1, the gate reported 600 ms of PCM and 23.9 s of story audio was
+queued at clearing. In attempt 2, the gate reported 280 ms and 14.1 s was queued.
+PortAudio estimated a further ~40 ms from callback to DAC; that is a scheduling
+estimate, not an acoustic measurement.
+
+Attempt 2 was also recorded on a phone. Its audio was aligned with the probe's
+per-callback speaker output by envelope correlation (r = 0.97, 10 ms resolution).
+That alignment maps each callback to the moment *its audio was heard*: callback
+time + output latency. Probe events placed on the phone timeline therefore carry
+the device output latency, which is not measured separately. User speech was
+identified as phone energy exceeding the speaker prediction
+(phone ≈ speaker − 4.3 dB; 90th-percentile prediction error 6.8 dB):
+
+| Milestone | Phone time | From speech onset |
+| --- | ---: | ---: |
+| User says “Stop” (acoustic onset, phone) | 44.20 s | 0 |
+| “Stop” loud in ASR channel (+ input **and** output latency) | ~44.52–44.64 s | ~0.32–0.44 s |
+| “Stop” rejected (5 frames ≥ -26 dBFS = 200 ms < 280 ms) | — | — |
+| “noem twee kleuren” loud in ASR (same shift) | ~45.20 s | ~1.0 s |
+| Gate confirms (callback time + output latency) | 45.45 s | 1.25 s |
+| Speaker audibly silent (acoustic, phone) | 45.48 s | **~1.28 s** |
+
+The end-to-end figure is acoustic at both ends: onset and silence are both phone
+observations. The intermediate rows are not wall-clock times: each carries the
+device round trip, which the loopback test below puts at about 140 ms.
+
+#### Device latency by loopback (2026-10-19)
+
+A throwaway probe played a windowed chirp, six repeats per configuration, on a
+full-duplex callback stream shaped like `AudioHAL`'s (PCM16, 2 ch, 16 kHz,
+640-frame buffers). It located each chirp in the capture by cross-correlation.
+Output and input of one callback share the device sample clock, so each loop
+delay is sample-exact. The XVF3800's right capture channel was temporarily
+re-routed to internal taps (`AUDIO_MGR_OP_R`, baseline `7 3`), restored
+afterwards, and verified by the normal preflight. No audio was persisted.
+
+| Loop (capture channel 1) | Delay | Spread (6 repeats) |
+| --- | ---: | ---: |
+| Far-end raw tap (host + USB only; no acoustics) | 82.8 ms | 0.5 ms |
+| AEC reference tap (far end + gain + `AUDIO_MGR_SYS_DELAY` 12) | 83.5 ms | 0.5 ms |
+| Raw mic 0 (adds DAC, speaker, air, mic ADC) | 85.8 ms | 0.5 ms |
+| **ASR channel (production; adds beamformer/AEC/NS)** | **140.4 ms** | 8.4 ms |
+
+PortAudio reported 40 ms input and 40 ms output stream latency (ALSA buffering at
+the 640-frame/40 ms period). That accounts for 80 of the 82.8 ms electronic loop.
+The device taps give the remaining components directly:
+
+| Direction | Components | Total |
+| --- | --- | ---: |
+| **Output** (playback cleared → sound stops) | host buffer 40 ms (PortAudio-reported) + USB/DAC/speaker/air ≈ 3 ms | **≈ 43 ms** |
+| **Input** (user speaks → ASR frame reaches the gate) | mic ADC ≈ 0–3 ms + XVF3800 ASR processing ≈ 55 ms + USB + host buffer 40 ms (PortAudio-reported) | **≈ 97 ms** |
+
+Only the 40/40 host split relies on PortAudio's report. Every other figure, and
+the 140 ms round-trip total, is measured. The channel-0 conference output was not
+usable for timing: its correlation peaks varied by up to 0.8 s between repeats.
+
+Consequences for the 1.28 s overlap:
+
+- About 0.10 s is input latency before the gate can see speech at all.
+- About 0.04 s is output latency after the playback queue is cleared.
+- About 1.1 s is the gate's duration rule: the short “Stop” was rejected, and the
+  gate opened only on the following phrase.
+
+The phone-based ~0.3 s round-trip estimate was an overestimate; it compared
+loudness peaks, not onsets.
+
+The remaining overlap therefore comes mainly from detection: the duration rule
+rejects a short interjection. “Stop” peaked
+at -10.5 dBFS in the ASR channel. Speaker-only ASR
+residual in the same session peaked at -25.1 dBFS (p99 -28.2) over 308 frames
+(~12 s), with no frame at or above -22 dBFS. Lowering `--gate-min-active-ms` to
+200 or 240 ms would also open on the repository's recorded 400 ms false-resume
+burst.
+
+**Decision (maintainer, 2026-10-18): keep the current gate.** One candidate was a
+second, high-confidence opening path: three consecutive frames at or above
+-20 dBFS. It would have opened about 0.8 s earlier in attempt 2 and still rejected
+the recorded false-resume burst. It was not adopted, because the evidence is a
+single trial with a one-frame margin and about 12 s of echo sampling. Any future
+gate change should first be profiled with longer `aec_probe.py
+gate-profile`/`gate-compare` echo and speech runs at the deployed volume.
+
+**Known limit:** with the current gate, a short spoken interjection is not
+confirmed. Jaapje yields once the interruption contains about 280 ms of sustained
+loud speech within 600 ms, about 1.3 s after onset in the measured trial.
+Audible acceptance (prompt yielding) was **not** achieved. The issue's repeated
+interruption/uninterrupted-reply acceptance trials were not run after this
+decision: two genuine interruptions were recorded, and no uninterrupted-reply
+trial was run on the final build.
+
+## Issue #37: live AEC convergence
+
+Static preflight checks the pinned host binary, firmware, and DSP configuration.
+It does **not** establish that the running echo filter has converged.
+`__main__._run_monitored_session()` owns one `AECConvergenceMonitor` for the voice
+runtime, outside Gemini's reconnect loop. A provider reconnect is not a hardware
+reset: cumulative emitted-audio accounting and the monitor survive it.
+
+Both model playback callbacks report `PlaybackRender.emitted_model_bytes` with the
+mono hardware playback format, after resampling and before any stereo duplication.
+Queued audio, padding, interrupted/overflow-discarded backlog, and general-purpose
+tone playback do not advance warm-up. This measures model PCM handed to PortAudio
+for rendering, not acoustic quality or word-level proof of audibility.
+
+The existing read-only policy is unchanged: no query before **five cumulative
+seconds** of emitted model audio, then one query per newly available whole emitted
+second, through **15 cumulative seconds**. Silence and short replies can leave the
+monitor pending indefinitely without failure; this is not a startup or wall-clock
+deadline. No pre-speech convergence requirement is imposed. Control reads run in a
+worker, retain the five-second command timeout and serialized command pacing, and
+never write/reset DSP settings.
+
+Health snapshots include `aec_convergence.state`: `not_started`, `monitoring`,
+`converged`, or `failed`, with `emitted_seconds` sampled at the state transition
+(`null` before monitoring starts). Success/failure also emits an immediate health
+snapshot, so a short run need not wait for periodic reporting. Success retires the
+monitor task without interrupting ordinary voice interaction. A failed hardware
+read or false convergence through the emitted-audio deadline sets the persistent
+failed health state and `aec_convergence_failure`, logs the existing remediation,
+clears playback, requests coordinated shutdown, and exits nonzero. It is not a
+Gemini fault and is never retried by the provider reconnect loop.
+
+The runtime gives normal session cleanup a bounded 25-second allowance before
+bounded task cancellation; independent final audio/sink cleanup still follows.
+The existing per-stage cleanup limits remain in force. Shutdown before warm-up
+leaves state `monitoring`, not `converged` and not a convergence failure. A
+successful chip convergence flag is not full acoustic qualification and does not
+change the known #36 short-interjection limit.
+
+### Verification — 2026-10-19
+
+`task check` passed: Ruff, strict Pyright (**0 errors/warnings**), **269 pytest
+tests**, and the real-device AudioHAL smoke (**96,000 bytes in 3.01 seconds**, tone
+playback completed). One existing Google SDK `_UnionGenericAlias` deprecation
+warning remains. ALSA/JACK enumeration warnings did not prevent audio operation.
+Separate explicit go-aheads preceded the audio check and live Gemini trial.
+
+The hardware-free runtime reproduction used actual entrypoint ownership and HAL
+callbacks: six rendered model seconds produced zero convergence queries before
+the fix, then exactly one query and `converged` health afterwards. Integrated
+regressions in `tests/test_convergence_runtime.py` exercise real agent decoding,
+HAL rendering, monitor, and host adapter with simulated device/provider endpoints:
+warm-up versus queue/padding/silence, continued voice interaction after success,
+pending monitor ownership across GoAway and fresh capture delivery, false results
+through 15 emitted seconds, malformed/failed/timed-out reads, independent cleanup
+failures, control-read isolation from capture, cancellation/races, and nonzero CLI
+exit. Playback regressions cover both output modes, 24-to-16 kHz resampling,
+partial padding, interrupted/overflow-discarded backlog, and non-model output.
+
+Supervised real-device trial, about **5.5 minutes**:
+
+- Shared XVF3800 input/output, firmware **2.0.9**, pinned host revision
+  `e4c2073e1470180746580a6ba5468c9bf45026e1`; static preflight passed.
+  Gate remained **-26 dBFS / 600 ms / 280 ms / 800 ms**, 40 ms capture.
+- Initial silence left convergence `monitoring`, with healthy capture and no
+  wall-time convergence failure. Actual model playback subsequently produced
+  `converged` at **5.040 cumulative emitted seconds**, with an immediate healthy
+  structured report while the rest of the reply remained queued.
+- The user reported **2/2 ordinary replies completed normally** before reconnect,
+  including a `get_time` invocation after convergence.
+- An in-memory throwaway receive wrapper ended receive once, exercising normal
+  session cleanup, the existing reconnect backoff, and fresh capture. This was
+  controlled receive completion, not a real provider-issued GoAway. Convergence
+  health retained the original **5.040-second** result. The user reported **1/1
+  normal audible answer** after reconnect.
+- SIGTERM stopped the process with exit **0**. Final health: `stopped`, `healthy`,
+  convergence `converged`, both streams closed, **2 sessions / 1 reconnect**.
+  No capture drops/gaps, playback underruns/overflows, callback-status faults,
+  sink loss/failure, or cleanup failures were reported. Maximum delivered capture
+  age was approximately **118.4 ms**. Receive exit to final health took about
+  **0.14 seconds**.
+- Transcript persistence stayed disabled; no PCM/transcript files or runner script
+  were created. Normal terminal output contained conversation text.
+
+Live failure/timeout injection and reconnect during incomplete warm-up were not
+performed on hardware; those paths are covered by deterministic integrated
+regressions. Distance, room noise, and speaker gain were not measured. This is a
+functional smoke, not acoustic qualification or a new #36 audible-barge-in trial.
+
+## Issue #39: listening cues
+
+Every listening interval is bracketed by two-note cues (-12 dBFS peak, 10 ms
+ramps per note, speaker/system gain unchanged):
+
+| Cue | Notes | When |
+| --- | --- | --- |
+| Opening (rising) | 660 Hz → 880 Hz, 100 ms each | After each successful Gemini connection, including reconnects, before any microphone audio is sent. |
+| Closing (falling) | 880 Hz → 660 Hz, 100 ms each | When that connection's listening ends for any reason: reconnect/GoAway, provider error, convergence failure, SIGINT/SIGTERM. |
+
+Startup instructions ask the user to speak after the rising tone and explain the
+falling one. The opening cue plays only after static XVF3800 preflight, a
+successful Live setup, and started capture; a failed setup or capture start plays
+neither cue. A connection that never reached listening (including a stop during
+the opening cue) plays no closing cue. The cues are not wake-word detection, a
+notification framework, or an AEC convergence claim: the #37 monitor still waits
+for emitted model audio.
+
+Order within `JaapjeAgent._connection()`:
+
+1. Gemini session entered (`connection: connected`), capture started.
+2. `AudioHAL.play_opening_cue()` arms the rising cue. Output callbacks render it
+   through the normal selected output: mono hardware PCM, duplicated to L/R in
+   duplex mode, so the left AEC reference carries it.
+3. Capture from callbacks while a cue is rendering is never published. The
+   callback after the one carrying the final cue sample is the handoff: it
+   discards its own input and everything still queued from startup.
+4. `connection: listening`, then the microphone sender and receiver start. The
+   first frame Gemini receives was captured after the handoff.
+5. On exit, cleanup stops the sender/receiver and drains queued model playback
+   (existing bound), then `AudioHAL.play_closing_cue()` plays the falling cue
+   while capture still owns the speaker, and only then stops capture.
+
+Cue completion proves PortAudio consumed the final cue buffer, not that sound
+left the speaker. Measured device loop latency is about 140 ms (#36 loopback).
+Capture for the next **250 ms** is therefore tagged playback-active, the same
+acoustic tail used for model playback. With the barge-in gate enabled, a short
+cue-echo burst stays below the gate's sustained-speech rule and is replaced by
+silence; speech that starts immediately and satisfies the rule releases the
+gate's captured pre-roll, so its beginning is not clipped. Speech in the tail
+that does **not** confirm before the tail ends loses those frames (at most
+250 ms). Gate calibration is unchanged. With `--no-barge-in-gate`, tail capture
+is forwarded.
+
+Cues bypass the model playback ring: they create no transcript text, prebuffer
+state, underrun, playback activity, or convergence warm-up. Audio health adds
+`opening_cues` and `closing_cues` (completed cues), `cue_capture_discarded`
+(cue-era plus cleared startup frames), and `cue_pending`. Intentional discards
+are not capture drops or delivery gaps, and pending-cue silence at the sender is
+not stale capture.
+
+The session owns each wait; `CUE_TIMEOUT_SECONDS` (2 s) bounds it. An opening
+cue timeout or failed output records `opening_cue_failure`, releases the
+session's resources through normal cleanup, and exits nonzero rather than
+reusing suspect audio. A closing cue failure records `closing_cue_failure` and
+cleanup continues; it is not a resource-release failure. Operator stop or
+cancellation ends an opening-cue wait immediately; a capture/output stream
+stopped by another path fails it. Cue state is reset on every exit, so no partial
+cue or captured audio crosses into the next connection. Fatal audio failures
+(capture start, opening cue, sender) request shutdown after cleanup, so the stop
+waiter cannot cancel cleanup and report them as an operator stop.
+
+A stop while the model is still speaking first drains queued playback (up to the
+existing drain bound) and then plays the falling cue; the cue does not cut off
+the reply. A second Ctrl+C requests the same stop and does not skip the cue.
+
+### Verification — 2026-10-19
+
+`task check` passed: Ruff, strict Pyright (**0 errors/warnings**), **319 pytest
+tests**, and the real-device AudioHAL smoke (**96,000 bytes in 3.01 s**, tone
+played). `tests/test_cues.py` drives real HAL callbacks, agent connection
+ownership, and the convergence monitor with simulated device/provider endpoints:
+
+- note direction of both cues;
+- exact L/R rendering of both cues in both output modes;
+- exact fresh post-cue PCM, with startup and cue-era capture discarded;
+- no gap/drop/underrun/warm-up accounting from cues;
+- tail gating of a cue-echo burst versus unclipped immediate speech;
+- rising → capture → falling on the old stream before it closes, per reconnect,
+  and falling on operator stop;
+- refusal before capture, cancellation, and a cross-thread stream stop;
+- a stalled opening cue (fatal, released, nonzero) and a silent closing cue
+  (fault only, released);
+- operator stop mid-opening-cue (no closing cue);
+- real-process SIGINT and SIGTERM through the entrypoint's signal handlers: the
+  falling cue is rendered before the stream closes, and the process exits 0.
+
+The stalled-output test first reproduced the stop race: with shutdown requested
+before cleanup, the failure was swallowed and the runtime returned normally.
+
+Supervised real-device trial after explicit go-ahead, about **1.5 minutes**:
+
+- Setup: shared XVF3800 input/output, firmware **2.0.9**, host revision
+  `e4c2073e1470180746580a6ba5468c9bf45026e1`, gate
+  **-26 dBFS / 600 / 280 / 800 ms**, `gemini-3.8-live`, transcripts disabled.
+- A throwaway in-memory wrapper ended receive once after 60 s to force a
+  reconnect. This was not a provider GoAway.
+- The user heard all four two-note cues with the intended direction: rising at
+  start, falling then rising at reconnect, and falling after SIGINT.
+- Each opening cue completed about **240 ms** after capture start. The closing
+  cue was logged about **200 ms** after receive ended. Each cue discarded **6**
+  frames.
+- The user asked "Hoe laat is het?" after the first rising cue and "Waar ligt
+  Riga?" after the second. Both answers were prompt, correct, and clear.
+- Gemini's input transcription read "What's it?" and "Daar ligt Riga." Those are
+  transcript inaccuracies, not misunderstood requests.
+- No user turn appeared without speech.
+- SIGINT exited **0**, with the falling cue before capture stopped. Final health:
+  `stopped`, `healthy`, **2 sessions / 1 reconnect**, `opening_cues` **2**,
+  `closing_cues` **2**, and no faults. It also reported zero capture
+  drops/delivery gaps, underruns, callback-status events, and cleanup failures.
+
+No audio or transcript files were written. Cue-timeout and output-failure paths
+were not injected on hardware; they are covered by the deterministic tests.
+Speech starting inside the 250 ms tail was not exercised on hardware. Distance,
+room noise, and speaker gain were not measured. This is a functional smoke, not
+acoustic qualification.

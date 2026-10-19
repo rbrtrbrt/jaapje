@@ -1,0 +1,79 @@
+# XVF3800 parameter baseline — captured 2026-08-05, firmware 2.0.9
+#
+# Produced by: tools/xvf3800/xvf_host --dump-params
+#
+# ⚠️ TRUNCATED. --dump-params aborts at SERIAL_NUMBER with
+#    "control_ret_t error 65, SERVICER_WRONG_COMMAND_ID" and stops there,
+#    so this is a fragment, not a full parameter dump. The complete list of
+#    commands this firmware exposes is in xvf3800-commands.txt; read
+#    individual parameters directly for anything not listed below.
+#
+# Captured BEFORE the spike #22 fix, so I2S_DAC_DSP_ENABLE is not shown here
+# and AEC_ASROUTGAIN 5.0 / PP_AGC* are leftovers from the abandoned
+# 2026-08-03 session rather than factory values. See xvf3800-notes.md.
+
+Device (USB)::device_init() -- Found device VID: 10374 PID: 26 interface: 3
+SHF_BYPASS 0
+AEC_NUM_MICS 4
+AEC_NUM_FARENDS 1
+AEC_MIC_ARRAY_TYPE 2
+AEC_MIC_ARRAY_GEO 0.0333 -0.0333 0 0.0333 0.0333 0 -0.0333 0.0333 0 -0.0333 -0.0333 0
+AEC_AZIMUTH_VALUES 4.92537 (282.20 deg) 2.17781 (124.78 deg) 2.00153 (114.68 deg) 2.00153 (114.68 deg)
+AEC_CURRENT_IDLE_TIME 577490
+AEC_MIN_IDLE_TIME 362833
+AEC_SPENERGY_VALUES 0.0000000 0.0000000 0.0000000 0.0000000
+AEC_FIXEDBEAMSAZIMUTH_VALUES 0.00000 (0.00 deg) 0.00000 (0.00 deg)
+AEC_FIXEDBEAMSELEVATION_VALUES 0.00000 (0.00 deg) 0.00000 (0.00 deg)
+AEC_FIXEDBEAMSGATING 0
+AEC_AECPATHCHANGE 0
+AEC_HPFONOFF 2
+AEC_AECSILENCELEVEL 0.0000000 0.0000010
+AEC_AECCONVERGED 0
+AEC_AECEMPHASISONOFF 1
+AEC_FAR_EXTGAIN 0.0000000
+AEC_PCD_COUPLINGI -1.0000000
+AEC_PCD_MINTHR 0.0050000
+AEC_PCD_MAXTHR 0.1000000
+AEC_RT60 0.0000000
+AEC_ASROUTONOFF 1
+AEC_ASROUTGAIN 5.0000000
+AEC_FIXEDBEAMSONOFF 0
+AEC_FIXEDBEAMNOISETHR 0.4000000 0.4000000
+VERSION 2 0 9
+BLD_MSG ua-io16-sqr
+BLD_HOST NA
+BLD_REPO_HASH 498972e41d3466e488edbba206b1b93b19fe93a6
+BLD_MODIFIED TRUE
+BOOT_STATUS JoF
+USB_BIT_DEPTH 16 16
+Read command SERIAL_NUMBER returned control_ret_t error 65, SERVICER_WRONG_COMMAND_ID
+
+# ---------------------------------------------------------------------------
+# Addendum: parameters --dump-params never reached
+# ---------------------------------------------------------------------------
+# Read individually with `xvf_host <COMMAND>` on 2026-08-05, BEFORE the fix.
+# These are the values the spike #22 §0 "Before" column refers to; the dump
+# above aborts before any of them, so without this block the before-state
+# would be unrecorded.
+#
+# AUDIO_MGR_OP_L                  MUX_USER_CHOSEN_CHANNELS[8] 0
+# AUDIO_MGR_OP_R                  MUX_AEC_RESIDUALS[7] 3
+# AUDIO_MGR_SYS_DELAY             12
+# AUDIO_MGR_REF_GAIN              8
+# AUDIO_MGR_MIC_GAIN              90
+# AUDIO_MGR_FAR_END_DSP_ENABLE    1
+# I2S_DAC_DSP_ENABLE              1     <-- THE BUG. Starves the AEC of its
+#                                             reference. Fixed to 0.
+# I2S_INACTIVE                    0
+# PLL_LOCK_STATUS                 0
+# PP_ECHOONOFF                    1
+# PP_DTSENSITIVE                  0
+# PP_AGCONOFF                     1
+# PP_AGCMAXGAIN                   10    (Seeed default 64.0 — 2026-08-03 leftover)
+# PP_AGCGAIN                      10    (Seeed default 2.0  — 2026-08-03 leftover)
+# PP_FMIN_SPEINDEX                1300
+# AEC_ASROUTGAIN                  5     (Seeed default 1.0  — 2026-08-03 leftover)
+# AEC_ASROUTONOFF                 1
+# AUDIO_MGR_SELECTED_CHANNELS     3 3
+# AUDIO_MGR_OP_PACKED             0 0
+# AUDIO_MGR_OP_UPSAMPLE           0 0

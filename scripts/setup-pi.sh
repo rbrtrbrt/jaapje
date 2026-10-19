@@ -3,14 +3,16 @@
 # setup-pi.sh — Idempotent setup script for Jaapje on Raspberry Pi
 # ---------------------------------------------------------------------------
 # Does the following (each step skips if already done):
-#   1. Format and mount the 128GB SSD (/dev/sda → ext4 → /mnt/ssd)
-#   2. Flash XVF3800 firmware if mic capture is broken
-#   3. Set and persist XVF3800 ALSA PCM volumes (speaker amp output)
-#   4. Install system packages (portaudio19-dev, python3-dev, libasound2-dev, dfu-util)
-#   5. Install uv (Python package manager)
-#   6. Create .env from .env.example (prompts for GEMINI_API_KEY if missing)
-#   7. Install Python dependencies via uv sync
-#   8. Test audio devices (Respeaker mic array + speaker)
+#   1.  Format and mount the 128GB SSD (/dev/sda → ext4 → /mnt/ssd)
+#   2.  Flash XVF3800 firmware if mic capture is broken, then set and persist
+#       its ALSA PCM volumes (speaker amp output)
+#   2b. Install the XVF3800 control plane (udev rule + xvf_host) and apply the
+#       AEC configuration — must follow 2, since a re-flash resets it
+#   3.  Install system packages (portaudio19-dev, python3-dev, libasound2-dev, dfu-util)
+#   4.  Install uv (Python package manager)
+#   5.  Create .env from .env.example (prompts for GEMINI_API_KEY if missing)
+#   6.  Install Python dependencies via uv sync
+#   7.  Test audio devices (Respeaker mic array + speaker)
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -24,6 +26,21 @@ log()  { echo -e "\033[1;36m${TIMESTAMP}\033[0m $*"; }
 ok()   { echo -e "\033[1;32m${TIMESTAMP}\033[0m ✓ $*"; }
 warn() { echo -e "\033[1;33m${TIMESTAMP}\033[0m ⚠ $*"; }
 die()  { echo -e "\033[1;31m${TIMESTAMP}\033[0m ✗ $*"; exit 1; }
+
+# The ALSA card index is not stable across a USB re-plug (observed moving
+# 2 -> 1 on this board), so every step below resolves it by name instead of
+# hardcoding a number. Echoes empty if the device isn't currently enumerated.
+find_xvf3800_card() {
+    arecord -l 2>/dev/null | sed -n 's/^card \([0-9]*\): .*XVF3800.*/\1/p' | head -1
+}
+
+# True (and sets XVF3800_CARD) only if the XVF3800 is currently enumerated.
+# Re-resolves on every call rather than caching, since the index isn't
+# stable across a re-plug or a DFU re-flash.
+xvf3800_enumerated() {
+    XVF3800_CARD="$(find_xvf3800_card)"
+    [ -n "${XVF3800_CARD}" ]
+}
 
 # ---------------------------------------------------------------------------
 # Check that we can sudo
@@ -86,7 +103,7 @@ XVF3800_FW_FILE="/tmp/xvf3800_firmware.bin"
 XVF3800_VIDPID="2886:001a"
 
 # Check if firmware already flashed (mic captures audio)
-if arecord -D hw:2,0 -f S16_LE -r 16000 -c 2 -d 1 /tmp/_mic_test.wav 2>/dev/null; then
+if xvf3800_enumerated && arecord -D "hw:${XVF3800_CARD},0" -f S16_LE -r 16000 -c 2 -d 1 /tmp/_mic_test.wav 2>/dev/null; then
     ok "Respeaker mic already captures audio — firmware OK"
 else
     log "Respeaker mic not capturing — checking DFU device..."
@@ -108,8 +125,10 @@ else
         ok "Firmware flashed — waiting for device to restart..."
         sleep 3
 
-        # Verify capture works after flash
-        if arecord -D hw:2,0 -f S16_LE -r 16000 -c 2 -d 2 /tmp/_mic_test.wav 2>/dev/null; then
+        # Verify capture works after flash. Re-resolve the card number — a
+        # fresh enumeration after DFU may not land on the same index.
+        if xvf3800_enumerated \
+                && arecord -D "hw:${XVF3800_CARD},0" -f S16_LE -r 16000 -c 2 -d 2 /tmp/_mic_test.wav 2>/dev/null; then
             ok "Respeaker mic now captures audio"
         else
             warn "Mic still not capturing after flash — may need power cycle or different firmware"
@@ -123,7 +142,9 @@ fi
 
 # Seeed documents low Linux speaker output as an ALSA mixer issue.
 # PCM,1 is the mono speaker output; PCM,0 is stereo/headphone. Max both.
-if amixer -c 2 sset PCM,0 60,60 >/dev/null 2>&1 && amixer -c 2 sset PCM,1 60 >/dev/null 2>&1; then
+if xvf3800_enumerated \
+        && amixer -c "${XVF3800_CARD}" sset PCM,0 60,60 >/dev/null 2>&1 \
+        && amixer -c "${XVF3800_CARD}" sset PCM,1 60 >/dev/null 2>&1; then
     ok "Respeaker PCM playback volumes set to 100%"
     sudo alsactl store >/dev/null 2>&1 || warn "Could not persist ALSA mixer levels"
 else
@@ -133,6 +154,100 @@ fi
 rm -f /tmp/_mic_test.wav
 
 ok "=== XVF3800 firmware complete ==="
+
+# ---------------------------------------------------------------------------
+# 2b. XVF3800 DSP control plane + AEC configuration
+# ---------------------------------------------------------------------------
+log "=== Step 2b: XVF3800 AEC configuration ==="
+
+XVF3800_TOOLS="${REPO_DIR}/tools/xvf3800"
+XVF3800_REPO="https://github.com/respeaker/reSpeaker_XVF3800_USB_4MIC_ARRAY.git"
+XVF3800_AEC_CONFIG="${REPO_DIR}/configs/xvf3800-aec.txt"
+
+# Unprivileged access to the USB control interface. Without this the node is
+# root-only, so neither this script's config step nor any apply-on-boot unit
+# can reach the DSP. The user must be in 'plugdev'.
+if [ ! -f /etc/udev/rules.d/99-xvf3800.rules ]; then
+    log "Installing udev rule for XVF3800 control access..."
+    sudo cp "${REPO_DIR}/scripts/99-xvf3800.rules" /etc/udev/rules.d/ \
+        && sudo udevadm control --reload-rules \
+        && sudo udevadm trigger \
+        && ok "udev rule installed" \
+        || warn "Could not install udev rule — xvf_host will need sudo"
+fi
+
+# xvf_host is a vendor binary; fetched rather than committed.
+if [ ! -x "${XVF3800_TOOLS}/xvf_host" ]; then
+    log "Fetching xvf_host control utility..."
+    _xvf_tmp="$(mktemp -d)"
+    if git clone --depth 1 "${XVF3800_REPO}" "${_xvf_tmp}/repo" >/dev/null 2>&1; then
+        mkdir -p "${XVF3800_TOOLS}"
+        cp "${_xvf_tmp}"/repo/host_control/rpi_64bit/* "${XVF3800_TOOLS}/"
+        chmod +x "${XVF3800_TOOLS}/xvf_host"
+        ok "xvf_host installed to tools/xvf3800/"
+    else
+        warn "Could not fetch xvf_host — skipping AEC configuration"
+    fi
+    rm -rf "${_xvf_tmp}"
+fi
+
+# Apply the tuned AEC configuration and save it to the chip's flash.
+#
+# The saved config survives reboots and USB re-plugs, so this is a
+# reproducibility measure rather than a correctness one — EXCEPT after a
+# firmware re-flash, which resets it. Since step 2 above may have just
+# re-flashed, always re-apply here.
+#
+# I2S_DAC_DSP_ENABLE=0 is the critical line: at 1 the DSP takes its echo
+# reference from I2S, which nothing drives on this board, and the AEC
+# cancels against silence. See docs/xvf3800-notes.md.
+if [ -x "${XVF3800_TOOLS}/xvf_host" ]; then
+    if LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" VERSION >/dev/null 2>&1; then
+        # Applied one command at a time rather than via --execute-command-list.
+        # That batch mode overruns the device's control queue part-way through
+        # a list this long (SERVICER_QUEUE_FULL, reproducible at ~12 writes) and
+        # aborts, which would leave the DSP half-configured and unsaved.
+        # Pacing the writes also lets us name the command that failed, and lets
+        # the config file carry comments.
+        _aec_failed=0
+        while IFS= read -r _cmd || [ -n "${_cmd}" ]; do
+            case "${_cmd}" in ''|\#*) continue ;; esac
+            # shellcheck disable=SC2086 -- each line is a command plus its args
+            if ! LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
+                    ${_cmd} >/dev/null 2>&1; then
+                warn "AEC config command failed: ${_cmd}"
+                _aec_failed=1
+            fi
+            sleep 0.15
+        done < "${XVF3800_AEC_CONFIG}"
+
+        if [ "${_aec_failed}" -eq 0 ]; then
+            LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
+                SAVE_CONFIGURATION 1 >/dev/null 2>&1 \
+                && ok "AEC configuration applied and saved to flash" \
+                || warn "AEC configuration applied but could not be saved to flash"
+        else
+            warn "AEC configuration incomplete — NOT saving to flash"
+            warn "Echo cancellation may not work; see docs/xvf3800-notes.md"
+        fi
+
+        # The one parameter the whole spike turns on: at 1 the DSP takes its
+        # echo reference from I2S, which nothing drives here, and cancels
+        # against silence.
+        _i2s="$(LD_LIBRARY_PATH="${XVF3800_TOOLS}" "${XVF3800_TOOLS}/xvf_host" \
+                 I2S_DAC_DSP_ENABLE 2>/dev/null \
+                 | awk '/^I2S_DAC_DSP_ENABLE/ {print $NF}')"
+        if [ "${_i2s}" = "0" ]; then
+            ok "Verified I2S_DAC_DSP_ENABLE=0 (AEC reference path is live)"
+        else
+            warn "I2S_DAC_DSP_ENABLE is not 0 — hardware AEC will NOT work"
+        fi
+    else
+        warn "xvf_host cannot reach the device — check the udev rule, then re-run"
+    fi
+fi
+
+ok "=== XVF3800 AEC configuration complete ==="
 
 # ---------------------------------------------------------------------------
 # 3. Install system packages
@@ -245,8 +360,8 @@ log "==========================================="
 log ""
 
 log "Audio devices:"
-log "  Capture (mic):  $(arecord -l 2>/dev/null | grep 'card [0-9]' | head -1 || echo 'check arecord -l')"
-log "  Playback (DAC): $(aplay -l 2>/dev/null | grep 'USB Audio DAC' | head -1 || echo 'check aplay -l')"
+log "  Capture (mic):     $(arecord -l 2>/dev/null | grep 'card [0-9]' | head -1 || echo 'check arecord -l')"
+log "  Playback (speaker): $(aplay -l 2>/dev/null | grep 'XVF3800' | head -1 || echo 'check aplay -l')"
 log ""
 
 log "To list all audio devices and their indices:"
@@ -255,7 +370,8 @@ log ""
 
 log "To start the agent (Respeaker mic + speaker):"
 log "  cd ${REPO_DIR}"
-log "  uv run python -m jaapje --input-device 2 --output-device 2"
+log "  uv run python -m jaapje --input-device XVF3800 --output-device XVF3800"
+log "  (selects by name — the ALSA card index moves across a USB re-plug)"
 log ""
 
 if [ -f ".env" ] && ! grep -q '^GEMINI_API_KEY=[A-Za-z0-9]' .env 2>/dev/null; then
