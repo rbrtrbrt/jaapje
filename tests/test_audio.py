@@ -2,12 +2,14 @@ import asyncio
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import cast
 
 import pyaudio
 import pytest
 from google.genai import types
 
+from jaapje import audio as audio_module
 from jaapje.agent import JaapjeAgent, _receive_messages
 from jaapje.audio import AudioConfig, AudioHAL, PlaybackSpeechGate, _close_stream
 from jaapje.capture import CaptureBridgeClosed
@@ -101,6 +103,49 @@ def capture_pcm(hal, value, *, duplex):
     mono = struct.pack("<h", value) * hal.config.frames_per_buffer
     hardware = struct.pack("<hh", -value, value) * hal.config.frames_per_buffer
     return (hardware if duplex else mono), mono
+
+
+@pytest.mark.parametrize(
+    "initial_pcm", [None, b"\0\0" * 80], ids=["no_samples", "partial_capture"]
+)
+def test_record_stall_times_out_and_releases_device(audio, monkeypatch, initial_pcm):
+    hal, backend = audio
+    backend.start_pcm = initial_pcm
+    release_read = Event()
+
+    class StalledStream(FakeStream):
+        def read(self, *args, **kwargs):
+            release_read.wait()
+            return b""
+
+    def open_stream(**options):
+        stream = StalledStream(backend, options)
+        backend.streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(backend, "open", open_stream)
+    monkeypatch.setattr(audio_module, "CAPTURE_STALL_SECONDS", 0.01)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(hal.record, 0.01)
+        try:
+            with pytest.raises(TimeoutError):
+                future.result(timeout=2)
+            # A caller-side timeout alone does not release the blocked recorder.
+            assert future.done()
+            assert backend.streams[-1].closed
+        finally:
+            release_read.set()
+    hal.shutdown()
+
+
+def test_record_returns_requested_duration_of_silence_and_closes_stream(audio):
+    hal, backend = audio
+    backend.start_pcm = bytes(hal.config.frames_per_buffer * 2)
+    assert hal.record(0.01) == bytes(160 * 2)
+    assert backend.streams[-1].closed
+    hal.shutdown()
+
+
 
 
 def test_general_output_callback_does_not_contribute_to_convergence(audio):

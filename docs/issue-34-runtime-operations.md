@@ -51,6 +51,24 @@ Routine conversations retain **no PCM**. `task test-audio` records only in memor
 explicit calibration/echo diagnostic commands have their own artifact policies.
 Changing transcript settings neither starts PCM recording nor changes those tools.
 
+## Hardware audio smoke
+
+`task test-audio` records three seconds of PCM in memory and plays two tones.
+Silence is valid capture; nobody needs to speak for the check to complete.
+The standalone `AudioHAL.record()` uses a callback rather than a blocking read,
+collects the requested sample count, and allows the requested duration plus one
+second for delivery after opening the stream. Missing or incomplete capture raises
+`TimeoutError`; stream cleanup is attempted on both success and failure.
+
+A capture timeout does not repair a stalled USB audio device. If direct ALSA
+capture also fails at the XVF3800's native stereo PCM16 / 16 kHz format, first
+release other audio clients, then reconnect/power-cycle the device and repeat the
+smoke. Rediscover the device by name after reconnection; card numbers can change.
+During the 2026-10-19 investigation, direct capture returned `Input/output error`
+and ALSA capture pointers stayed at zero despite `RUNNING`; reconnecting restored
+capture. Static firmware/AEC preflight passed before reconnection, so passing
+configuration checks alone does not establish working audio delivery.
+
 ## Transcript interpretation
 
 Each record carries `schema_version`, `run_id`, `session_id`, `turn_id`, monotonic

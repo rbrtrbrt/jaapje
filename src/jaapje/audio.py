@@ -675,8 +675,32 @@ class AudioHAL:
         }
 
     def record(self, duration: float) -> bytes:
-        pa = self._ensure_initialized()
+        """Capture a fixed duration, failing if the device stops delivering PCM."""
         cfg = self.config
+        remaining = (
+            max(0, math.ceil(duration * cfg.input_sample_rate)) * cfg.channels * cfg.sample_width
+        )
+        if not remaining:
+            return b""
+        pa = self._ensure_initialized()
+        frames: list[bytes] = []
+        complete = threading.Event()
+
+        def capture(
+            in_data: bytes | None,
+            _frame_count: int,
+            _time_info: Mapping[str, float],
+            _status: int,
+        ) -> tuple[None, int]:
+            nonlocal remaining
+            if in_data and remaining:
+                chunk = in_data[:remaining]
+                frames.append(chunk)
+                remaining -= len(chunk)
+            if not remaining:
+                complete.set()
+                return None, pyaudio.paComplete
+            return None, pyaudio.paContinue
 
         stream = pa.open(
             format=cfg.format,
@@ -685,18 +709,19 @@ class AudioHAL:
             input=True,
             frames_per_buffer=cfg.frames_per_buffer,
             input_device_index=self._input_device_index,
+            stream_callback=capture,
         )
 
-        frames: list[bytes] = []
-        deadline = time.time() + duration
-
-        while time.time() < deadline:
-            data = stream.read(cfg.frames_per_buffer, exception_on_overflow=False)
-            frames.append(data)
-
-        stream.stop_stream()
-        stream.close()
-
+        try:
+            # A wall-clock deadline around Stream.read cannot bound a stalled
+            # blocking read. Only the callback touches captured PCM.
+            if not complete.wait(duration + CAPTURE_STALL_SECONDS):
+                raise TimeoutError(
+                    "Audio capture stalled before the requested duration was recorded; "
+                    "check the input device and USB connection"
+                )
+        finally:
+            self._close_owned_stream(stream)
         return b"".join(frames)
 
     def play(self, pcm_data: bytes) -> None:
