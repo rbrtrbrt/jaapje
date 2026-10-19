@@ -33,7 +33,8 @@ STORAGE_TIMEOUT_SECONDS = 3.0
 QUEUE_CAPACITY = 8
 
 type _Job = tuple[Callable[[MemoryStore], Any], concurrent.futures.Future[Any]]
-type _Channel = Literal["initialize", "write", "read"]
+type _Channel = Literal["initialize", "write", "read", "lookup"]
+"""``read`` is session-context assembly; ``lookup`` is ``readMemory``."""
 
 
 def _utc_now() -> datetime:
@@ -94,6 +95,7 @@ class MemoryWorker:
             "uncertain_writes": 0,
             "rejected": 0,
             "read_failures": 0,
+            "lookup_failures": 0,
         }
         self._thread = threading.Thread(target=self._run, name="memory-storage", daemon=True)
         self._thread.start()
@@ -176,22 +178,23 @@ class MemoryWorker:
         return context
 
     async def read(self, indexed_path: str) -> MemoryResult:
-        """``readMemory``. Reads are never barred by an unsettled write; a
-        failure is reported as a lookup failure, never as an absent record."""
+        """``readMemory`` (health channel ``lookup``). Reads are never barred by
+        an unsettled write; a failure is reported as a lookup failure, never as
+        an absent record."""
         try:
             result: MemoryResult = await self._submit(
                 lambda store: store.read(indexed_path), mutation=False
             )
         except Exception as exc:
-            category = exc.category if isinstance(exc, _RejectedError) else "read_unavailable"
-            logger.error("[Geheugen] Lezen mislukt (%s)", type(exc).__name__)
-            self._failed("read", category, "read_failures")
+            category = exc.category if isinstance(exc, _RejectedError) else "lookup_unavailable"
+            logger.error("[Geheugen] Opzoeken mislukt (%s)", type(exc).__name__)
+            self._failed("lookup", category, "lookup_failures")
             return read_unavailable()
         if result.status == "unavailable":
-            self._failed("read", "read_unavailable", "read_failures")
+            self._failed("lookup", "lookup_unavailable", "lookup_failures")
         else:
             with self._condition:
-                self._failures.pop("read", None)
+                self._failures.pop("lookup", None)
         return result
 
     def instruction_provider(self, base: str) -> Callable[[], Awaitable[str]]:

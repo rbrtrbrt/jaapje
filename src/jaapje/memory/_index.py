@@ -1,4 +1,4 @@
-"""Filename discovery index and the single-record read path behind ``readMemory``.
+"""Filename discovery index and the safe single-record lookup.
 
 Only registered namespaces (``_store.NAMESPACES``) are scanned, one directory
 level deep, through symlink-refusing directory descriptors; dotfiles, temps,
@@ -6,6 +6,8 @@ backups, subdirectories and unknown directories are never records. Building
 the index reads no bodies. Each domain module supplies its ``Namespace``:
 which filenames are records, the discovery label parsed from a filename, how
 a body renders as usable context and any extra guidance for a read result.
+``lookup`` returns raw bytes or a typed refusal; rendering for the model
+(``MemoryStore.read``) or an administrator view is the caller's concern.
 Nothing is cached: every read, write and session assembly rescans.
 """
 
@@ -16,7 +18,6 @@ from dataclasses import dataclass, field
 
 from ._layout import FixedTopic
 from ._markdown import without_rejected_lines
-from ._results import MemoryResult, read_unavailable
 from ._storage import StorageError, directory, read_file, revision
 
 PIN = "_"
@@ -103,7 +104,8 @@ class DomainIndex:
     namespace: Namespace
     entries: tuple[IndexEntry, ...] = ()
     refused: frozenset[str] = field(default_factory=frozenset[str])
-    """Record-like names that are not regular files (symlinks, directories)."""
+    """Record-like names that are not readable records: symlinks, directories
+    and names that are not valid UTF-8."""
     readable: bool = True
 
     def lines(self) -> list[str]:
@@ -118,8 +120,8 @@ class DomainIndex:
             if self.refused
             else []
         )
-        if not self.entries:
-            return [f"{title}: {self.namespace.empty}.", *refused]
+        if not self.entries and not self.refused:
+            return [f"{title}: {self.namespace.empty}."]
         return [f"{title}:", *(entry.line() for entry in self.entries), *refused]
 
     def find(self, name: str) -> IndexEntry | None:
@@ -132,18 +134,25 @@ class DomainIndex:
         return matches[0] if len(matches) == 1 else None
 
 
-def is_record_name(name: str) -> bool:
+def _record_shaped(name: str) -> bool:
     """A visible Markdown filename: not a dotfile/temp, ``.md`` (so never a
-    ``.bak`` or ``~`` backup), a nonempty stem and representable as UTF-8."""
+    ``.bak`` or ``~`` backup) and a nonempty stem."""
     if name.startswith((".", "#")) or not name.endswith(SUFFIX) or "\x00" in name or "/" in name:
         return False
-    if not name.removesuffix(SUFFIX).removeprefix(PIN):
-        return False
+    return bool(name.removesuffix(SUFFIX).removeprefix(PIN))
+
+
+def _utf8(name: str) -> bool:
     try:
         name.encode("utf-8")
     except UnicodeEncodeError:
         return False
     return True
+
+
+def is_record_name(name: str) -> bool:
+    """A record-shaped filename that is also representable as UTF-8."""
+    return _record_shaped(name) and _utf8(name)
 
 
 def _sort_key(entry: IndexEntry) -> tuple[str, str]:
@@ -157,9 +166,9 @@ def _listing(dir_fd: int, namespace: Namespace) -> DomainIndex:
         with os.scandir(dir_fd) as items:
             for item in items:
                 name = item.name
-                if not is_record_name(name) or not namespace.accepts(name):
+                if not _record_shaped(name) or not namespace.accepts(name):
                     continue
-                if item.is_file(follow_symlinks=False):
+                if _utf8(name) and item.is_file(follow_symlinks=False):
                     entries.append(IndexEntry(namespace.domain, name, namespace.label(name)))
                 else:
                     refused.add(name)
@@ -193,74 +202,67 @@ def read_body(dir_fd: int, entry: IndexEntry, namespace: Namespace) -> str:
         raise StorageError("undecodable") from None
 
 
-def read_record(root_fd: int | None, namespaces: Sequence[Namespace], path: str) -> MemoryResult:
-    """Exactly one current indexed record plus its revision (#31 §4).
+@dataclass(frozen=True)
+class Found:
+    """One current indexed record's raw bytes; consumers decide how to render
+    them (the model gets ``namespace.usable``; an administrator view, raw)."""
+
+    entry: IndexEntry
+    namespace: Namespace
+    data: bytes
+
+    @property
+    def revision(self) -> str:
+        return revision(self.data)
+
+
+@dataclass(frozen=True)
+class Refused:
+    """Not readable memory: out of namespace, traversal, dotfile, temp,
+    backup, symlink (record or parent) or not a regular file."""
+
+
+@dataclass(frozen=True)
+class Stale:
+    """No such record now; ``listing`` is the refreshed domain index."""
+
+    listing: DomainIndex
+
+
+@dataclass(frozen=True)
+class Unreadable:
+    """Storage failed (``category`` from ``StorageError``); not proof of absence."""
+
+    category: str
+
+
+type Lookup = Found | Refused | Stale | Unreadable
+
+
+def lookup(root_fd: int | None, namespaces: Sequence[Namespace], path: str) -> Lookup:
+    """The safe read path: exactly one current indexed record (#31 §3–§4).
 
     The namespace and name are checked syntactically before any I/O; the
-    domain is then rescanned, so a stale path gets the refreshed domain index.
+    domain is then rescanned through no-follow descriptors, so a stale path
+    yields the refreshed domain index.
     """
     domain, separator, name = path.partition("/")
     namespace = next((ns for ns in namespaces if ns.domain == domain), None)
     if not separator or namespace is None or not is_record_name(name):
-        return _refused(path, namespaces)
+        return Refused()
     try:
         with directory(root_fd, namespace.domain, create=False) as dir_fd:
             if dir_fd is None:
-                return _stale(path, DomainIndex(namespace))
+                return Stale(DomainIndex(namespace))
             listing = _listing(dir_fd, namespace)
+            if not listing.readable:
+                return Unreadable("storage_error")
             entry = listing.find(name)
             if entry is None:
-                if name in listing.refused:
-                    return _refused(path, namespaces)
-                return _stale(path, listing)
+                return Refused() if name in listing.refused else Stale(listing)
             data = read_file(dir_fd, entry.name)
             if data is None:
-                return _stale(path, _listing(dir_fd, namespace))
-            try:
-                text = namespace.usable(data.decode("utf-8"))
-            except UnicodeDecodeError:
-                return MemoryResult(
-                    status="conflict",
-                    message=f"{entry.record} is onleesbaar (geen geldige tekst); de beheerder "
-                    "moet het herstellen. Zeg dat je het nu niet kunt nakijken.",
-                    record=entry.record,
-                )
-            guidance = namespace.guidance(root_fd, entry.name) if root_fd is not None else ""
+                return Stale(_listing(dir_fd, namespace))
+            return Found(entry, namespace, data)
     except StorageError as exc:
-        if exc.category == "unsafe_path":
-            return _refused(path, namespaces)
-        if exc.category == "oversized_record":
-            return MemoryResult(
-                status="conflict",
-                message=f"{path} is te groot om te lezen; de beheerder moet het inkorten. Zeg "
-                "dat je het nu niet kunt nakijken.",
-            )
-        return read_unavailable()
-    message = f"Actuele inhoud van {entry.record}."
-    return MemoryResult(
-        status="ok",
-        message=f"{message} {guidance}" if guidance else message,
-        record=entry.record,
-        revision=revision(data),
-        data={"text": text},
-    )
-
-
-def _refused(path: str, namespaces: Sequence[Namespace]) -> MemoryResult:
-    return MemoryResult(
-        status="invalid_input",
-        message=f"{path!r} is geen leesbaar geheugenbestand. Gebruik precies een pad uit het "
-        "geheugenoverzicht, zoals people/<bestand>.md; er is niets gelezen.",
-        choices=tuple(namespace.domain for namespace in namespaces),
-    )
-
-
-def _stale(path: str, listing: DomainIndex) -> MemoryResult:
-    overview = "\n".join(listing.lines())
-    return MemoryResult(
-        status="not_found",
-        message=f"{path} bestaat niet (meer); misschien is het hernoemd. Actueel overzicht:\n"
-        f"{overview}\nKies het juiste bestand hieruit en lees dat. Is er geen passend "
-        "bestand, dan staat het gegeven niet in het geheugen.",
-        choices=tuple(entry.record for entry in listing.entries),
-    )
+        return Refused() if exc.category == "unsafe_path" else Unreadable(exc.category)

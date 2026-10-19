@@ -844,6 +844,22 @@ def test_read_memory_refuses_escaping_symlinks_including_parents(
     assert {"unsafe_directory:books", "unsafe_entry:people"} <= context.conflicts
 
 
+def test_non_utf8_record_names_are_flagged_never_shown_as_empty(
+    store: MemoryStore, root: Path
+) -> None:
+    latin1 = os.fsencode(root / "people") + b"/Jos\xe9.md"
+    with open(latin1, "wb") as file:
+        file.write(b"# GEHEIM\n")
+
+    context = store.session_context(NOW)
+
+    assert "Personen:\n- (1 bestand(en) niet veilig leesbaar" in context.prompt
+    assert "geen personen bekend" not in context.prompt
+    assert "GEHEIM" not in context.prompt
+    assert "unsafe_entry:people" in context.conflicts
+    assert store.read("people/Jos\udce9.md").status == "invalid_input"
+
+
 def test_stale_path_returns_not_found_with_the_refreshed_domain_index(
     store: MemoryStore, root: Path
 ) -> None:
@@ -891,7 +907,7 @@ def test_unpinned_defaults_seed_their_path_and_read_instruction_not_settings(
     )
 
 
-def test_read_memory_tool_reads_while_locked_and_reports_failures_as_lookups(
+def test_read_memory_reads_while_locked_and_reports_lookup_failures_separately(
     store: MemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     write(root / PIETER, "# Pieter de Vries\n- phone: +31687654321\n")
@@ -916,13 +932,25 @@ def test_read_memory_tool_reads_while_locked_and_reports_failures_as_lookups(
         )
         assert (await read_memory({"file": ["people"]}, CONTEXT))["status"] == "invalid_input"
 
-        def broken(_path: str) -> object:
+        def broken(*_args: object) -> object:
             raise OSError(errno.EIO, "I/O error")
 
+        working_read = store.read
         monkeypatch.setattr(store, "read", broken)
         failed = await read_memory({"file": PIETER}, CONTEXT)
         assert failed["status"] == "unavailable"
         assert "betekent niet dat het gegeven niet bestaat" in failed["message"]
+        assert worker.snapshot()["failures"] == {
+            "lookup": "lookup_unavailable",
+            "write": "write_unavailable",
+        }
+        # Session assembly and lookups clear only their own channel.
+        assert await worker.session_context() is not None
+        assert "lookup" in worker.snapshot()["failures"]
+        monkeypatch.setattr(store, "read", working_read)
+        monkeypatch.setattr(store, "session_context", broken)
+        assert await worker.session_context() is None
+        assert (await read_memory({"file": "people/Geraden.md"}, CONTEXT))["status"] == "not_found"
         assert worker.snapshot()["failures"] == {
             "read": "read_unavailable",
             "write": "write_unavailable",

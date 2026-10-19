@@ -13,7 +13,17 @@ from pathlib import Path
 
 from ..provenance import CallContext
 from ._context import build_context
-from ._index import Namespace, read_record, scan, topic_namespace
+from ._index import (
+    DomainIndex,
+    Found,
+    Namespace,
+    Refused,
+    Stale,
+    Unreadable,
+    lookup,
+    scan,
+    topic_namespace,
+)
 from ._layout import HABIT_TOPICS, create_skeleton
 from ._preferences import NAMESPACE as PREFERENCES
 from ._preferences import SetPreference, validate_preference, write_preference
@@ -70,14 +80,31 @@ class MemoryStore:
             return build_context(root_fd, scan(root_fd, NAMESPACES), now)
 
     def read(self, indexed_path: str) -> MemoryResult:
-        """``readMemory``: exactly one current indexed record plus its revision.
+        """``readMemory``: one current indexed record as usable model context
+        (``Namespace.usable`` plus ``guidance``) and its byte revision.
 
-        Takes no writer lock: records are replaced atomically, so a read sees
-        whole old or new content, even while an administrator holds the lock.
+        Safety lives in ``_index.lookup``. Takes no writer lock: records are
+        replaced atomically, so a read sees whole old or new content, even
+        while an administrator holds the lock.
         """
         try:
             with root_directory(self.root, create=False) as root_fd:
-                return read_record(root_fd, NAMESPACES, indexed_path)
+                match lookup(root_fd, NAMESPACES, indexed_path):
+                    case Found() as found:
+                        assert root_fd is not None
+                        return _found_result(root_fd, found)
+                    case Refused():
+                        return _refused_result(indexed_path)
+                    case Stale(listing):
+                        return _stale_result(indexed_path, listing)
+                    case Unreadable(category="oversized_record"):
+                        return MemoryResult(
+                            status="conflict",
+                            message=f"{indexed_path} is te groot om te lezen; de beheerder "
+                            "moet het inkorten. Zeg dat je het nu niet kunt nakijken.",
+                        )
+                    case Unreadable():
+                        return read_unavailable()
         except StorageError:
             return read_unavailable()
 
@@ -121,3 +148,45 @@ def _skeleton_result(root_fd: int) -> MemoryResult:
             choices=tuple(split),
         )
     return MemoryResult(status="ok", message="Geheugen is klaar.")
+
+
+def _found_result(root_fd: int, found: Found) -> MemoryResult:
+    record = found.entry.record
+    try:
+        text = found.namespace.usable(found.data.decode("utf-8"))
+    except UnicodeDecodeError:
+        return MemoryResult(
+            status="conflict",
+            message=f"{record} is onleesbaar (geen geldige tekst); de beheerder moet het "
+            "herstellen. Zeg dat je het nu niet kunt nakijken.",
+            record=record,
+        )
+    guidance = found.namespace.guidance(root_fd, found.entry.name)
+    message = f"Actuele inhoud van {record}."
+    return MemoryResult(
+        status="ok",
+        message=f"{message} {guidance}" if guidance else message,
+        record=record,
+        revision=found.revision,
+        data={"text": text},
+    )
+
+
+def _refused_result(path: str) -> MemoryResult:
+    return MemoryResult(
+        status="invalid_input",
+        message=f"{path!r} is geen leesbaar geheugenbestand. Gebruik precies een pad uit het "
+        "geheugenoverzicht, zoals people/<bestand>.md; er is niets gelezen.",
+        choices=tuple(namespace.domain for namespace in NAMESPACES),
+    )
+
+
+def _stale_result(path: str, listing: DomainIndex) -> MemoryResult:
+    overview = "\n".join(listing.lines())
+    return MemoryResult(
+        status="not_found",
+        message=f"{path} bestaat niet (meer); misschien is het hernoemd. Actueel overzicht:\n"
+        f"{overview}\nKies het juiste bestand hieruit en lees dat. Is er geen passend "
+        "bestand, dan staat het gegeven niet in het geheugen.",
+        choices=tuple(entry.record for entry in listing.entries),
+    )
