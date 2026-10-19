@@ -22,11 +22,10 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
 
-_SEGMENT = re.compile(r"transcript-[0-9a-f]{32}-[0-9]{8}\.jsonl\Z")
 _RECORD_LIMIT = 64 * 1024
 SCHEMA_VERSION = 2
 DIAGNOSTIC_RETENTION_DAYS = 365
@@ -38,6 +37,20 @@ type EventKind = Literal["content", "lifecycle"]
 type TurnStatus = Literal["completed", "interrupted", "unfinished"]
 type ToolOutcome = Literal["ok", "error", "unknown_tool", "cancelled"]
 """``cancelled``: the result was never observed; side effects may still have happened."""
+
+# Each profile owns its segment namespace: retention never prunes, and readers
+# never mix in, the other profile's segments sharing a directory. #34 names stay.
+_SEGMENT_PREFIXES: dict[TranscriptProfile, str] = {
+    "opt_in": "transcript",
+    "diagnostic": "diagnostic",
+}
+_SEGMENTS = {
+    profile: re.compile(rf"{prefix}-[0-9a-f]{{32}}-[0-9]{{8}}\.jsonl\Z")
+    for profile, prefix in _SEGMENT_PREFIXES.items()
+}
+_SESSION_EVENTS = frozenset({"session_start", "session_end"})
+# A turn's predecessor record may sit in a segment last written before ``since``.
+_LOOKBACK = timedelta(days=1)
 
 
 def _utc_now() -> datetime:
@@ -351,7 +364,7 @@ class TranscriptWriter:
     def _scan_segments(self) -> None:
         assert self._directory_fd is not None
         for name in os.listdir(self._directory_fd):
-            if not _SEGMENT.fullmatch(name):
+            if not _SEGMENTS[self._config.profile].fullmatch(name):
                 continue
             info = os.stat(name, dir_fd=self._directory_fd, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
@@ -408,7 +421,8 @@ class TranscriptWriter:
         self._prune(len(encoded))
         if self._file_fd is None:
             self._segment_number += 1
-            name = f"transcript-{self._prefix}-{self._segment_number:08d}.jsonl"
+            namespace = _SEGMENT_PREFIXES[self._config.profile]
+            name = f"{namespace}-{self._prefix}-{self._segment_number:08d}.jsonl"
             descriptor = os.open(
                 name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -689,45 +703,89 @@ class TranscriptLog:
 
 
 def read_transcripts(
-    directory: Path, *, since: datetime | None = None, until: datetime | None = None
+    directory: Path,
+    *,
+    profile: TranscriptProfile = "diagnostic",
+    since: datetime | None = None,
+    until: datetime | None = None,
 ) -> TranscriptLog:
-    """Read writer-owned segments of either schema version; never writes.
+    """Read one profile's writer-owned segments, either schema version; never writes.
 
-    Only regular files in the writer's segment namespace are read. Events
-    outside ``[since, until)`` are excluded, and segments last modified before
-    ``since`` are not opened. Events are grouped per run in ``sequence``
-    order (never wall-clock order); runs are ordered by their first retained
-    event. Sequence gaps mean persistence was incomplete. Raises ``OSError``
-    when the directory itself cannot be opened.
+    Only regular files in ``profile``'s segment namespace are read; learning
+    consumers keep the default, since only diagnostic segments are learning
+    input. The window applies per turn: a turn is returned whole (including
+    events after ``until``) when its first event lies in ``[since, until)``,
+    otherwise not at all. A turn is returned only if its start is provably
+    whole: the record preceding its first event in the run must be present.
+    Session records are filtered by their own timestamps. Segments last
+    modified more than a day before ``since`` are not opened. Events are
+    grouped per run in ``sequence`` order (never wall-clock order); runs are
+    ordered by their first returned event. Remaining sequence gaps mean
+    persistence was incomplete. Raises ``OSError`` when the directory itself
+    cannot be opened.
     """
+    pattern = _SEGMENTS[profile]
+    opened_after = None if since is None else since - _LOOKBACK
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     runs: dict[str, list[TranscriptEvent]] = {}
     skipped = 0
     try:
         for name in sorted(os.listdir(descriptor)):
-            if not _SEGMENT.fullmatch(name):
+            if not pattern.fullmatch(name):
                 continue
-            data = _read_segment(descriptor, name, since)
+            data = _read_segment(descriptor, name, opened_after)
             for line in data.split(b"\n") if data else ():
                 if not line:
                     continue
                 event = _parse_record(line)
                 if event is None:
                     skipped += 1
-                elif (since is None or event.timestamp >= since) and (
-                    until is None or event.timestamp < until
-                ):
+                else:
                     runs.setdefault(event.run_id, []).append(event)
     finally:
         os.close(descriptor)
+    windowed = (
+        _window(sorted(events, key=lambda event: event.sequence), since, until)
+        for events in runs.values()
+    )
     ordered = sorted(
-        (sorted(events, key=lambda event: event.sequence) for events in runs.values()),
+        (events for events in windowed if events),
         key=lambda events: (events[0].timestamp, events[0].run_id),
     )
     return TranscriptLog(tuple(event for events in ordered for event in events), skipped)
 
 
-def _read_segment(directory_fd: int, name: str, since: datetime | None) -> bytes | None:
+def _window(
+    events: list[TranscriptEvent], since: datetime | None, until: datetime | None
+) -> list[TranscriptEvent]:
+    """Keep whole turns starting in the window; ``events`` is one run in sequence order."""
+
+    def inside(moment: datetime) -> bool:
+        return (since is None or moment >= since) and (until is None or moment < until)
+
+    def turn_of(event: TranscriptEvent) -> str | None:
+        # session_end carries the last turn's identity but is not part of it.
+        return None if event.event in _SESSION_EVENTS else event.turn_id
+
+    sequences = {event.sequence for event in events}
+    starts: dict[str, TranscriptEvent] = {}
+    for event in events:
+        turn = turn_of(event)
+        if turn is not None:
+            starts.setdefault(turn, event)
+    kept = {
+        turn
+        for turn, start in starts.items()
+        if inside(start.timestamp) and (start.sequence == 1 or start.sequence - 1 in sequences)
+    }
+    return [
+        event
+        for event in events
+        if (turn := turn_of(event)) in kept or (turn is None and inside(event.timestamp))
+    ]
+
+
+def _read_segment(directory_fd: int, name: str, opened_after: datetime | None) -> bytes | None:
     try:
         descriptor = os.open(
             name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd
@@ -739,7 +797,7 @@ def _read_segment(directory_fd: int, name: str, since: datetime | None) -> bytes
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             return None
-        if since is not None and info.st_mtime < since.timestamp():
+        if opened_after is not None and info.st_mtime < opened_after.timestamp():
             return None
         return segment.read()
 
@@ -771,7 +829,11 @@ def _parse_record(line: bytes) -> TranscriptEvent | None:
             if actor is not None and not (version == 1 and event == "turn_end"):
                 raise ValueError
             actor = None
-        elif actor not in _ACTORS or (event.startswith("tool_") and actor != "agent"):
+        elif (
+            not isinstance(actor, str)
+            or actor not in _ACTORS
+            or (event.startswith("tool_") and actor != "agent")
+        ):
             raise ValueError
         is_tool = event.startswith("tool_")
         arguments = record.get("arguments") if event == "tool_call" else None

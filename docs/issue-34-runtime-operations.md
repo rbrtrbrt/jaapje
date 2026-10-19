@@ -28,8 +28,9 @@ The writer creates nested directories as needed, secures the selected directory 
 `0700` and matching files to `0600`, and rejects symlink paths, foreign-owned
 storage, unsafe parents, and nonregular/multiply-linked matching segments. Use a
 dedicated directory: existing matching transcript files have their permissions
-secured and may be removed under retention policy. Files outside the matching
-`transcript-<32 hex digits>-<8 digits>.jsonl` namespace are left alone. There is no
+secured and may be removed under retention policy. Files outside the profile's
+matching `transcript-<32 hex digits>-<8 digits>.jsonl` namespace (`diagnostic-…` for
+the #49 profile) are left alone. There is no
 application encryption; protect the SSD, account, backups, and any terminal logs.
 
 Default storage limits (`TranscriptConfig` for embedded callers):
@@ -105,13 +106,20 @@ profile is input to nightly habit analysis.
 
 Schema 1 (#34) records stay readable during retention. They lack `kind` and tool
 events; their `turn_end` carried `actor: agent` and `text_source`.
-`transcript.read_transcripts(directory, since=, until=)` is the offline reader for
-both versions. It reads only regular files in the writer's segment namespace and
-never writes. It returns `TranscriptEvent`s normalized to schema 2 semantics (the
-original `schema_version` is kept; v1 `turn_end` becomes `actor: None`). Events come
-per run in sequence order, runs ordered by their first event. Torn, malformed, or
-unknown-version lines, including content records with an invalid actor, are counted
-in `skipped_lines`, not raised.
+`transcript.read_transcripts(directory, profile=, since=, until=)` is the offline
+reader for both versions. It reads only regular files in one profile's segment
+namespace (default `diagnostic`, the only learning input) and never writes. It
+returns `TranscriptEvent`s normalized to schema 2 semantics (the original
+`schema_version` is kept; v1 `turn_end` becomes `actor: None`). The time window
+applies per turn. A turn whose first event lies in `[since, until)` is returned whole,
+including its later events. Otherwise it is omitted, so consecutive windows never
+split or duplicate a turn. A turn is also omitted when the record just before its
+first event is missing, because its opening words cannot be shown to be complete.
+Session records are filtered by their own timestamps. Segments last modified more
+than a day before `since` are not opened. Events come per run in sequence order,
+runs ordered by their first returned event. Torn, malformed, or unknown-version
+lines, including content records with an invalid actor, are counted in
+`skipped_lines`, not raised.
 
 ## Issue #49: SSD diagnostic learning profile
 
@@ -136,8 +144,11 @@ diagnostic flags must be given together, and the log directory must lie inside t
 mount point; otherwise startup fails with exit status 2 before any hardware access.
 Consumers decide eligibility with `TranscriptConfig.learning`, which is true only
 for the diagnostic profile.
-Retention is per writer directory and counts only matching
-`transcript-…jsonl` segments there. It is independent of any content-cache budget:
+Retention is per writer directory and profile: the diagnostic profile writes and
+prunes only `diagnostic-…jsonl` segments, the opt-in profile only
+`transcript-…jsonl`. Pointing one profile at the other's directory therefore
+neither prunes nor mixes in the other's records. Use separate directories anyway;
+each profile's size cap counts only its own segments. Retention is independent of any content-cache budget:
 cache pruning never touches the log, and the log never evicts cache content.
 
 Python cannot infer "SSD" from a path, so the deployment names the mount point.

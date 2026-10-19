@@ -8,7 +8,7 @@ import stat
 import sys
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -41,13 +41,14 @@ def close(writer: TranscriptWriter, timeout: float = 2) -> bool:
 
 def records(directory: Path) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
-    for path in sorted(directory.glob("transcript-*.jsonl")):
+    for path in sorted([*directory.glob("transcript-*.jsonl"), *directory.glob("diagnostic-*")]):
         result.extend(json.loads(line) for line in path.read_text().splitlines())
     return result
 
 
-def segment_name(number: int) -> str:
-    return f"transcript-{'a' * 32}-{number:08d}.jsonl"
+def segment_name(number: int, profile: str = "opt_in") -> str:
+    prefix = "transcript" if profile == "opt_in" else "diagnostic"
+    return f"{prefix}-{'a' * 32}-{number:08d}.jsonl"
 
 
 def mount_of(path: Path) -> Path:
@@ -363,10 +364,14 @@ def test_foreign_owned_directory_is_rejected(
 def test_rotation_retention_and_total_cap_only_touch_matching_names(
     tmp_path: Path, profile: str
 ) -> None:
-    old = tmp_path / segment_name(1)
+    old = tmp_path / segment_name(1, profile)
     old.write_text("old\n")
     yesterday = time.time() - 3 * 86400
     os.utime(old, (yesterday, yesterday))
+    # The other profile's segments in the same directory are never pruned.
+    foreign = tmp_path / segment_name(1, "diagnostic" if profile == "opt_in" else "opt_in")
+    foreign.write_text("other profile\n" * 20)
+    os.utime(foreign, (yesterday, yesterday))
     unrelated = tmp_path / "notes.jsonl"
     unrelated.write_text("not ours")
     unrelated_link = tmp_path / "unrelated-link.jsonl"
@@ -382,15 +387,16 @@ def test_rotation_retention_and_total_cap_only_touch_matching_names(
     for index in range(12):
         assert writer.submit({"index": index, "text": "x" * 15})
     assert close(writer)
-    segments = list(tmp_path.glob("transcript-*.jsonl"))
+    segments = list(tmp_path.glob(segment_name(0, profile).split("-")[0] + "-*.jsonl"))
     assert not old.exists()
     assert all(path.stat().st_size <= 70 for path in segments)
     assert sum(path.stat().st_size for path in segments) <= 110
     assert writer.snapshot()["written"] == 12
     assert writer.snapshot()["pruned_segments"] > 0
-    assert records(tmp_path)[-1]["index"] == 11
     assert unrelated.read_text() == "not ours"
     assert unrelated_link.is_symlink()
+    assert foreign.read_text() == "other profile\n" * 20
+    assert json.loads(sorted(segments)[-1].read_text().splitlines()[-1])["index"] == 11
 
 
 def test_total_cap_can_prune_current_segment(tmp_path: Path) -> None:
@@ -650,7 +656,7 @@ def test_tool_events_are_agent_actions_linked_to_their_turn(tmp_path: Path) -> N
     conversation.complete_turn()
     conversation.end_session()
     assert close(writer)
-    log = read_transcripts(tmp_path)
+    log = read_transcripts(tmp_path, profile="opt_in")
     assert log.skipped_lines == 0
     user = next(event for event in log.events if event.actor == "user")
     tools = [event for event in log.events if event.event.startswith("tool_")]
@@ -700,7 +706,7 @@ def test_cancelled_tool_call_is_recorded_before_the_session_ends(tmp_path: Path)
         assert await writer.close()
 
     asyncio.run(run())
-    events = [event.event for event in read_transcripts(tmp_path).events]
+    events = [event.event for event in read_transcripts(tmp_path, profile="opt_in").events]
     assert events == [
         "session_start",
         "text_delta",
@@ -709,7 +715,7 @@ def test_cancelled_tool_call_is_recorded_before_the_session_ends(tmp_path: Path)
         "turn_end",
         "session_end",
     ]
-    result = read_transcripts(tmp_path).events[3]
+    result = read_transcripts(tmp_path, profile="opt_in").events[3]
     assert (result.outcome, result.result, result.call_id) == ("cancelled", None, "call-9")
 
 
@@ -745,7 +751,7 @@ def test_reader_normalizes_v1_records_and_counts_unreadable_lines(tmp_path: Path
     )
     (tmp_path / "notes.jsonl").write_text(V1_SEGMENT)
     (tmp_path / f"transcript-{'b' * 32}-00000001.jsonl").symlink_to(tmp_path / "notes.jsonl")
-    log = read_transcripts(tmp_path)
+    log = read_transcripts(tmp_path, profile="opt_in")
     assert log.skipped_lines == 3
     old = [event for event in log.events if event.schema_version == 1]
     new = [event for event in log.events if event.schema_version == 2]
@@ -770,7 +776,7 @@ def test_reader_normalizes_v1_records_and_counts_unreadable_lines(tmp_path: Path
     ]
 
 
-def test_reader_window_excludes_events_and_skips_stale_segments(tmp_path: Path) -> None:
+def test_reader_window_keeps_whole_turns_and_skips_stale_segments(tmp_path: Path) -> None:
     stale = tmp_path / segment_name(1)
     # Written up to 09:00; its trailing torn line shows whether it was opened.
     stale.write_text(V1_SEGMENT + '\n{"torn')
@@ -780,19 +786,25 @@ def test_reader_window_excludes_events_and_skips_stale_segments(tmp_path: Path) 
     current.write_text(V1_SEGMENT.replace('"r1"', '"r2"') + "\n")
     window = read_transcripts(
         tmp_path,
+        profile="opt_in",
         since=datetime(2026, 10, 17, 8, 0, 1, tzinfo=UTC),
         until=datetime(2026, 10, 17, 8, 0, 3, tzinfo=UTC),
     )
     assert window.skipped_lines == 1
+    # The turn starts inside the window, so its turn_end at ``until`` stays.
     assert [(event.run_id, event.sequence) for event in window.events] == [
         ("r1", 2),
         ("r1", 3),
+        ("r1", 4),
         ("r2", 2),
         ("r2", 3),
+        ("r2", 4),
     ]
-    later = read_transcripts(tmp_path, since=datetime(2026, 10, 17, 9, 30, tzinfo=UTC))
+    later = read_transcripts(
+        tmp_path, profile="opt_in", since=datetime(2026, 10, 18, 10, 0, tzinfo=UTC)
+    )
     assert later.events == ()
-    # Segments last modified before ``since`` cannot hold newer records: unread.
+    # Segments last modified over a day before ``since`` are not opened.
     assert later.skipped_lines == 0
 
 
@@ -902,3 +914,98 @@ def test_cli_rejects_profile_without_mount_before_hardware(
         asyncio.run(entry.main_async())
     assert exited.value.code == 2
     assert list(tmp_path.iterdir()) == []
+
+
+def test_turn_crossing_the_window_edge_is_whole_or_excluded(tmp_path: Path) -> None:
+    base = datetime(2026, 10, 18, 23, 59, 50, tzinfo=UTC)
+    now = [base]
+    writer = TranscriptWriter(TranscriptConfig(tmp_path))
+    conversation = ConversationTranscript(writer, clock=lambda: now[0])
+
+    def at(seconds: int) -> None:
+        now[0] = base + timedelta(seconds=seconds)
+
+    conversation.start_session()
+    at(5)
+    conversation.input("Vlak voor ")
+    at(15)
+    conversation.input("middernacht")
+    at(16)
+    conversation.output("Goed")
+    conversation.complete_turn()
+    at(30)
+    conversation.input("Na middernacht")
+    conversation.complete_turn()
+    conversation.end_session()
+    assert close(writer)
+    midnight = datetime(2026, 10, 19, tzinfo=UTC)
+    before = read_transcripts(tmp_path, profile="opt_in", until=midnight)
+    after = read_transcripts(tmp_path, profile="opt_in", since=midnight)
+    # Consecutive nightly windows: the straddling turn appears once, complete.
+    assert [event.text for event in before.events if event.text] == [
+        "Vlak voor ",
+        "middernacht",
+        "Goed",
+    ]
+    assert [event.status for event in before.events if event.event == "turn_end"] == ["completed"]
+    assert [event.text for event in after.events if event.text] == ["Na middernacht"]
+    assert not {event.sequence for event in before.events} & {
+        event.sequence for event in after.events
+    }
+
+
+def test_turn_whose_start_is_missing_is_excluded(tmp_path: Path) -> None:
+    def record(sequence: int, event: str, turn: str | None, **fields: object) -> str:
+        return json.dumps(
+            {
+                "schema_version": 2,
+                "run_id": "r",
+                "session_id": "s",
+                "turn_id": turn,
+                "sequence": sequence,
+                "timestamp_utc": f"2026-10-18T08:00:{sequence:02d}.000+00:00",
+                "event": event,
+                "kind": "content" if event == "text_delta" else "lifecycle",
+                **fields,
+            }
+        )
+
+    user = {"actor": "user", "text_source": "input_transcription"}
+    (tmp_path / segment_name(1, "diagnostic")).write_text(
+        "\n".join(
+            [
+                record(1, "session_start", None, actor=None),
+                # Sequence 2, this turn's opening words, was lost.
+                record(3, "text_delta", "t1", text="rest van de zin", **user),
+                record(4, "turn_end", "t1", actor=None, status="completed"),
+                record(5, "text_delta", "t2", text="Volledige vraag", **user),
+                record(6, "turn_end", "t2", actor=None, status="completed"),
+                record(7, "text_delta", "t3", actor=[], text="kapot", text_source="x"),
+            ]
+        )
+        + "\n"
+    )
+    log = read_transcripts(tmp_path)
+    assert [(event.sequence, event.turn_id) for event in log.events] == [
+        (1, None),
+        (5, "t2"),
+        (6, "t2"),
+    ]
+    # A malformed actor (a JSON list) is skipped, never raised.
+    assert log.skipped_lines == 1
+
+
+def test_learning_reader_ignores_opt_in_segments_in_the_same_directory(tmp_path: Path) -> None:
+    for config in (
+        TranscriptConfig(tmp_path),
+        TranscriptConfig.diagnostic(tmp_path, mount_of(tmp_path)),
+    ):
+        writer = TranscriptWriter(config)
+        conversation = ConversationTranscript(writer)
+        conversation.start_session()
+        conversation.input(config.profile)
+        conversation.end_session()
+        assert close(writer)
+    for profile in ("diagnostic", "opt_in"):
+        log = read_transcripts(tmp_path, profile=profile)
+        assert [event.text for event in log.events if event.text] == [profile]
