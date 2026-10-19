@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..provenance import CallContext
 from ._context import build_context
+from ._habits import NAMESPACE as HABITS
 from ._index import (
     DomainIndex,
     Found,
@@ -22,9 +23,8 @@ from ._index import (
     Unreadable,
     lookup,
     scan,
-    topic_namespace,
 )
-from ._layout import HABIT_TOPICS, create_skeleton
+from ._layout import create_skeleton
 from ._preferences import NAMESPACE as PREFERENCES
 from ._preferences import SetPreference, validate_preference, write_preference
 from ._results import (
@@ -51,7 +51,7 @@ NAMESPACES: tuple[Namespace, ...] = (
     Namespace("books", "Boeken", "geen boeken bekend"),
     PREFERENCES,
     Namespace("notes", "Notities", "geen notities"),
-    topic_namespace(HABIT_TOPICS, "Gewoontes", "geen gewoontes bekend"),
+    HABITS,
 )
 """The only scanned (and readable) record namespaces, in index order; a domain
 module replaces its generic entry with its own ``Namespace``."""

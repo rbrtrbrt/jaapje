@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from ._attributes import attribute_names
+from ._habits import split_topics as habit_split_topics
 from ._index import DomainIndex, IndexEntry, read_body
 from ._layout import ATTRIBUTE_REGISTRY, DEFAULTS_TOPIC
 from ._preferences import (
@@ -93,6 +94,7 @@ def build_context(
     failed = [entry for entry in failed if entry.record not in unreadable]
     conflicts = {f"preference_key:{key}" for key in snapshot.conflicted_keys()}
     conflicts |= {f"split_topic:{topic.record}" for topic in snapshot.split_topics}
+    conflicts |= {f"split_topic:{topic.record}" for topic in habit_split_topics(index)}
     conflicts |= {f"unreadable:{file.topic.record}" for file in snapshot.unreadable}
     conflicts |= {f"unreadable:{entry.domain}" for entry in failed}
     conflicts |= {

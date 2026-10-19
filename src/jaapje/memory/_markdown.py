@@ -35,21 +35,46 @@ def iter_lines(text: str) -> Iterator[tuple[int, str]]:
         offset += len(raw) + 1
 
 
-def line_marker(line: str) -> Marker | None:
-    """``!!!``/``xxx`` after any whitespace and nested structural tokens.
+@dataclass(frozen=True)
+class LinePrefix:
+    """A line's leading structure; offsets index into that line.
 
-    ``xxx`` wins when a line carries both markers.
+    ``body`` follows whitespace and every structural token (where a marker is
+    inserted); ``text`` follows the markers and their whitespace.
     """
-    rest = line.lstrip()
-    while match := _STRUCTURE.match(rest):
-        rest = rest[match.end() :].lstrip()
-    found: set[str] = set()
-    while match := _MARKER.match(rest):
-        found.add(match.group().lower())
-        rest = rest[match.end() :].lstrip()
-    if "xxx" in found:
-        return "rejected"
-    return "authoritative" if found else None
+
+    tokens: tuple[str, ...]
+    markers: frozenset[str]
+    body: int
+    text: int
+
+    @property
+    def marker(self) -> Marker | None:
+        """``xxx`` wins when a line carries both markers."""
+        if "xxx" in self.markers:
+            return "rejected"
+        return "authoritative" if self.markers else None
+
+
+def line_prefix(line: str) -> LinePrefix:
+    """Strip whitespace, then structural tokens (repeatedly, so ``> - !!!``
+    nests), then ``!!!``/``xxx`` markers."""
+    position = len(line) - len(line.lstrip())
+    tokens: list[str] = []
+    while match := _STRUCTURE.match(line, position):
+        tokens.append(match.group())
+        position = len(line) - len(line[match.end() :].lstrip())
+    body = position
+    markers: set[str] = set()
+    while match := _MARKER.match(line, position):
+        markers.add(match.group().lower())
+        position = len(line) - len(line[match.end() :].lstrip())
+    return LinePrefix(tuple(tokens), frozenset(markers), body, position)
+
+
+def line_marker(line: str) -> Marker | None:
+    """``!!!``/``xxx`` after any whitespace and nested structural tokens."""
+    return line_prefix(line).marker
 
 
 def without_rejected_lines(text: str) -> str:
