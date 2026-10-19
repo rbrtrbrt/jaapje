@@ -273,10 +273,12 @@ def test_operator_signals_exit_cleanly_without_hardware(signum):
     script = """
 import asyncio, os, signal
 from types import SimpleNamespace
+from pathlib import Path
+from jaapje.xvf import AECConvergenceMonitor, XVFHostAdapter
 from jaapje import __main__ as m
 from jaapje.agent import JaapjeAgent
 os.environ["GEMINI_API_KEY"] = "test"
-m.preflight_hardware = lambda _: SimpleNamespace(report=SimpleNamespace(firmware=(2,0,9), host_tool_revision="test"))
+m.preflight_hardware = lambda _: SimpleNamespace(report=SimpleNamespace(firmware=(2,0,9), host_tool_revision="test"), convergence=AECConvergenceMonitor(XVFHostAdapter(Path("/simulated/xvf_host"))))
 m.find_alsa_capture_device = lambda: "simulated"
 m.probe_capture_health = lambda _: SimpleNamespace(healthy=True)
 JaapjeAgent.print_devices = lambda _: None

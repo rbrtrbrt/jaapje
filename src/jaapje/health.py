@@ -4,6 +4,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from typing import Literal
 
 from .capture import CapturedAudio
 
@@ -35,6 +36,8 @@ class RuntimeHealth:
         self._faults: dict[str, int] = {}
         self._capture_delivery_age_ms: float | None = None
         self._capture_max_age_ms = 0.0
+        self._aec_state = "not_started"
+        self._aec_emitted_seconds: float | None = None
 
     def connection(self, state: str) -> None:
         if state not in CONNECTION_STATES:
@@ -68,6 +71,16 @@ class RuntimeHealth:
         if age_ms > MAX_CAPTURE_AGE_MS:
             self.fault("stale_capture")
 
+    def aec_convergence(
+        self,
+        state: Literal["monitoring", "converged", "failed"],
+        *,
+        emitted_seconds: float,
+    ) -> None:
+        with self._lock:
+            self._aec_state = state
+            self._aec_emitted_seconds = emitted_seconds
+
     def snapshot(self, final: bool = False) -> dict[str, object]:
         now = self._clock_ns()
         cutoff = now - int(FAULT_RECOVERY_SECONDS * 1_000_000_000)
@@ -75,11 +88,15 @@ class RuntimeHealth:
             self._faults = {name: at for name, at in self._faults.items() if at > cutoff}
             return {
                 "connection": self._connection,
-                "state": "degraded" if self._faults else "healthy",
+                "state": "degraded" if self._faults or self._aec_state == "failed" else "healthy",
                 "final": final,
                 "uptime_seconds": max(0.0, (now - self._started_at_ns) / 1_000_000_000),
                 "counters": dict(self._counters),
                 "faults": sorted(self._faults),
                 "capture_delivery_age_ms": self._capture_delivery_age_ms,
                 "capture_max_age_ms": self._capture_max_age_ms,
+                "aec_convergence": {
+                    "state": self._aec_state,
+                    "emitted_seconds": self._aec_emitted_seconds,
+                },
             }

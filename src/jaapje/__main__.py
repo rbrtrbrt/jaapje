@@ -6,12 +6,13 @@ import json
 import logging
 import os
 import signal
+from importlib.metadata import version
 from pathlib import Path
 
 from dotenv import load_dotenv
 from google.genai import types
 
-from .agent import JaapjeAgent, VadConfig
+from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
 from .audio import AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
 from .config import GateConfig, HardwareConfig
@@ -21,7 +22,7 @@ from .lifecycle import Cleanup, blocking
 from .tools import create_registry
 from .transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
 from .usb_watchdog import find_alsa_capture_device, probe_capture_health
-from .xvf import XVFPreflightError, preflight_hardware
+from .xvf import AECConvergenceMonitor, XVFPreflightError, preflight_hardware
 
 logger = logging.getLogger("jaapje")
 
@@ -52,6 +53,12 @@ async def main_async() -> None:
     load_dotenv(ENV_PATH)
 
     parser = argparse.ArgumentParser(description="Jaapje — voice-first AI assistant")
+    parser.add_argument(
+        "--model",
+        default=os.getenv("JAAPJE_GEMINI_MODEL", DEFAULT_MODEL),
+        help="Gemini Live model (then JAAPJE_GEMINI_MODEL in .env; "
+        f"default: {DEFAULT_MODEL}); no automatic fallback",
+    )
     parser.add_argument(
         "--input-device",
         default=None,
@@ -140,6 +147,65 @@ async def main_async() -> None:
     await _run(args)
 
 
+async def _run_monitored_session(agent: JaapjeAgent, convergence: AECConvergenceMonitor) -> None:
+    """Own hardware assurance across all provider sessions, including backoff."""
+    agent.hal.set_model_audio_observer(convergence.observe)
+    agent.health.aec_convergence("monitoring", emitted_seconds=convergence.emitted_seconds)
+
+    async def check_convergence() -> None:
+        try:
+            emitted = await convergence.run()
+        except Exception as exc:
+            agent.health.aec_convergence("failed", emitted_seconds=convergence.emitted_seconds)
+            agent.health.fault("aec_convergence_failure")
+            logger.error("[Jaapje] AEC convergence failed: %s", exc)
+            logger.info("[Health] %s", json.dumps(agent.health_snapshot(), sort_keys=True))
+            agent.hal.clear_playback()
+            agent.request_shutdown()
+            raise
+        agent.health.aec_convergence("converged", emitted_seconds=emitted)
+        logger.info("[Jaapje] AEC converged after %.3fs emitted model audio", emitted)
+        logger.info("[Health] %s", json.dumps(agent.health_snapshot(), sort_keys=True))
+
+    monitor = asyncio.create_task(check_convergence(), name="aec-convergence")
+    voice = asyncio.create_task(agent.run_session(), name="voice-runtime")
+    primary: BaseException | None = None
+    cleanup = Cleanup()
+    try:
+        watched = {monitor, voice}
+        while True:
+            done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+            # Inspect hardware first even if voice completion races its result.
+            if monitor in done:
+                monitor.result()
+                watched.remove(monitor)
+            if voice in done:
+                voice.result()
+                break
+    except BaseException as exc:
+        primary = exc
+    finally:
+        agent.request_shutdown()
+        if not voice.done():
+            # Give the existing per-session cleanup stages their bounded chance
+            # to finish before resorting to bounded task cancellation.
+            await cleanup.run("voice runtime stop", asyncio.shield(voice), timeout=25.0)
+        elif not voice.cancelled():
+            error = voice.exception()
+            if isinstance(error, Exception) and error is not primary:
+                cleanup.errors.append(error)
+        # Retrieve a monitor failure racing voice completion or cancellation.
+        if monitor.done() and not monitor.cancelled():
+            error = monitor.exception()
+            if isinstance(error, Exception) and error is not primary:
+                if primary is None or isinstance(primary, asyncio.CancelledError):
+                    primary = error
+                else:
+                    cleanup.errors.append(error)
+        await cleanup.tasks((monitor, voice))
+    cleanup.finish(primary)
+
+
 async def _run(args: argparse.Namespace) -> None:
     level = logging.DEBUG if os.getenv("JAAPJE_DEBUG") else logging.INFO
     console = ConsoleSink()
@@ -176,6 +242,7 @@ async def _run(args: argparse.Namespace) -> None:
         personality = Path(os.getenv("PERSONALITY_PATH", str(PERSONALITY_PATH))).read_text(
             encoding="utf-8"
         )
+        logger.info("[Jaapje] Gemini model: %s; google-genai: %s", args.model, version("google-genai"))
         hardware_config = HardwareConfig(xvf_host_path=resolve_xvf_host_path(args.xvf_host_path))
         try:
             preflight = preflight_hardware(hardware_config)
@@ -222,6 +289,7 @@ async def _run(args: argparse.Namespace) -> None:
             registry=create_registry(),
             api_key=api_key,
             personality_prompt=personality,
+            model=args.model,
             gate=gate,
             vad_config=VadConfig(
                 start_sensitivity=(
@@ -245,7 +313,7 @@ async def _run(args: argparse.Namespace) -> None:
             "\n=== Jaapje — Spraakgestuurd ===\nSpreek in de microfoon. Ctrl+C om te stoppen."
         )
         health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
-        await agent.run_session()
+        await _run_monitored_session(agent, preflight.convergence)
     except asyncio.CancelledError:
         # SIGINT/SIGTERM before session startup are also operator shutdown.
         pass

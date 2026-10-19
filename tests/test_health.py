@@ -108,3 +108,22 @@ def test_component_failures_are_structured_categories(name):
     health.fault(name)
     assert health.snapshot()["faults"] == [name]
     assert health.snapshot()["counters"][f"{name}s"] == 1
+
+
+def test_convergence_failure_remains_degraded_after_transient_fault_recovery():
+    now = [0]
+    health = RuntimeHealth(clock_ns=lambda: now[0])
+    health.aec_convergence("monitoring", emitted_seconds=0.0)
+    assert health.snapshot()["state"] == "healthy"
+    health.aec_convergence("converged", emitted_seconds=5.04)
+    assert health.snapshot()["aec_convergence"] == {
+        "state": "converged",
+        "emitted_seconds": 5.04,
+    }
+    health.aec_convergence("failed", emitted_seconds=15.0)
+    health.fault("aec_convergence_failure")
+    now[0] = int(FAULT_RECOVERY_SECONDS * 1_000_000_000)
+    snapshot = health.snapshot(final=True)
+    assert snapshot["faults"] == []
+    assert snapshot["state"] == "degraded"
+    assert snapshot["aec_convergence"] == {"state": "failed", "emitted_seconds": 15.0}

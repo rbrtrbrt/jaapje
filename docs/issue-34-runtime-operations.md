@@ -366,3 +366,92 @@ interruption/uninterrupted-reply acceptance trials were not run after this
 decision: two genuine interruptions were recorded, and no uninterrupted-reply
 trial was run on the final build.
 
+## Issue #37: live AEC convergence
+
+Static preflight checks the pinned host binary, firmware, and DSP configuration.
+It does **not** establish that the running echo filter has converged.
+`__main__._run_monitored_session()` owns one `AECConvergenceMonitor` for the voice
+runtime, outside Gemini's reconnect loop. A provider reconnect is not a hardware
+reset: cumulative emitted-audio accounting and the monitor survive it.
+
+Both model playback callbacks report `PlaybackRender.emitted_model_bytes` with the
+mono hardware playback format, after resampling and before any stereo duplication.
+Queued audio, padding, interrupted/overflow-discarded backlog, and general-purpose
+tone playback do not advance warm-up. This measures model PCM handed to PortAudio
+for rendering, not acoustic quality or word-level proof of audibility.
+
+The existing read-only policy is unchanged: no query before **five cumulative
+seconds** of emitted model audio, then one query per newly available whole emitted
+second, through **15 cumulative seconds**. Silence and short replies can leave the
+monitor pending indefinitely without failure; this is not a startup or wall-clock
+deadline. No pre-speech convergence requirement is imposed. Control reads run in a
+worker, retain the five-second command timeout and serialized command pacing, and
+never write/reset DSP settings.
+
+Health snapshots include `aec_convergence.state`: `not_started`, `monitoring`,
+`converged`, or `failed`, with `emitted_seconds` sampled at the state transition
+(`null` before monitoring starts). Success/failure also emits an immediate health
+snapshot, so a short run need not wait for periodic reporting. Success retires the
+monitor task without interrupting ordinary voice interaction. A failed hardware
+read or false convergence through the emitted-audio deadline sets the persistent
+failed health state and `aec_convergence_failure`, logs the existing remediation,
+clears playback, requests coordinated shutdown, and exits nonzero. It is not a
+Gemini fault and is never retried by the provider reconnect loop.
+
+The runtime gives normal session cleanup a bounded 25-second allowance before
+bounded task cancellation; independent final audio/sink cleanup still follows.
+The existing per-stage cleanup limits remain in force. Shutdown before warm-up
+leaves state `monitoring`, not `converged` and not a convergence failure. A
+successful chip convergence flag is not full acoustic qualification and does not
+change the known #36 short-interjection limit.
+
+### Verification — 2026-10-19
+
+`task check` passed: Ruff, strict Pyright (**0 errors/warnings**), **269 pytest
+tests**, and the real-device AudioHAL smoke (**96,000 bytes in 3.01 seconds**, tone
+playback completed). One existing Google SDK `_UnionGenericAlias` deprecation
+warning remains. ALSA/JACK enumeration warnings did not prevent audio operation.
+Separate explicit go-aheads preceded the audio check and live Gemini trial.
+
+The hardware-free runtime reproduction used actual entrypoint ownership and HAL
+callbacks: six rendered model seconds produced zero convergence queries before
+the fix, then exactly one query and `converged` health afterwards. Integrated
+regressions in `tests/test_convergence_runtime.py` exercise real agent decoding,
+HAL rendering, monitor, and host adapter with simulated device/provider endpoints:
+warm-up versus queue/padding/silence, continued voice interaction after success,
+pending monitor ownership across GoAway and fresh capture delivery, false results
+through 15 emitted seconds, malformed/failed/timed-out reads, independent cleanup
+failures, control-read isolation from capture, cancellation/races, and nonzero CLI
+exit. Playback regressions cover both output modes, 24-to-16 kHz resampling,
+partial padding, interrupted/overflow-discarded backlog, and non-model output.
+
+Supervised real-device trial, about **5.5 minutes**:
+
+- Shared XVF3800 input/output, firmware **2.0.9**, pinned host revision
+  `e4c2073e1470180746580a6ba5468c9bf45026e1`; static preflight passed.
+  Gate remained **-26 dBFS / 600 ms / 280 ms / 800 ms**, 40 ms capture.
+- Initial silence left convergence `monitoring`, with healthy capture and no
+  wall-time convergence failure. Actual model playback subsequently produced
+  `converged` at **5.040 cumulative emitted seconds**, with an immediate healthy
+  structured report while the rest of the reply remained queued.
+- The user reported **2/2 ordinary replies completed normally** before reconnect,
+  including a `get_time` invocation after convergence.
+- An in-memory throwaway receive wrapper ended receive once, exercising normal
+  session cleanup, the existing reconnect backoff, and fresh capture. This was
+  controlled receive completion, not a real provider-issued GoAway. Convergence
+  health retained the original **5.040-second** result. The user reported **1/1
+  normal audible answer** after reconnect.
+- SIGTERM stopped the process with exit **0**. Final health: `stopped`, `healthy`,
+  convergence `converged`, both streams closed, **2 sessions / 1 reconnect**.
+  No capture drops/gaps, playback underruns/overflows, callback-status faults,
+  sink loss/failure, or cleanup failures were reported. Maximum delivered capture
+  age was approximately **118.4 ms**. Receive exit to final health took about
+  **0.14 seconds**.
+- Transcript persistence stayed disabled; no PCM/transcript files or runner script
+  were created. Normal terminal output contained conversation text.
+
+Live failure/timeout injection and reconnect during incomplete warm-up were not
+performed on hardware; those paths are covered by deterministic integrated
+regressions. Distance, room noise, and speaker gain were not measured. This is a
+functional smoke, not acoustic qualification or a new #36 audible-barge-in trial.
+

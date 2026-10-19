@@ -33,13 +33,12 @@ SAMPLE_WIDTH = 2
 FRAMES_PER_BUFFER = INPUT_SAMPLE_RATE * CAPTURE_FRAME_MS // 1000
 FORMAT = pyaudio.paInt16
 
-MAX_PLAYBACK_SECONDS = 30
-"""Playback ring-buffer bound (matches aec-jaapje's default --max-playback-ms).
+MAX_PLAYBACK_BYTES = 50_000_000
+"""Fixed 50 MB playback ring-buffer payload, preallocated per AudioHAL.
 
-Not exposed via CLI — jaapje's prior ad hoc bytearray buffer had no bound at
-all, so this is generous on purpose: large enough that a real Gemini
-response never truncates against it, just finite so InterruptiblePCMBuffer
-has a capacity to enforce.
+Queued PCM is mono at the hardware playback rate. At 16 kHz PCM16 this holds
+1,562.5 seconds; generation faster than playback can still fill it. Overflow
+retains the newest frames and discards older queued audio; see issue #41.
 """
 
 PLAY_IDLE_TIMEOUT_SECONDS = 0.5
@@ -374,11 +373,10 @@ class AudioHAL:
         )
         self._playback = InterruptiblePCMBuffer(
             format=self._playback_format,
-            capacity_bytes=self._playback_format.sample_rate
-            * self._playback_format.frame_bytes
-            * MAX_PLAYBACK_SECONDS,
+            capacity_bytes=MAX_PLAYBACK_BYTES,
         )
         self._playback_activity = PlaybackActivity()
+        self._model_audio_observer: Callable[[int, PCMFormat], None] | None = None
         self._playback_meta_lock = threading.Lock()
         self._playback_started_at: float | None = None
         self._play_last_enqueue: float = 0.0
@@ -390,6 +388,14 @@ class AudioHAL:
             sample_width=cfg.sample_width,
         )
         self._capture_bridge: CaptureBridge | None = None
+
+    def set_model_audio_observer(self, observer: Callable[[int, PCMFormat], None] | None) -> None:
+        """Configure emitted-model accounting before starting audio streams.
+
+        Stream callbacks capture this observer at setup. It must stay bounded
+        and must not perform control I/O.
+        """
+        self._model_audio_observer = observer
 
     def is_playing(self) -> bool:
         return self._playback.snapshot().queued_bytes > 0
@@ -718,6 +724,7 @@ class AudioHAL:
         pa = self._ensure_initialized()
         cfg = self.config
         chunk_size = cfg.frames_per_buffer * cfg.sample_width * cfg.channels
+        observer = self._model_audio_observer
 
         def _callback(
             _in_data: bytes | None,
@@ -728,6 +735,8 @@ class AudioHAL:
             self._observe_callback_status(_status)
             render = self._playback.render(chunk_size)
             self._playback_activity.observe(render)
+            if observer is not None:
+                observer(render.emitted_model_bytes, self._playback_format)
             if render.queued_bytes == 0:
                 with self._playback_meta_lock:
                     last_enqueue = self._play_last_enqueue
@@ -751,6 +760,7 @@ class AudioHAL:
         pa = self._ensure_initialized()
         cfg = self.config
         mono_chunk_size = cfg.frames_per_buffer * cfg.sample_width * cfg.channels
+        observer = self._model_audio_observer
 
         def _callback(
             in_data: bytes | None,
@@ -766,6 +776,8 @@ class AudioHAL:
             # Output: queued data is mono; hardware stream is stereo.
             render = self._playback.render(mono_chunk_size)
             self._playback_activity.observe(render)
+            if observer is not None:
+                observer(render.emitted_model_bytes, self._playback_format)
             mono = render.data
 
             # The XVF3800 USB firmware exposes two processed input channels:

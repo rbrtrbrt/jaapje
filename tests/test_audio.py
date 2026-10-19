@@ -1,6 +1,7 @@
 import asyncio
 import struct
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import cast
 
 import pyaudio
@@ -13,6 +14,7 @@ from jaapje.capture import CaptureBridgeClosed
 from jaapje.domain import PCMFormat
 from jaapje.playback import InterruptiblePCMBuffer, PlaybackActivity
 from jaapje.tools import create_registry
+from jaapje.xvf import AECConvergenceMonitor, XVFHostAdapter
 
 
 class FakeStream:
@@ -99,6 +101,146 @@ def capture_pcm(hal, value, *, duplex):
     mono = struct.pack("<h", value) * hal.config.frames_per_buffer
     hardware = struct.pack("<hh", -value, value) * hal.config.frames_per_buffer
     return (hardware if duplex else mono), mono
+
+
+def test_general_output_callback_does_not_contribute_to_convergence(audio):
+    hal, backend = audio
+    monitor = AECConvergenceMonitor(XVFHostAdapter(Path("/unused-xvf-host")))
+    hal.set_model_audio_observer(monitor.observe)
+    tone = struct.pack("<h", 1234) * hal.config.frames_per_buffer
+    hal.start_output_stream(lambda: tone)
+    stream = backend.streams[-1]
+    for _ in range(125):
+        assert stream.emit()[0] == tone
+    assert monitor.emitted_seconds == 0.0
+    assert monitor.next_query_second() is None
+    hal.stop_output_stream()
+    # Clearing an observer before the next model stream disables observation.
+    hal.set_model_audio_observer(None)
+    hal.enqueue_audio(tone, 16000)
+    backend.streams[-1].emit()
+    assert monitor.emitted_seconds == 0.0
+    hal.shutdown()
+
+
+@pytest.mark.parametrize("duplex", [True, False])
+def test_convergence_warmup_counts_rendered_resampled_mono_once(audio, duplex):
+    hal, backend = audio
+    if not duplex:
+        hal.set_output_device(2)
+
+    async def read_convergence():
+        return True
+
+    monitor = AECConvergenceMonitor(
+        XVFHostAdapter(Path("/unused-xvf-host")),
+        poll_interval_seconds=0.001,
+        read_convergence=read_convergence,
+    )
+    hal.set_model_audio_observer(monitor.observe)
+
+    async def scenario():
+        convergence = asyncio.create_task(monitor.run())
+        await asyncio.sleep(0)
+        if duplex:
+            hal.start_input_stream()
+        # Five seconds at Gemini's source rate become exactly 80,000 mono
+        # hardware frames, not 120,000 source frames or 160,000 stereo frames.
+        hal.enqueue_audio(struct.pack("<h", 1234) * 120000, 24000)
+        stream = backend.streams[-1]
+        assert monitor.emitted_seconds == 0.0
+        assert monitor.next_query_second() is None
+        for _ in range(124):
+            output, _ = stream.emit()
+            assert output == struct.pack("<h", 1234) * (1280 if duplex else 640)
+        assert monitor.emitted_seconds == 4.96
+        assert monitor.next_query_second() is None
+        await asyncio.sleep(0)
+        assert not convergence.done()
+        stream.emit()
+        assert monitor.emitted_seconds == 5.0
+        assert await asyncio.wait_for(convergence, timeout=1) == 5.0
+        # Empty callbacks render padding, not additional model duration.
+        stream.emit()
+        stream.emit()
+        assert monitor.emitted_seconds == 5.0
+        assert monitor.next_query_second() is None
+        hal.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("duplex", [True, False])
+def test_convergence_excludes_partial_padding_and_interrupted_backlog(audio, duplex):
+    hal, backend = audio
+    if not duplex:
+        hal.set_output_device(2)
+    monitor = AECConvergenceMonitor(XVFHostAdapter(Path("/unused-xvf-host")))
+    observations = []
+
+    def observe(byte_count, format):
+        observations.append((byte_count, format))
+        monitor.observe(byte_count, format)
+
+    hal.set_model_audio_observer(observe)
+
+    async def scenario():
+        if duplex:
+            hal.start_input_stream()
+        hal.enqueue_audio(struct.pack("<h", 1234) * 240, 24000)
+        stream = backend.streams[-1]
+        output, _ = stream.emit()
+        channels = 2 if duplex else 1
+        assert output == (struct.pack("<h", 1234) * 160 * channels + bytes(480 * 2 * channels))
+        assert observations == [(320, PCMFormat(16000, 1, 2))]
+        assert monitor.emitted_seconds == 0.01
+        hal.enqueue_audio(struct.pack("<h", 2345) * 24000, 24000)
+        hal.clear_playback()
+        output, _ = stream.emit()
+        assert output == bytes(640 * 2 * channels)
+        assert observations == [
+            (320, PCMFormat(16000, 1, 2)),
+            (0, PCMFormat(16000, 1, 2)),
+        ]
+        assert monitor.emitted_seconds == 0.01
+        assert monitor.next_query_second() is None
+        hal.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("duplex", [True, False])
+def test_convergence_excludes_overflow_discarded_backlog(audio, duplex):
+    hal, backend = audio
+    hal._playback = InterruptiblePCMBuffer(
+        format=PCMFormat(sample_rate=16000, channels=1, sample_width=2),
+        capacity_bytes=1280,
+    )
+    if not duplex:
+        hal.set_output_device(2)
+    monitor = AECConvergenceMonitor(XVFHostAdapter(Path("/unused-xvf-host")))
+    hal.set_model_audio_observer(monitor.observe)
+
+    async def scenario():
+        if duplex:
+            hal.start_input_stream()
+        hal.enqueue_audio(struct.pack("<h", 1111) * 641, 16000)
+        hal.finish_turn()
+        # The new turn displaces all queued audio before physical rendering.
+        hal.enqueue_audio(struct.pack("<h", 2222) * 641, 16000)
+        assert hal.health_snapshot()["playback_overflow_bytes"] == 1280
+        assert monitor.emitted_seconds == 0.0
+        stream = backend.streams[-1]
+        output, _ = stream.emit()
+        assert output == struct.pack("<h", 2222) * (1280 if duplex else 640)
+        assert monitor.emitted_seconds == 0.04
+        hal.clear_playback()
+        stream.emit()
+        assert monitor.emitted_seconds == 0.04
+        assert monitor.next_query_second() is None
+        hal.shutdown()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("duplex", [True, False])
@@ -674,7 +816,9 @@ def test_local_barge_in_yields_before_network_and_preserves_next_reply(audio, te
             await session.deliver(model_audio(1200))
             if terminal == "already_complete":
                 await session.deliver(
-                    types.LiveServerMessage(server_content=types.LiveServerContent(turn_complete=True))
+                    types.LiveServerMessage(
+                        server_content=types.LiveServerContent(turn_complete=True)
+                    )
                 )
             for index in range(7):
                 hardware, expected = capture_pcm(hal, 4000 + index, duplex=True)

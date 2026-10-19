@@ -19,7 +19,7 @@ Not yet implemented: wiring the wake-word detector into the main run loop (today
 ## Tech stack
 
 - **Python 3.14**, single-process production runtime — no TypeScript, no Bun, no separate services. Vendored examples may contain other languages.
-- [`google-genai`](https://pypi.org/project/google-genai/) 2.x for the Gemini Live API (`gemini-3.1-flash-live-preview`), bidirectional audio + tool calling over one WebSocket session.
+- [`google-genai`](https://pypi.org/project/google-genai/) 2.x for the Gemini Live API (`gemini-3.8-live` by default), bidirectional audio + tool calling over one WebSocket session.
 - `pyaudio` for audio I/O, `livekit-wakeword` (ONNX, conv-attention) for local wake word detection.
 - `httpx` for RSS/news and `curl-cffi` plus `selectolax` for the standalone NRC binding.
 - `uv` for dependency management, `ruff` for lint/format, `pyright` (strict mode) for type checking, [Task](https://taskfile.dev) as the command runner.
@@ -37,7 +37,22 @@ task start                      # or: task start -- --input-device XVF3800
 
 On first run, `jaapje` prints available audio devices — pass `--input-device`/`--output-device` (an index, or a name fragment like `XVF3800`) if the wrong mic/speaker is picked by default. Prefer the name: ALSA device indices shift across a USB re-plug.
 
+`--model` selects the Gemini Live model, overriding `JAAPJE_GEMINI_MODEL` in the environment or `.env`. Unset uses `gemini-3.8-live`. Startup logs the selected model and installed SDK version; rejected model/access/configuration stops with an error, never a fallback. Tools explicitly use blocking execution on both models.
+
+```bash
+# Default Gemini 3.8
+task start -- --input-device XVF3800 --output-device XVF3800
+# Explicit rollback to the previous model, overriding .env
+task start -- --model gemini-3.1-flash-live-preview --input-device XVF3800 --output-device XVF3800
+```
+
+The [Gemini 3.8 spike findings](docs/spike-35-gemini-38-findings.md) record SDK/access compatibility, pricing, real-device comparisons, and limits. Gemini 3.8 became the default by explicit operator decision after the trial. Both models overflowed playback storage during long replies, and 3.8 misstated a returned time in one trial. These remain evaluation concerns; the default change does not establish production qualification.
+
 Capture is session-scoped: when a Gemini session ends, Jaapje closes the capture stream and opens a fresh one for the next session. With the same selected input/output device, capture owns one shared full-duplex stream; shutdown drains queued playback before closing it. Stream teardown errors are surfaced and audio reuse is blocked until the process restarts, rather than replacing state that a callback might still use. See [issue #33's lifecycle research and verification](docs/issue-33-stream-lifecycle-research.md).
+
+Playback storage preallocates **50 MB (50,000,000 bytes)** of RAM per `AudioHAL`, storing mono 16 kHz PCM16—about 26 minutes of queued audio. Stereo duplication happens only at hardware rendering. This replaces the trial's 30-second bound; overflow still discards the oldest queued audio. The deliberate pacing/backpressure/overflow policy remains [issue #41](../../issues/41).
+
+Static XVF3800 preflight validates configuration, not filter convergence. The runtime separately monitors convergence after actual model playback and keeps that accounting across reconnects; failure stops the process with remediation. See [live AEC convergence](docs/issue-34-runtime-operations.md#issue-37-live-aec-convergence).
 
 Capture buffers now contain 640 samples at 16 kHz (40 ms), matching the speech gate's calibrated frame duration. The gate retains the unchanged -26 dBFS / 600 ms window / 280 ms active / 800 ms pre-roll defaults. When the gate confirms speech during playback, Jaapje clears its playback queue locally instead of waiting for Gemini's interruption event. Its confirmation log reports captured PCM duration, **not** speech-onset-to-speaker-silence latency. **Known limit:** a short interjection such as “Stop” is too brief for the gate. In the measured trial, Jaapje stopped about 1.3 s after speech began. See [timing correction and trial results](docs/issue-34-runtime-operations.md#issue-36-capturegate-duration-correction) and [issue #36](../../issues/36).
 

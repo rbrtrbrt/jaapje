@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 from .audio import AudioHAL, PlaybackSpeechGate, apply_gain
 from .capture import CaptureBridgeClosed
@@ -31,6 +31,8 @@ from .tools import ToolRegistry, declarations
 from .transcript import ConversationTranscript
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MODEL = "gemini-3.8-live"
 
 
 @dataclass
@@ -63,7 +65,7 @@ class JaapjeAgent:
         registry: ToolRegistry,
         api_key: str,
         personality_prompt: str = PERSONALITY_PROMPT,
-        model: str = "gemini-3.1-flash-live-preview",
+        model: str = DEFAULT_MODEL,
         vad_config: VadConfig | None = None,
         gate: PlaybackSpeechGate | None = None,
         health: RuntimeHealth | None = None,
@@ -181,12 +183,16 @@ class JaapjeAgent:
                 except asyncio.CancelledError:
                     if not self._shutdown:
                         raise
-            except Exception:
+            except Exception as exc:
                 if self._shutdown:
                     raise
                 self.health.increment("session_failures")
                 self.health.fault("connection_failure")
-                logger.error("[Jaapje] Sessie mislukt; opnieuw verbinden")
+                logger.error(
+                    "[Jaapje] Sessie met model %s mislukt (%s); opnieuw verbinden",
+                    self.model,
+                    type(exc).__name__,
+                )
             finally:
                 cleanup = Cleanup()
                 await cleanup.tasks((connection, stopped))
@@ -201,6 +207,7 @@ class JaapjeAgent:
         client: Any = None
         session_cm: Any = None
         entered = False
+        setup_rejected = False
         tasks: list[asyncio.Task[None]] = []
         primary: BaseException | None = None
         cleanup = Cleanup()
@@ -230,6 +237,22 @@ class JaapjeAgent:
                 raise RuntimeError("audio sender stopped unexpectedly")
         except BaseException as exc:
             primary = exc
+            if not entered and isinstance(exc, (errors.APIError, ValueError)):
+                # The SDK maps rejected Live setup websocket closes to APIError.
+                # Retry transient transport/quota failures, not invalid setup/access.
+                setup_rejected = isinstance(exc, ValueError) or exc.code in {
+                    400, 401, 403, 404, 1007, 1008
+                }
+                detail = str(exc).replace(self.api_key, "[REDACTED]") if self.api_key else str(exc)
+                logger.error(
+                    "[Jaapje] Gemini setup afgewezen voor model %s (%s): %s; %s",
+                    self.model,
+                    type(exc).__name__,
+                    detail,
+                    "controleer modeltoegang en sessieconfiguratie; geen fallback"
+                    if setup_rejected
+                    else "opnieuw verbinden",
+                )
         finally:
             await cleanup.tasks(tasks)
             # Drain while duplex callbacks still own the speaker, then stop both
@@ -265,6 +288,10 @@ class JaapjeAgent:
                 # An operator stop is expected; cleanup failure is not. Do not
                 # let the outer stop race swallow a failed resource release.
                 primary = None
+        # Signal only after cleanup: otherwise the stop waiter can cancel this
+        # task mid-cleanup and swallow the setup error as an operator stop.
+        if setup_rejected:
+            self.request_shutdown()
         cleanup.finish(primary)
 
     def say(self, text: str) -> None:

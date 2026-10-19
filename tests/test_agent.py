@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from google.genai import errors
 
 from jaapje import agent as agent_module
 from jaapje import audio as audio_module
@@ -198,3 +199,68 @@ class TestSessionTeardown:
         assert pa.streams[0].stop_calls == 1
         assert pa.streams[0].closed
         assert agent.hal._capture_bridge is not None
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404, 1007, 1008, 429, 1006, 1011])
+def test_rejected_setup_stops_only_for_permanent_errors_and_releases_clients(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, code: int
+) -> None:
+    pa = SimulatedPortAudio()
+    agent = make_agent(monkeypatch, pa)
+    agent.api_key = "private-api-key"
+    agent.model = "operator-selected-model"
+    rejection = errors.APIError(code, {"message": "model/config rejected private-api-key"})
+    permanent = code in {400, 401, 403, 404, 1007, 1008}
+    clients = []
+
+    class Client:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.closed = False
+            self.async_closed = False
+            self.aio = SimpleNamespace(
+                live=SimpleNamespace(connect=lambda **_kwargs: self),
+                aclose=self.aclose,
+            )
+            clients.append(self)
+
+        async def __aenter__(self) -> object:
+            if len(clients) == 1:
+                raise rejection
+            return object()
+
+        async def __aexit__(self, *_args: object) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            self.async_closed = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    async def receive(_session: object, current: JaapjeAgent) -> None:
+        current.request_shutdown()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent_module.genai, "Client", Client)
+    monkeypatch.setattr(agent_module, "_receive_messages", receive)
+
+    async def run() -> None:
+        try:
+            if permanent:
+                with pytest.raises(errors.APIError) as caught:
+                    await asyncio.wait_for(agent.run_session(), timeout=5)
+                assert caught.value is rejection
+            else:
+                await asyncio.wait_for(agent.run_session(), timeout=5)
+        finally:
+            await agent.shutdown()
+
+    asyncio.run(run())
+    assert len(clients) == (1 if permanent else 2)
+    assert all(client.closed and client.async_closed for client in clients)
+    assert len(pa.streams) == (0 if permanent else 1)
+    assert all(stream.closed for stream in pa.streams)
+    assert agent.model == "operator-selected-model"
+    assert "operator-selected-model" in caplog.text
+    assert "model/config rejected" in caplog.text
+    assert "private-api-key" not in caplog.text
