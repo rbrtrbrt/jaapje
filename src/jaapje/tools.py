@@ -11,12 +11,15 @@ from google.genai import types
 from .memory import (
     PERSONALITY_MODES,
     PREFERENCE_KEYS,
+    SUPPORTED_NEWSPAPERS,
     AddNote,
     MemoryResult,
     MemoryWorker,
     RemoveNote,
+    SetNewspaperProgress,
     SetPersonFact,
     SetPreference,
+    UpdateBookProgress,
 )
 from .provenance import CallContext
 
@@ -47,6 +50,8 @@ def create_registry(memory: MemoryWorker) -> ToolRegistry:
     registry.register("setPersonFact", _set_person_fact(memory))
     registry.register("addNote", _add_note(memory))
     registry.register("removeNote", _remove_note(memory))
+    registry.register("updateBookProgress", _update_book_progress(memory))
+    registry.register("setNewspaperProgress", _set_newspaper_progress(memory))
     return registry
 
 
@@ -270,6 +275,61 @@ def declarations() -> list[types.Tool]:
                         required=["id"],
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="updateBookProgress",
+                    behavior=types.Behavior.BLOCKING,
+                    description=(
+                        "Slaat op waar de gebruiker in een luisterboek is: titel, schrijver, "
+                        "hoofdstuk en positie in seconden binnen dat hoofdstuk. Alleen gebruiken "
+                        "met een echte, bekende positie (bijvoorbeeld als de gebruiker die zelf "
+                        "noemt); verzin nooit een positie. Terugspoelen telt ook. Gebruik de "
+                        "titel en schrijver precies zoals in het geheugenoverzicht als het boek "
+                        "daar al staat."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "book": types.Schema(type=types.Type.STRING, description="Titel."),
+                            "author": types.Schema(
+                                type=types.Type.STRING, description="Schrijver."
+                            ),
+                            "chapter": types.Schema(
+                                type=types.Type.INTEGER, description="Hoofdstuk, vanaf 1."
+                            ),
+                            "position": types.Schema(
+                                type=types.Type.NUMBER,
+                                description="Seconden vanaf het begin van het hoofdstuk.",
+                            ),
+                        },
+                        required=["book", "author", "chapter", "position"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="setNewspaperProgress",
+                    behavior=types.Behavior.BLOCKING,
+                    description=(
+                        "Noteert dat één artikel uit een krantenuitgave is voorgelezen, zodat "
+                        "het niet nog eens wordt voorgelezen. Alleen gebruiken met het echte "
+                        "artikel-ID van de krant; verzin er nooit een."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "source": types.Schema(
+                                type=types.Type.STRING, enum=list(SUPPORTED_NEWSPAPERS)
+                            ),
+                            "date": types.Schema(
+                                type=types.Type.STRING,
+                                description="Datum van de krantenuitgave, JJJJ-MM-DD.",
+                            ),
+                            "articleId": types.Schema(
+                                type=types.Type.STRING,
+                                description="Het artikel-ID van de krant, ongewijzigd.",
+                            ),
+                        },
+                        required=["source", "date", "articleId"],
+                    ),
+                ),
             ],
         ),
     ]
@@ -420,3 +480,48 @@ def _note_number(value: object) -> int | None:
     if isinstance(value, str) and value.strip().isdecimal():
         return int(value)
     return None
+
+
+def _update_book_progress(memory: MemoryWorker) -> ToolHandler:
+    async def update_book_progress(args: dict[str, Any], context: CallContext) -> dict[str, object]:
+        book, author = args.get("book"), args.get("author")
+        chapter, position = args.get("chapter"), args.get("position")
+        if (
+            not isinstance(book, str)
+            or not isinstance(author, str)
+            or not isinstance(chapter, int | float)
+            or not isinstance(position, int | float)
+            or isinstance(chapter, bool)
+            or isinstance(position, bool)
+        ):
+            result = MemoryResult(
+                status="invalid_input",
+                message="Geef titel en schrijver als tekst en hoofdstuk en positie als getal. "
+                "Er is niets opgeslagen.",
+            )
+        else:
+            command = UpdateBookProgress(
+                book=book, author=author, chapter=chapter, position=position
+            )
+            result = await memory.apply(command, context)
+        return result.to_json()
+
+    return update_book_progress
+
+
+def _set_newspaper_progress(memory: MemoryWorker) -> ToolHandler:
+    async def set_newspaper_progress(
+        args: dict[str, Any], context: CallContext
+    ) -> dict[str, object]:
+        source, day, article = args.get("source"), args.get("date"), args.get("articleId")
+        if not isinstance(source, str) or not isinstance(day, str) or not isinstance(article, str):
+            result = MemoryResult(
+                status="invalid_input",
+                message="Geef krant, datum en artikel-ID als tekst. Er is niets opgeslagen.",
+            )
+        else:
+            command = SetNewspaperProgress(source=source, date=day, article_id=article)
+            result = await memory.apply(command, context)
+        return result.to_json()
+
+    return set_newspaper_progress

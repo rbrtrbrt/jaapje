@@ -13,6 +13,7 @@ from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
 from ._notes import AddNote, RemoveNote
 from ._people import SetPersonFact
 from ._preferences import PERSONALITY_MODES, PREFERENCE_KEYS, SetPreference
+from ._progress import SUPPORTED_NEWSPAPERS, SetNewspaperProgress, UpdateBookProgress
 from ._results import JsonScalar, MemoryContext, MemoryResult, MemoryStatus
 from ._store import MemoryCommand, MemoryStore
 from ._worker import MemoryWorker
@@ -24,6 +25,7 @@ __all__ = [
     "AdminDomain",
     "AdminRecord",
     "AddNote",
+    "SUPPORTED_NEWSPAPERS",
     "JsonScalar",
     "MemoryCommand",
     "MemoryContext",
@@ -34,5 +36,7 @@ __all__ = [
     "RawRecord",
     "SetPersonFact",
     "RemoveNote",
+    "SetNewspaperProgress",
     "SetPreference",
+    "UpdateBookProgress",
 ]

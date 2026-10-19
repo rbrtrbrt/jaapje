@@ -34,6 +34,16 @@ from ._people import NAMESPACE as PEOPLE
 from ._people import SetPersonFact, validate_person_fact, write_person_fact
 from ._preferences import NAMESPACE as PREFERENCES
 from ._preferences import SetPreference, validate_preference, write_preference
+from ._progress import NAMESPACE as BOOKS
+from ._progress import (
+    SetNewspaperProgress,
+    UpdateBookProgress,
+    local_date,
+    validate_book_progress,
+    validate_newspaper_progress,
+    write_book_progress,
+    write_newspaper_progress,
+)
 from ._results import (
     MemoryContext,
     MemoryResult,
@@ -51,12 +61,14 @@ from ._storage import (
     root_directory,
 )
 
-type MemoryCommand = SetPreference | SetPersonFact | AddNote | RemoveNote
+type MemoryCommand = (
+    SetPreference | SetPersonFact | AddNote | RemoveNote | UpdateBookProgress | SetNewspaperProgress
+)
 """Closed union of domain commands; never a generic (path, text) write."""
 
 NAMESPACES: tuple[Namespace, ...] = (
     PEOPLE,
-    Namespace("books", "Boeken", "geen boeken bekend"),
+    BOOKS,
     PREFERENCES,
     NOTES,
     HABITS,
@@ -143,7 +155,8 @@ class MemoryStore:
         """Validate the complete request, then publish under the writer lock.
 
         ``context`` is trusted provenance; preferences record none, notes
-        derive dates from its input time and deduplicate on its call ID.
+        derive dates from its input time and deduplicate on its call ID,
+        progress takes ``last_played_at`` and the local "today" from ``input_at``.
         """
         match command:
             case SetPreference():
@@ -166,6 +179,18 @@ class MemoryStore:
                 if isinstance(removal, MemoryResult):
                     return removal
                 return self._locked(lambda root_fd: remove_note(root_fd, removal))
+            case UpdateBookProgress():
+                book = validate_book_progress(command)
+                if isinstance(book, MemoryResult):
+                    return book
+                played = context.input_at
+                return self._locked(lambda root_fd: write_book_progress(root_fd, book, played))
+            case SetNewspaperProgress():
+                today = local_date(context.input_at)
+                paper = validate_newspaper_progress(command, today)
+                if isinstance(paper, MemoryResult):
+                    return paper
+                return self._locked(lambda root_fd: write_newspaper_progress(root_fd, paper, today))
 
     def _locked(self, write: Callable[[int], MemoryResult]) -> MemoryResult:
         """Run ``write`` holding the shared writer lock; map storage failures
