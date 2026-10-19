@@ -13,32 +13,25 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
-from ._preferences import FALLBACK_NEWSPAPER, FALLBACK_PERSONALITY, PERSONALITY_STYLES
-from ._results import MemoryContext, MemoryResult, WriteContext
-from ._store import MemoryCommand, MemoryStore, outcome_uncertain, unavailable
+from ..provenance import CallContext
+from ._context import UNAVAILABLE_INSTRUCTION
+from ._results import MemoryContext, MemoryResult, outcome_uncertain, unavailable
+from ._store import MemoryCommand, MemoryStore
 
 logger = logging.getLogger(__name__)
 
 STORAGE_TIMEOUT_SECONDS = 3.0
 QUEUE_CAPACITY = 8
 
-UNAVAILABLE_INSTRUCTION = f"""# Geheugen
-
-Het geheugen is nu niet beschikbaar. Gebruik de standaardinstellingen (persoonlijkheid \
-{FALLBACK_PERSONALITY}, krant {FALLBACK_NEWSPAPER}) zonder te zeggen dat je de gebruiker niet \
-kent. Mislukt het opslaan van een voorkeur, zeg dat dan eerlijk.
-
-{PERSONALITY_STYLES[FALLBACK_PERSONALITY]}"""
-
-_BUSY = MemoryResult(
-    status="unavailable",
-    message="Een eerdere wijziging in het geheugen is nog niet afgerond; er is niets "
-    "opgeslagen. Probeer het straks opnieuw.",
-)
-
 type _Job = tuple[Callable[[MemoryStore], Any], concurrent.futures.Future[Any]]
+type _Channel = Literal["initialize", "write", "read"]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class _RejectedError(Exception):
@@ -47,7 +40,7 @@ class _RejectedError(Exception):
         self.category = category
 
 
-class _TimeoutError(Exception):
+class _DeadlineError(Exception):
     def __init__(self, *, started: bool) -> None:
         super().__init__("memory operation timed out")
         self.started = started
@@ -61,18 +54,22 @@ def _consume(task: asyncio.Future[Any]) -> None:
 class MemoryWorker:
     """Async facade over ``MemoryStore`` for the runtime and tool handlers.
 
-    ``snapshot()`` is health-safe: states, counts and fixed categories only,
-    never paths, keys, values or exception text.
+    ``clock`` supplies the ``now`` passed to ``initialize``/``session_context``;
+    writes take their time from ``CallContext.input_at`` instead. ``snapshot()``
+    is health-safe: states, counts and fixed categories only, never paths,
+    keys, values or exception text.
     """
 
     def __init__(
         self,
         store: MemoryStore,
         *,
+        clock: Callable[[], datetime] = _utc_now,
         timeout: float = STORAGE_TIMEOUT_SECONDS,
         capacity: int = QUEUE_CAPACITY,
     ) -> None:
         self._store = store
+        self._clock = clock
         self._timeout = timeout
         self._capacity = capacity
         self._condition = threading.Condition()
@@ -80,8 +77,11 @@ class MemoryWorker:
         self._closing = False
         self._unsettled = 0
         self._initialized: bool | None = None
-        self._conflicts = 0
-        self._failure: str | None = None
+        # Startup sees every fixed topic; each connection rescans preferences.
+        self._skeleton_conflicts: frozenset[str] = frozenset()
+        self._context_conflicts: frozenset[str] = frozenset()
+        # Each channel's failure clears only on that channel's next success.
+        self._failures: dict[_Channel, str] = {}
         self._counters = {
             "writes": 0,
             "write_failures": 0,
@@ -93,70 +93,80 @@ class MemoryWorker:
         self._thread.start()
 
     async def initialize(self) -> MemoryResult:
+        now = self._clock()
         try:
-            result: MemoryResult = await self._submit(MemoryStore.initialize, mutation=True)
+            result: MemoryResult = await self._submit(
+                lambda store: store.initialize(now), mutation=True
+            )
         except _RejectedError as exc:
             result = unavailable(exc.category)
-        except _TimeoutError as exc:
+        except _DeadlineError as exc:
             result = outcome_uncertain() if exc.started else unavailable("timeout")
         except Exception as exc:
             logger.error("[Geheugen] Initialiseren mislukt (%s)", type(exc).__name__)
             result = unavailable("storage_error")
+        initialized = result.status in {"ok", "conflict"}
         with self._condition:
-            self._initialized = result.status in {"ok", "conflict"}
-            if self._initialized:
-                self._conflicts = int(result.data.get("conflicts") or 0)
+            self._initialized = initialized
+            if initialized:
+                self._failures.pop("initialize", None)
+                self._skeleton_conflicts = frozenset(
+                    f"split_topic:{record}" for record in result.choices
+                )
             else:
-                self._failure = "initialize_failed"
-        if not self._initialized:
+                self._failures["initialize"] = result.status
+        if not initialized:
             logger.error("[Geheugen] Initialiseren mislukt (%s)", result.status)
         return result
 
-    async def apply(self, command: MemoryCommand, context: WriteContext) -> MemoryResult:
+    async def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
         with self._condition:
             busy = self._unsettled > 0
         if busy:
-            self._failed("busy", "rejected")
-            return _BUSY
+            self._failed("write", "busy", "rejected")
+            return unavailable("busy")
         try:
             result: MemoryResult = await self._submit(
                 lambda store: store.apply(command, context), mutation=True
             )
         except _RejectedError as exc:
-            self._failed(exc.category, "rejected")
+            self._failed("write", exc.category, "rejected")
             return unavailable(exc.category)
-        except _TimeoutError as exc:
+        except _DeadlineError as exc:
             if exc.started:
-                self._failed("write_timeout", "uncertain_writes")
+                self._failed("write", "write_timeout", "uncertain_writes")
                 return outcome_uncertain()
-            self._failed("timeout", "rejected")
+            self._failed("write", "timeout", "rejected")
             return unavailable("timeout")
         except Exception as exc:
             logger.error("[Geheugen] Opslaan mislukt (%s)", type(exc).__name__)
-            self._failed("write_error", "uncertain_writes")
+            self._failed("write", "write_error", "uncertain_writes")
             return outcome_uncertain()
         if result.status == "unavailable":
-            self._failed("write_unavailable", "write_failures")
+            self._failed("write", "write_unavailable", "write_failures")
         elif result.status == "outcome_uncertain":
-            self._failed("write_uncertain", "uncertain_writes")
+            self._failed("write", "write_uncertain", "uncertain_writes")
         elif result.status == "ok":
             with self._condition:
                 self._counters["writes"] += 1
-                self._failure = None
+                self._failures.pop("write", None)
         return result
 
     async def session_context(self) -> MemoryContext | None:
         """The current memory context, or None when storage cannot be read."""
+        now = self._clock()
         try:
-            context: MemoryContext = await self._submit(MemoryStore.session_context, mutation=False)
+            context: MemoryContext = await self._submit(
+                lambda store: store.session_context(now), mutation=False
+            )
         except Exception as exc:
             category = exc.category if isinstance(exc, _RejectedError) else "read_unavailable"
             logger.error("[Geheugen] Lezen mislukt (%s)", type(exc).__name__)
-            self._failed(category, "read_failures")
+            self._failed("read", category, "read_failures")
             return None
         with self._condition:
-            self._conflicts = len(context.conflicts)
-            self._failure = None
+            self._context_conflicts = context.conflicts
+            self._failures.pop("read", None)
         return context
 
     def instruction_provider(self, base: str) -> Callable[[], Awaitable[str]]:
@@ -172,9 +182,10 @@ class MemoryWorker:
 
     def snapshot(self) -> dict[str, object]:
         with self._condition:
+            conflicts = len(self._skeleton_conflicts | self._context_conflicts)
             if self._closing:
                 state = "closed"
-            elif self._failure or self._unsettled or self._conflicts:
+            elif self._failures or self._unsettled or conflicts or self._initialized is False:
                 state = "degraded"
             elif self._initialized is None:
                 state = "starting"
@@ -183,8 +194,8 @@ class MemoryWorker:
             return {
                 "state": state,
                 "initialized": bool(self._initialized),
-                "last_failure": self._failure,
-                "conflicts": self._conflicts,
+                "failures": dict(sorted(self._failures.items())),
+                "conflicts": conflicts,
                 "unsettled_writes": self._unsettled,
                 "queue_depth": len(self._queue),
                 **self._counters,
@@ -199,9 +210,9 @@ class MemoryWorker:
         while self._thread.is_alive():
             await asyncio.sleep(0.01)
 
-    def _failed(self, category: str, counter: str) -> None:
+    def _failed(self, channel: _Channel, category: str, counter: str) -> None:
         with self._condition:
-            self._failure = category
+            self._failures[channel] = category
             self._counters[counter] += 1
 
     async def _submit[T](self, operation: Callable[[MemoryStore], T], *, mutation: bool) -> T:
@@ -223,7 +234,7 @@ class MemoryWorker:
             return waiter.result()
         if future.done():
             return future.result()
-        raise _TimeoutError(started=self._abandon(future, waiter, mutation=mutation))
+        raise _DeadlineError(started=self._abandon(future, waiter, mutation=mutation))
 
     def _abandon(
         self,

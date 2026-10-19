@@ -1,14 +1,16 @@
 """Hand-editable Markdown memory (#31): the package's only public interface.
 
 ``MemoryStore`` owns synchronous file access under an explicitly configured
-root; ``MemoryWorker`` runs it on one bounded daemon thread for the runtime.
-Writes go only through the closed ``MemoryCommand`` union and return a
-structured ``MemoryResult``.
+root and dispatches to one private module per domain (``_preferences``, ...);
+``_context`` assembles every prompt section. ``MemoryWorker`` runs the store
+on one bounded daemon thread for the runtime. Writes go only through the
+closed ``MemoryCommand`` union with trusted ``provenance.CallContext`` and
+return a structured ``MemoryResult``.
 """
 
-from ._preferences import PERSONALITY_MODES, PREFERENCE_KEYS
-from ._results import JsonScalar, MemoryContext, MemoryResult, MemoryStatus, WriteContext
-from ._store import MemoryCommand, MemoryStore, SetPreference
+from ._preferences import PERSONALITY_MODES, PREFERENCE_KEYS, SetPreference
+from ._results import JsonScalar, MemoryContext, MemoryResult, MemoryStatus
+from ._store import MemoryCommand, MemoryStore
 from ._worker import MemoryWorker
 
 __all__ = [
@@ -22,5 +24,4 @@ __all__ = [
     "MemoryStore",
     "MemoryWorker",
     "SetPreference",
-    "WriteContext",
 ]

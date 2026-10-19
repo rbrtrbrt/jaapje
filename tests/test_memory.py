@@ -15,11 +15,13 @@ from google.genai import types
 from test_agent import SimulatedPortAudio, make_agent, render_cues
 
 from jaapje import agent as agent_module
-from jaapje.memory import MemoryStore, MemoryWorker, SetPreference, WriteContext
+from jaapje.memory import MemoryStore, MemoryWorker, SetPreference
+from jaapje.provenance import CallContext
 from jaapje.tools import create_registry
 
-CONTEXT = WriteContext(
-    input_at=datetime(2026, 10, 19, 8, 30, tzinfo=UTC),
+NOW = datetime(2026, 10, 19, 8, 30, tzinfo=UTC)
+CONTEXT = CallContext(
+    input_at=NOW,
     run_id="run",
     session_id="session",
     turn_id="turn",
@@ -44,7 +46,7 @@ def root(tmp_path: Path) -> Path:
 @pytest.fixture
 def store(root: Path) -> MemoryStore:
     store = MemoryStore(root)
-    assert store.initialize().status == "ok"
+    assert store.initialize(NOW).status == "ok"
     return store
 
 
@@ -54,7 +56,7 @@ def set_preference(store: MemoryStore, key: str, value: str):
 
 def test_initialize_creates_skeleton_idempotently_without_fictional_records(root: Path) -> None:
     store = MemoryStore(root)
-    assert store.initialize().status == "ok"
+    assert store.initialize(NOW).status == "ok"
     first = tree(root)
 
     assert sorted(path.name for path in root.iterdir() if path.is_dir()) == [
@@ -100,7 +102,7 @@ def test_initialize_creates_skeleton_idempotently_without_fictional_records(root
 
     (root / "preferences" / "_defaults.md").write_text("# Standaardinstellingen\nEigen tekst.\n")
     (root / "habits" / "radio.md").unlink()
-    assert store.initialize().status == "ok"
+    assert store.initialize(NOW).status == "ok"
 
     second = tree(root)
     assert set(second) == set(first)
@@ -116,7 +118,7 @@ def test_existing_pin_variant_is_reused_by_startup_and_writers(root: Path) -> No
     (root / "habits").mkdir()
     (root / "habits" / "_radio.md").write_text("# Radio\n")
     store = MemoryStore(root)
-    assert store.initialize().status == "ok"
+    assert store.initialize(NOW).status == "ok"
     assert not (root / "preferences" / "_kranten.md").exists()
     assert not (root / "habits" / "radio.md").exists()
 
@@ -134,7 +136,7 @@ def test_both_pin_variants_are_a_conflict_never_merged(root: Path) -> None:
     (root / "preferences" / "_kranten.md").write_text("# Kranten\n- newspaper_speed: 0.9\n")
     (root / "preferences" / "kranten.md").write_text("# Kranten\nOude aantekening\n")
     store = MemoryStore(root)
-    assert store.initialize().status == "conflict"
+    assert store.initialize(NOW).status == "conflict"
     before = tree(root)
 
     result = set_preference(store, "newspaper_speed", "80%")
@@ -217,7 +219,7 @@ def test_unknown_preference_key_lists_the_catalog(store: MemoryStore) -> None:
 def test_fresh_install_uses_fallbacks_without_storing_them(store: MemoryStore, root: Path) -> None:
     before = tree(root)
 
-    prompt = store.session_context().prompt
+    prompt = store.session_context(NOW).prompt
 
     assert tree(root) == before
     assert before["preferences/_defaults.md"] == b"# Standaardinstellingen\n"
@@ -234,7 +236,7 @@ def test_personality_modes_update_one_canonical_field(store: MemoryStore, root: 
     assert result.data == {"key": "personality", "value": "kort"}
     assert "Boek gestart. Hoofdstuk 3." in result.message
     assert "Onderbreek je huidige antwoord er niet voor" in result.message
-    prompt = store.session_context().prompt
+    prompt = store.session_context(NOW).prompt
     assert "Persoonlijkheid: kort (gekozen door de gebruiker)" in prompt
     assert "- personality: kort" in prompt
     assert "Goedemorgen!" not in prompt
@@ -247,7 +249,7 @@ def test_personality_modes_update_one_canonical_field(store: MemoryStore, root: 
     assert "niets veranderd" in again.message
     assert (root / "preferences" / "_defaults.md").read_bytes() == written
     assert "Persoonlijkheid: gezellig (gekozen door de gebruiker)" in (
-        store.session_context().prompt
+        store.session_context(NOW).prompt
     )
 
 
@@ -267,7 +269,7 @@ def test_duplicate_keys_across_topic_files_are_conflicts(store: MemoryStore, roo
     assert "preferences/_kranten.md" in speed.message
     assert "preferences/_defaults.md" in speed.message
     assert tree(root) == before
-    context = store.session_context()
+    context = store.session_context(NOW)
     assert "De voorkeur newspaper_speed is tegenstrijdig" in context.prompt
     assert "## Persoonlijkheid" not in context.prompt
     assert set(context.conflicts) == {
@@ -310,7 +312,7 @@ def test_marked_fields_are_protected_and_rejected_lines_are_not_seeded(
     assert set_preference(store, "newspaper_speed", "80%").status == "ok"
 
     assert kranten.read_text() == "# Kranten\n- xxx newspaper_speed: 1.5\n- newspaper_speed: 0.8\n"
-    prompt = store.session_context().prompt
+    prompt = store.session_context(NOW).prompt
     assert "- newspaper_speed: 0.8" in prompt
     assert "1.5" not in prompt
 
@@ -559,3 +561,52 @@ def test_health_snapshot_contains_no_personal_text(store: MemoryStore, root: Pat
     assert snapshot["conflicts"] == 1
     for private in ("Wim", "dinsdag", "0.8", "kort", "newspaper", "personality", str(root)):
         assert private not in encoded
+
+
+def test_health_failures_clear_only_on_success_of_the_same_kind(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(root)
+    (root / "habits").mkdir(parents=True)
+    (root / "habits" / "_radio.md").write_text("# Radio\n")
+    (root / "habits" / "radio.md").write_text("# Radio\n")
+    real_replace = os.replace
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "injected")
+
+    async def scenario() -> None:
+        worker = MemoryWorker(store)
+        root.mkdir(exist_ok=True)
+        descriptor = os.open(root / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            assert (await worker.initialize()).status == "unavailable"
+        finally:
+            os.close(descriptor)
+        # A successful read proves nothing about startup or writes.
+        assert await worker.session_context() is not None
+        assert worker.snapshot()["state"] == "degraded"
+        assert worker.snapshot()["failures"] == {"initialize": "unavailable"}
+
+        assert (await worker.initialize()).status == "conflict"
+        monkeypatch.setattr(os, "replace", full)
+        write = SetPreference(key="personality", value="kort")
+        assert (await worker.apply(write, CONTEXT)).status == "unavailable"
+        assert await worker.session_context() is not None
+        snapshot = worker.snapshot()
+        assert (snapshot["state"], snapshot["failures"]) == (
+            "degraded",
+            {"write": "write_unavailable"},
+        )
+        # The habits split found at startup survives per-connection rescans.
+        assert snapshot["conflicts"] == 1
+
+        monkeypatch.setattr(os, "replace", real_replace)
+        assert (await worker.apply(write, CONTEXT)).status == "ok"
+        snapshot = worker.snapshot()
+        assert (snapshot["failures"], snapshot["conflicts"]) == ({}, 1)
+        assert snapshot["state"] == "degraded"
+        await worker.close()
+
+    asyncio.run(scenario())

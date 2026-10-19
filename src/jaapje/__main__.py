@@ -143,7 +143,7 @@ async def main_async() -> None:
     parser.add_argument(
         "--memory-root",
         type=Path,
-        default=Path(os.getenv("JAAPJE_MEMORY_ROOT", str(MEMORY_ROOT))),
+        default=Path(os.getenv("JAAPJE_MEMORY_ROOT") or MEMORY_ROOT),
         help="Markdown memory directory (then JAAPJE_MEMORY_ROOT in .env; "
         "default: the application's memory/ directory)",
     )

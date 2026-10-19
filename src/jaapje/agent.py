@@ -29,7 +29,8 @@ from .gemini_events import (
 from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
 from .memory import MemoryWorker
-from .tools import CallContext, ToolRegistry, declarations
+from .provenance import CallContext
+from .tools import ToolRegistry, declarations
 from .transcript import ConversationTranscript
 
 logger = logging.getLogger(__name__)

@@ -36,6 +36,10 @@ class PublishUncertainError(Exception):
     """The new content replaced the record, but its durability is unknown."""
 
 
+class RecordChangedError(Exception):
+    """The record changed between planning and publication; nothing was written."""
+
+
 def _category(exc: OSError) -> str:
     if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
         return "unsafe_path"
@@ -50,26 +54,14 @@ def revision(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def open_root(path: Path, *, create: bool) -> int | None:
-    """Return the memory root's directory descriptor, or None if it is absent."""
+def _open_directory(name: str | Path, parent_fd: int | None, *, create: bool) -> int | None:
     try:
         if create:
-            path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return os.open(path, _DIRECTORY_FLAGS)
-    except FileNotFoundError:
-        if create:
-            raise StorageError("storage_error") from None
-        return None
-    except OSError as exc:
-        raise StorageError(_category(exc)) from exc
-
-
-def open_directory(parent_fd: int, name: str, *, create: bool) -> int | None:
-    """Open a child directory without following symlinks; None if absent."""
-    try:
-        if create:
-            with suppress(FileExistsError):
-                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            if parent_fd is None:
+                Path(name).mkdir(mode=0o700, parents=True, exist_ok=True)
+            else:
+                with suppress(FileExistsError):
+                    os.mkdir(name, mode=0o700, dir_fd=parent_fd)
         return os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
     except FileNotFoundError:
         if create:
@@ -79,9 +71,56 @@ def open_directory(parent_fd: int, name: str, *, create: bool) -> int | None:
         raise StorageError(_category(exc)) from exc
 
 
-def same_directory(first_fd: int, second_fd: int) -> bool:
-    first, second = os.fstat(first_fd), os.fstat(second_fd)
-    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+@contextmanager
+def root_directory(path: Path, *, create: bool) -> Generator[int | None]:
+    """The memory root's descriptor (closed on exit), or None if it is absent."""
+    descriptor = _open_directory(path, None, create=create)
+    try:
+        yield descriptor
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+@contextmanager
+def directory(parent_fd: int | None, name: str, *, create: bool) -> Generator[int | None]:
+    """A child directory opened without following symlinks; None if it (or
+    its parent) is absent. Domains open their own directory with this."""
+    descriptor = None if parent_fd is None else _open_directory(name, parent_fd, create=create)
+    try:
+        yield descriptor
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def publish(
+    root_fd: int,
+    domain: str,
+    dir_fd: int,
+    name: str,
+    data: bytes,
+    *,
+    expected: bytes | None,
+    absent: tuple[str, ...] = (),
+) -> None:
+    """Revalidate the planning snapshot under the writer lock, then replace.
+
+    The domain directory must still be the one planned against, ``name`` must
+    still hold ``expected`` (None: absent), and every ``absent`` name (e.g. the
+    other pin variant) must still be missing; otherwise ``RecordChangedError``.
+    """
+    with directory(root_fd, domain, create=False) as current:
+        if current is None:
+            raise RecordChangedError
+        first, second = os.fstat(current), os.fstat(dir_fd)
+        if (first.st_dev, first.st_ino) != (second.st_dev, second.st_ino):
+            raise RecordChangedError
+    if read_file(dir_fd, name) != expected:
+        raise RecordChangedError
+    if any(read_file(dir_fd, other) is not None for other in absent if other != name):
+        raise RecordChangedError
+    write_atomic(dir_fd, name, data)
 
 
 def read_file(dir_fd: int, name: str) -> bytes | None:

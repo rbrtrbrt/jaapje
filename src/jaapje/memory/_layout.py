@@ -1,6 +1,9 @@
 """The memory root's fixed skeleton: domains, fixed topics and the registry."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
+
+from ._storage import directory, read_file, write_atomic
 
 DOMAINS = ("people", "books", "preferences", "notes", "habits")
 ATTRIBUTE_REGISTRY = "person-attributes.md"
@@ -14,6 +17,11 @@ class FixedTopic:
     name: str
     heading: str
     initially_pinned: bool
+
+    @property
+    def record(self) -> str:
+        """Pin-independent topic identity, e.g. ``preferences/kranten``."""
+        return f"{self.domain}/{self.name}"
 
     @property
     def variants(self) -> tuple[str, str]:
@@ -75,3 +83,29 @@ STARTER_ATTRIBUTES = """# Persoonsattributen
 - note: Overige informatie die nergens anders onder valt
   - aliases: notitie
 """
+
+
+def create_skeleton(root_fd: int) -> list[str]:
+    """Create missing domains, empty fixed topics and the starter registry.
+
+    Idempotent; never creates records, never overwrites a file, and reuses
+    whichever pin variant of a topic exists. Returns topics present as both
+    variants (``domain/name``): a conflict for the administrator, never merged.
+    """
+    split: list[str] = []
+    with ExitStack() as stack:
+        domains: dict[str, int] = {}
+        for domain in DOMAINS:
+            descriptor = stack.enter_context(directory(root_fd, domain, create=True))
+            assert descriptor is not None
+            domains[domain] = descriptor
+        for topic in FIXED_TOPICS:
+            dir_fd = domains[topic.domain]
+            present = [name for name in topic.variants if read_file(dir_fd, name) is not None]
+            if not present:
+                write_atomic(dir_fd, topic.initial_filename, topic.empty_text.encode())
+            elif len(present) > 1:
+                split.append(topic.record)
+        if read_file(root_fd, ATTRIBUTE_REGISTRY) is None:
+            write_atomic(root_fd, ATTRIBUTE_REGISTRY, STARTER_ATTRIBUTES.encode())
+    return split

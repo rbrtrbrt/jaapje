@@ -1,8 +1,7 @@
-"""Value types shared by the memory interface: write provenance and results."""
+"""Structured results shared by every memory domain."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Literal
 
 type MemoryStatus = Literal[
@@ -20,27 +19,12 @@ type JsonScalar = str | int | float | bool | None
 
 
 @dataclass(frozen=True, kw_only=True)
-class WriteContext:
-    """Trusted provenance for one mutation, built by Python, never by the model.
-
-    ``input_at`` is the originating input's UTC time; domain writers derive
-    absolute dates from it, never from when the handler happens to run.
-    """
-
-    input_at: datetime
-    run_id: str
-    session_id: str
-    turn_id: str
-    call_id: str | None
-    actor: Literal["user", "agent"]
-
-
-@dataclass(frozen=True, kw_only=True)
 class MemoryResult:
     """Structured tool result; ``message`` is the Dutch explanation for the model.
 
     Never claims success on storage failure: ``unavailable`` means nothing
     changed, ``outcome_uncertain`` means the change may or may not persist.
+    ``choices`` lists the valid options or the records needing repair.
     """
 
     status: MemoryStatus
@@ -71,4 +55,38 @@ class MemoryContext:
     """
 
     prompt: str
-    conflicts: tuple[str, ...] = ()
+    conflicts: frozenset[str] = frozenset()
+
+
+_UNAVAILABLE = {
+    "locked": "De beheerder is het geheugen aan het bewerken; er is niets opgeslagen. "
+    "Probeer het straks opnieuw.",
+    "storage_full": "Het geheugen is vol; er is niets opgeslagen.",
+    "busy": "Een eerdere wijziging in het geheugen is nog niet afgerond; er is niets "
+    "opgeslagen. Probeer het straks opnieuw.",
+}
+
+
+def unavailable(category: str) -> MemoryResult:
+    return MemoryResult(
+        status="unavailable",
+        message=_UNAVAILABLE.get(
+            category, "Het geheugen is nu niet beschikbaar; er is niets opgeslagen."
+        ),
+    )
+
+
+def outcome_uncertain() -> MemoryResult:
+    return MemoryResult(
+        status="outcome_uncertain",
+        message="Het opslaan is misschien gelukt, maar dat is niet zeker. Zeg de gebruiker "
+        "eerlijk dat het mogelijk niet bewaard is.",
+    )
+
+
+def record_changed() -> MemoryResult:
+    return MemoryResult(
+        status="conflict",
+        message="Het bestand werd net door iemand anders gewijzigd; er is niets veranderd. "
+        "Probeer het opnieuw.",
+    )

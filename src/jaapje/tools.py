@@ -2,40 +2,14 @@
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 from google.genai import types
 
-from .memory import (
-    PERSONALITY_MODES,
-    PREFERENCE_KEYS,
-    MemoryResult,
-    MemoryWorker,
-    SetPreference,
-    WriteContext,
-)
-
-
-@dataclass(frozen=True, kw_only=True)
-class CallContext:
-    """Trusted provenance for one tool call, supplied by Python, never by Gemini.
-
-    Handlers receive it as a separate parameter from the model's arguments, so
-    arguments reusing these names cannot override it. ``input_at`` is the
-    originating input's UTC time (see ``transcript.TurnOrigin``), frozen before
-    the handler runs; ``call_id`` is Gemini's function-call ID.
-    """
-
-    input_at: datetime
-    run_id: str
-    session_id: str
-    turn_id: str
-    call_id: str | None
-    actor: Literal["user", "agent"]
-
+from .memory import PERSONALITY_MODES, PREFERENCE_KEYS, MemoryResult, MemoryWorker, SetPreference
+from .provenance import CallContext
 
 type ToolHandler = Callable[[dict[str, Any], CallContext], object]
 """Sync or async; ``_handle_tool_calls`` awaits coroutine functions directly
@@ -241,15 +215,5 @@ async def _apply_preference(
             message="Geef een voorkeur en een waarde als tekst. Er is niets opgeslagen.",
         )
     else:
-        result = await memory.apply(
-            SetPreference(key=key, value=str(value)),
-            WriteContext(
-                input_at=context.input_at,
-                run_id=context.run_id,
-                session_id=context.session_id,
-                turn_id=context.turn_id,
-                call_id=context.call_id,
-                actor=context.actor,
-            ),
-        )
+        result = await memory.apply(SetPreference(key=key, value=str(value)), context)
     return result.to_json()
