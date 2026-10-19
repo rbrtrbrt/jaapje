@@ -11,9 +11,11 @@ task start -- --input-device XVF3800 --output-device XVF3800 \
 ```
 
 Omit `--transcript-dir`, or pass `--no-transcripts`, to disable persistence. These
-options are mutually exclusive. There is no implicit home-directory fallback or
-environment variable that silently enables storage. Choosing opt-in is deliberate:
-Jaapje's conversations can contain sensitive personal information.
+options, and #49's `--diagnostic-log-dir` (see
+[SSD diagnostic learning profile](#issue-49-ssd-diagnostic-learning-profile)), are
+mutually exclusive. There is no implicit home-directory fallback or environment
+variable that silently enables storage. Choosing opt-in is deliberate: Jaapje's
+conversations can contain sensitive personal information.
 
 The flags control the JSONL writer only. The existing interactive terminal still
 shows user transcription, generated assistant text, and tool results. A supervisor
@@ -72,11 +74,24 @@ configuration checks alone does not establish working audio delivery.
 ## Transcript interpretation
 
 Each record carries `schema_version`, `run_id`, `session_id`, `turn_id`, monotonic
-`sequence` within the run, and UTC `timestamp_utc`. Lifecycle records have no actor;
-text records use `actor: user | agent` and `event: text_delta`. Concatenate deltas
-in sequence within their identities, rather than sorting by wall-clock timestamp.
-Input text is tagged `input_transcription`; assistant text is tagged
-`generated_not_heard`. The latter never proves which words reached the speaker.
+`sequence` within the run, UTC `timestamp_utc`, `event`, and `actor`. Schema 2
+(#49) adds `kind`: `content` records (`text_delta`, `tool_call`, `tool_result`)
+always carry `actor: user | agent`; `lifecycle` records (`session_start`,
+`session_end`, `turn_end`) carry `actor: null`. Concatenate deltas in sequence
+within their identities, rather than sorting by wall-clock timestamp. Input text is
+tagged `input_transcription`; assistant text is tagged `generated_not_heard`. The
+latter never proves which words reached the speaker.
+
+`tool_call` records hold Gemini's `call_id`, `name`, and generated `arguments`;
+`tool_result` records hold `call_id`, `name`, the `result` returned to Gemini, and
+`outcome`: `ok`, `error`, `unknown_tool`, or `cancelled` (session teardown before the
+result was observed; a handler running in a worker may still have completed). Both
+are `actor: agent`, never the user's words, even when arguments paraphrase them.
+They keep the identity of the turn that issued them, repeated as
+`caused_by_turn_id`: that turn's `input_transcription` deltas are the correlated user
+input. Input transcription can arrive after the call, still within that turn. The
+link is correlation, not authorization; a turn with no user deltas had no
+transcribed input.
 
 `turn_end` records distinguish `completed`, `interrupted`, and `unfinished`.
 A disconnect ends an open turn as unfinished before ending the session; reconnect
@@ -85,7 +100,77 @@ is terminal and cannot subsequently become completion. A completion carried in a
 interrupted provider message is ignored; new input can open a new turn. Late output
 following an interruption is ignored until new input. Sequence gaps and rejected/
 dropped counters mean persistence was incomplete, not that omitted text never
-existed. These files are not fed back into the model.
+existed. These files are never fed back into the Live model; only the diagnostic
+profile is input to nightly habit analysis.
+
+Schema 1 (#34) records stay readable during retention. They lack `kind` and tool
+events; their `turn_end` carried `actor: agent` and `text_source`.
+`transcript.read_transcripts(directory, since=, until=)` is the offline reader for
+both versions. It reads only regular files in the writer's segment namespace and
+never writes. It returns `TranscriptEvent`s normalized to schema 2 semantics (the
+original `schema_version` is kept; v1 `turn_end` becomes `actor: None`). Events come
+per run in sequence order, runs ordered by their first event. Torn, malformed, or
+unknown-version lines, including content records with an invalid actor, are counted
+in `skipped_lines`, not raised.
+
+## Issue #49: SSD diagnostic learning profile
+
+The deployment that enables learning selects an explicit second profile of the
+same writer and ledger. This is not a change to the opt-in default:
+
+```bash
+task start -- --input-device XVF3800 --output-device XVF3800 \
+  --diagnostic-log-dir /mnt/ssd/jaapje/logs --diagnostic-mount /mnt/ssd
+```
+
+| Control | `--transcript-dir` (#34) | `--diagnostic-log-dir` (#49) |
+| --- | --- | --- |
+| Retention age | 30 days | 365 days |
+| Total matching segment size | 100 MiB | 5 GB (5,000,000,000 bytes) |
+| Segment size / queue / record | 10 MiB / 256 / 64 KiB | same |
+| Mount validation | none | required |
+| Learning input | no | yes |
+
+Both profiles write the same schema-2 records, including tool events. The two
+diagnostic flags must be given together, and the log directory must lie inside the
+mount point; otherwise startup fails with exit status 2 before any hardware access.
+Consumers decide eligibility with `TranscriptConfig.learning`, which is true only
+for the diagnostic profile.
+Retention is per writer directory and counts only matching
+`transcript-…jsonl` segments there. It is independent of any content-cache budget:
+cache pruning never touches the log, and the log never evicts cache content.
+
+Python cannot infer "SSD" from a path, so the deployment names the mount point.
+Before creating anything, the writer walks the configured path by directory
+descriptor. It requires that the mount point and its ancestors already exist,
+that the mount point is on a different device than its parent (a real
+mount), and that every directory below it is on the mount's device. Only below the
+mount point are missing directories created. If the SSD is not mounted, the empty
+mount-point directory on the SD card is detected and **nothing is written anywhere**:
+there is no SD-card fallback. Health shows transcript `state: failed` with
+`failure_reason: mount_unavailable` (or `mount_mismatch` for a directory on another
+device), and the combined snapshot is degraded. Voice interaction continues; final
+flush reports a persistence failure and the process exits nonzero, as for other
+writer failures. A bind mount of the same filesystem is not recognized as a mount.
+If the SSD disappears while running, writes stay on the pinned directory descriptor
+and are never redirected to the SD card; I/O errors fail the writer
+(`storage_failed`).
+
+Transcript health now includes `profile` (`opt_in` | `diagnostic`) and `learning`.
+`learning` is true only for a working diagnostic profile. With `--no-transcripts`
+(or no persistence flag) health reports `{"enabled": false, "learning": false}`.
+There is no permitted input log, so habit extraction is disabled, while existing
+memory stays readable. Queue rejections, oversized/invalid records, and dropped
+writes remain visible counters; health and error text never contain paths, record
+contents, tool arguments/results, or exception messages.
+
+Privacy stance (ADR-0002): the diagnostic log deliberately is not privacy-minimized.
+It records full ASR text, generated responses, and tool arguments/results. The
+administrator (the user's son) is its sole reader. What nightly analysis may
+*derive* is governed separately by the editable mission prompt. Its transcript text
+goes to Gemini, which already processes the speech live. The log lives on the SSD for
+SD-card write endurance, not space. Protect the SSD, account, and backups; there is
+no application encryption.
 
 ## Health and recovery
 

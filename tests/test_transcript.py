@@ -1,17 +1,31 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import stat
+import sys
 import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from jaapje.transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
+from jaapje import __main__ as entry
+from jaapje import agent as agent_module
+from jaapje.config import ConfigurationError
+from jaapje.gemini_events import FunctionCallRequest, ToolCall
+from jaapje.tools import ToolRegistry
+from jaapje.transcript import (
+    ConversationTranscript,
+    TranscriptConfig,
+    TranscriptWriter,
+    read_transcripts,
+)
 
 
 def wait_for_state(writer: TranscriptWriter, *states: str) -> None:
@@ -34,6 +48,78 @@ def records(directory: Path) -> list[dict[str, object]]:
 
 def segment_name(number: int) -> str:
     return f"transcript-{'a' * 32}-{number:08d}.jsonl"
+
+
+def mount_of(path: Path) -> Path:
+    """The real filesystem boundary holding ``path`` (``/`` at the top)."""
+    path = path.resolve()
+    while path != path.parent and path.parent.stat().st_dev == path.stat().st_dev:
+        path = path.parent
+    return path
+
+
+# Records exactly as the #34 (schema v1) writer produced them.
+V1_SEGMENT = "\n".join(
+    json.dumps(record)
+    for record in [
+        {
+            "schema_version": 1,
+            "run_id": "r1",
+            "session_id": "s1",
+            "turn_id": None,
+            "sequence": 1,
+            "timestamp_utc": "2026-10-17T08:00:00.000+00:00",
+            "event": "session_start",
+            "actor": None,
+        },
+        {
+            "schema_version": 1,
+            "run_id": "r1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "sequence": 2,
+            "timestamp_utc": "2026-10-17T08:00:01.000+00:00",
+            "event": "text_delta",
+            "actor": "user",
+            "text": "Hoe laat is het?",
+            "text_source": "input_transcription",
+        },
+        {
+            "schema_version": 1,
+            "run_id": "r1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "sequence": 3,
+            "timestamp_utc": "2026-10-17T08:00:02.000+00:00",
+            "event": "text_delta",
+            "actor": "agent",
+            "text": "Twaalf uur.",
+            "text_source": "generated_not_heard",
+        },
+        {
+            "schema_version": 1,
+            "run_id": "r1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "sequence": 4,
+            "timestamp_utc": "2026-10-17T08:00:03.000+00:00",
+            "event": "turn_end",
+            "actor": "agent",
+            "status": "completed",
+            "text_source": "generated_not_heard",
+        },
+        {
+            "schema_version": 1,
+            "run_id": "r1",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "sequence": 5,
+            "timestamp_utc": "2026-10-17T08:00:04.000+00:00",
+            "event": "session_end",
+            "actor": None,
+        },
+    ]
+)
 
 
 def test_conversation_orders_deltas_and_completed_terminal(tmp_path: Path) -> None:
@@ -66,7 +152,13 @@ def test_conversation_orders_deltas_and_completed_terminal(tmp_path: Path) -> No
     assert [event["text"] for event in events[1:5]] == ["Hello ", "there", "Good ", "morning"]
     assert [event["actor"] for event in events[1:5]] == ["user", "user", "agent", "agent"]
     assert events[5]["status"] == "completed"
-    assert all(event["text_source"] == "generated_not_heard" for event in events[3:6])
+    assert all(event["text_source"] == "generated_not_heard" for event in events[3:5])
+    assert all(event["schema_version"] == 2 for event in events)
+    assert [event["kind"] for event in events] == ["lifecycle"] + ["content"] * 4 + [
+        "lifecycle"
+    ] * 2
+    # Lifecycle records never carry an actor.
+    assert [events[index]["actor"] for index in (0, 5, 6)] == [None, None, None]
     assert all(
         datetime.fromisoformat(str(event["timestamp_utc"])).utcoffset().total_seconds() == 0
         for event in events
@@ -267,7 +359,10 @@ def test_foreign_owned_directory_is_rejected(
     assert writer.snapshot()["state"] == "failed"
 
 
-def test_rotation_retention_and_total_cap_only_touch_matching_names(tmp_path: Path) -> None:
+@pytest.mark.parametrize("profile", ["opt_in", "diagnostic"])
+def test_rotation_retention_and_total_cap_only_touch_matching_names(
+    tmp_path: Path, profile: str
+) -> None:
     old = tmp_path / segment_name(1)
     old.write_text("old\n")
     yesterday = time.time() - 3 * 86400
@@ -276,8 +371,13 @@ def test_rotation_retention_and_total_cap_only_touch_matching_names(tmp_path: Pa
     unrelated.write_text("not ours")
     unrelated_link = tmp_path / "unrelated-link.jsonl"
     unrelated_link.symlink_to(unrelated)
+    base = (
+        TranscriptConfig(tmp_path)
+        if profile == "opt_in"
+        else TranscriptConfig.diagnostic(tmp_path, mount_of(tmp_path))
+    )
     writer = TranscriptWriter(
-        TranscriptConfig(tmp_path, max_segment_bytes=70, max_total_bytes=110, retention_days=1)
+        dataclasses.replace(base, max_segment_bytes=70, max_total_bytes=110, retention_days=1)
     )
     for index in range(12):
         assert writer.submit({"index": index, "text": "x" * 15})
@@ -515,7 +615,8 @@ def test_thread_start_failure_is_isolated(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_conversation_snapshot_reports_disabled_without_writer() -> None:
-    assert ConversationTranscript(None).snapshot() == {"enabled": False}
+    # No writer (--no-transcripts or the default) also means no learning input.
+    assert ConversationTranscript(None).snapshot() == {"enabled": False, "learning": False}
 
 
 def test_conversation_snapshot_exposes_writer_failures(
@@ -531,3 +632,273 @@ def test_conversation_snapshot_exposes_writer_failures(
     assert conversation.snapshot()["state"] == "failed"
     assert conversation.snapshot()["write_errors"] == 1
     assert not close(writer)
+
+
+def test_tool_events_are_agent_actions_linked_to_their_turn(tmp_path: Path) -> None:
+    writer = TranscriptWriter(TranscriptConfig(tmp_path))
+    conversation = ConversationTranscript(writer)
+    session = conversation.start_session()
+    conversation.input("Onthoud dat ik van thee houd")
+    origin = conversation.tool_call_origin()
+    # Generated arguments that imitate provenance stay data, never the user's words.
+    arguments: dict[str, object] = {"text": "houdt van thee", "actor": "user"}
+    conversation.tool_call(origin, "call-1", "addNote", arguments)
+    conversation.tool_result(origin, "call-1", "addNote", "Opgeslagen", "ok")
+    conversation.tool_call(origin, None, "missing", {})
+    conversation.tool_result(origin, None, "missing", "Onbekende functie: missing", "unknown_tool")
+    conversation.output("Genoteerd")
+    conversation.complete_turn()
+    conversation.end_session()
+    assert close(writer)
+    log = read_transcripts(tmp_path)
+    assert log.skipped_lines == 0
+    user = next(event for event in log.events if event.actor == "user")
+    tools = [event for event in log.events if event.event.startswith("tool_")]
+    assert [(event.event, event.call_id, event.outcome) for event in tools] == [
+        ("tool_call", "call-1", None),
+        ("tool_result", "call-1", "ok"),
+        ("tool_call", None, None),
+        ("tool_result", None, "unknown_tool"),
+    ]
+    assert all(event.actor == "agent" and event.kind == "content" for event in tools)
+    assert {(event.session_id, event.turn_id, event.caused_by_turn_id) for event in tools} == {
+        (session, user.turn_id, user.turn_id)
+    }
+    assert tools[0].arguments == arguments
+    assert tools[1].result == "Opgeslagen"
+    assert [event.event for event in log.events][-3:] == ["text_delta", "turn_end", "session_end"]
+    assert [event.sequence for event in log.events] == list(range(1, len(log.events) + 1))
+
+
+def test_cancelled_tool_call_is_recorded_before_the_session_ends(tmp_path: Path) -> None:
+    writer = TranscriptWriter(TranscriptConfig(tmp_path))
+    conversation = ConversationTranscript(writer)
+    started = asyncio.Event()
+
+    async def stuck(_args: dict[str, Any], _context: object) -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return "never"
+
+    registry = ToolRegistry()
+    registry.register("stuck", stuck)
+    agent: Any = SimpleNamespace(
+        transcript=conversation, registry=registry, tool_call_count=0, say=lambda _text: None
+    )
+
+    async def run() -> None:
+        conversation.start_session()
+        conversation.input("Doe iets")
+        call = ToolCall((FunctionCallRequest("stuck", {}, "call-9"),))
+        task = asyncio.create_task(agent_module._handle_tool_calls(None, call, agent))
+        await started.wait()
+        # Session teardown cancels the receiver before ending the ledger session.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        conversation.end_session()
+        assert await writer.close()
+
+    asyncio.run(run())
+    events = [event.event for event in read_transcripts(tmp_path).events]
+    assert events == [
+        "session_start",
+        "text_delta",
+        "tool_call",
+        "tool_result",
+        "turn_end",
+        "session_end",
+    ]
+    result = read_transcripts(tmp_path).events[3]
+    assert (result.outcome, result.result, result.call_id) == ("cancelled", None, "call-9")
+
+
+def test_reader_normalizes_v1_records_and_counts_unreadable_lines(tmp_path: Path) -> None:
+    writer = TranscriptWriter(TranscriptConfig(tmp_path))
+    conversation = ConversationTranscript(writer)
+    conversation.start_session()
+    conversation.input("Nieuwe vraag")
+    conversation.end_session()
+    assert close(writer)
+    user_tool_call = {
+        "schema_version": 2,
+        "run_id": "r1",
+        "session_id": "s1",
+        "turn_id": "t1",
+        "sequence": 6,
+        "timestamp_utc": "2026-10-17T08:00:05.000+00:00",
+        "event": "tool_call",
+        "kind": "content",
+        "actor": "user",
+        "call_id": "c1",
+        "name": "addNote",
+        "arguments": {},
+        "caused_by_turn_id": "t1",
+    }
+    (tmp_path / segment_name(1)).write_text(
+        V1_SEGMENT
+        + "\n"
+        + json.dumps({"schema_version": 99, "event": "future"})
+        + "\n"
+        + json.dumps(user_tool_call)
+        + '\n{"schema_version": 1, "run_id": "r1", "seq'
+    )
+    (tmp_path / "notes.jsonl").write_text(V1_SEGMENT)
+    (tmp_path / f"transcript-{'b' * 32}-00000001.jsonl").symlink_to(tmp_path / "notes.jsonl")
+    log = read_transcripts(tmp_path)
+    assert log.skipped_lines == 3
+    old = [event for event in log.events if event.schema_version == 1]
+    new = [event for event in log.events if event.schema_version == 2]
+    # Runs are ordered by their first event; the v1 run is older.
+    assert log.events[: len(old)] == tuple(old)
+    assert [(event.event, event.kind, event.actor) for event in old] == [
+        ("session_start", "lifecycle", None),
+        ("text_delta", "content", "user"),
+        ("text_delta", "content", "agent"),
+        ("turn_end", "lifecycle", None),
+        ("session_end", "lifecycle", None),
+    ]
+    assert old[1].text == "Hoe laat is het?"
+    assert old[2].text_source == "generated_not_heard"
+    assert old[3].status == "completed"
+    assert old[0].timestamp == datetime(2026, 10, 17, 8, 0, tzinfo=UTC)
+    assert [event.event for event in new] == [
+        "session_start",
+        "text_delta",
+        "turn_end",
+        "session_end",
+    ]
+
+
+def test_reader_window_excludes_events_and_skips_stale_segments(tmp_path: Path) -> None:
+    stale = tmp_path / segment_name(1)
+    # Written up to 09:00; its trailing torn line shows whether it was opened.
+    stale.write_text(V1_SEGMENT + '\n{"torn')
+    long_ago = datetime(2026, 10, 17, 9, 0, tzinfo=UTC).timestamp()
+    os.utime(stale, (long_ago, long_ago))
+    current = tmp_path / segment_name(2)
+    current.write_text(V1_SEGMENT.replace('"r1"', '"r2"') + "\n")
+    window = read_transcripts(
+        tmp_path,
+        since=datetime(2026, 10, 17, 8, 0, 1, tzinfo=UTC),
+        until=datetime(2026, 10, 17, 8, 0, 3, tzinfo=UTC),
+    )
+    assert window.skipped_lines == 1
+    assert [(event.run_id, event.sequence) for event in window.events] == [
+        ("r1", 2),
+        ("r1", 3),
+        ("r2", 2),
+        ("r2", 3),
+    ]
+    later = read_transcripts(tmp_path, since=datetime(2026, 10, 17, 9, 30, tzinfo=UTC))
+    assert later.events == ()
+    # Segments last modified before ``since`` cannot hold newer records: unread.
+    assert later.skipped_lines == 0
+
+
+def test_diagnostic_profile_writes_on_the_validated_mount(tmp_path: Path) -> None:
+    config = TranscriptConfig.diagnostic(tmp_path / "logs", mount_of(tmp_path))
+    assert (config.retention_days, config.max_total_bytes) == (365, 5_000_000_000)
+    assert config.learning and not TranscriptConfig(tmp_path).learning
+    writer = TranscriptWriter(config)
+    assert writer.submit({"text": "on the ssd"})
+    assert close(writer)
+    assert records(tmp_path / "logs") == [{"text": "on the ssd"}]
+    snapshot = writer.snapshot()
+    assert (snapshot["profile"], snapshot["learning"]) == ("diagnostic", True)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_unmounted_ssd_refuses_profile_without_fallback(tmp_path: Path, present: bool) -> None:
+    # An unmounted device leaves a plain directory on the SD card (or nothing).
+    ssd = tmp_path / "ssd"
+    if present:
+        ssd.mkdir()
+    writer = TranscriptWriter(TranscriptConfig.diagnostic(ssd / "jaapje" / "logs", ssd))
+    assert not close(writer)
+    snapshot = writer.snapshot()
+    assert (snapshot["state"], snapshot["failure_reason"]) == ("failed", "mount_unavailable")
+    assert snapshot["learning"] is False
+    assert not writer.submit({"text": "must not reach the sd card"})
+    assert list(tmp_path.rglob("*")) == ([ssd] if present else [])
+    assert str(tmp_path) not in json.dumps(snapshot)
+
+
+def test_directory_on_another_device_than_the_mount_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    foreign = logs.stat().st_ino
+    actual_fstat = os.fstat
+
+    def other_device(descriptor: int) -> os.stat_result:
+        info = actual_fstat(descriptor)
+        if info.st_ino != foreign:
+            return info
+        fields = list(info[:10])
+        fields[stat.ST_DEV] = info.st_dev + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "fstat", other_device)
+    writer = TranscriptWriter(TranscriptConfig.diagnostic(logs, mount_of(tmp_path)))
+    assert not close(writer)
+    assert writer.snapshot()["failure_reason"] == "mount_mismatch"
+    assert list(logs.iterdir()) == []
+
+
+def test_config_requires_directory_inside_its_mount(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="inside its mount point"):
+        TranscriptConfig.diagnostic(tmp_path / "logs", tmp_path / "ssd")
+    with pytest.raises(ValueError, match="requires a mount point"):
+        TranscriptConfig(tmp_path, profile="diagnostic")
+
+
+def _parse(argv: tuple[str, ...]) -> Any:
+    values: dict[str, Any] = {
+        "transcript_dir": None,
+        "diagnostic_log_dir": None,
+        "diagnostic_mount": None,
+    }
+    for flag, value in zip(argv[::2], argv[1::2], strict=True):
+        values[flag.removeprefix("--").replace("-", "_")] = Path(value)
+    return SimpleNamespace(**values)
+
+
+def test_cli_profiles_keep_34_defaults_and_require_a_mount(tmp_path: Path) -> None:
+    assert entry.transcript_config(_parse(())) is None
+    opt_in = entry.transcript_config(_parse(("--transcript-dir", str(tmp_path))))
+    assert opt_in == TranscriptConfig(tmp_path)
+    assert (opt_in.retention_days, opt_in.max_total_bytes, opt_in.learning) == (
+        30,
+        100 * 1024 * 1024,
+        False,
+    )
+    diagnostic = entry.transcript_config(
+        _parse(
+            ("--diagnostic-log-dir", str(tmp_path / "logs"), "--diagnostic-mount", str(tmp_path))
+        )
+    )
+    assert diagnostic == TranscriptConfig.diagnostic(tmp_path / "logs", tmp_path)
+    for argv in (
+        ("--diagnostic-log-dir", str(tmp_path)),
+        ("--diagnostic-mount", str(tmp_path)),
+        ("--diagnostic-log-dir", str(tmp_path), "--diagnostic-mount", str(tmp_path / "ssd")),
+    ):
+        with pytest.raises(ConfigurationError):
+            entry.transcript_config(_parse(argv))
+
+
+def test_cli_rejects_profile_without_mount_before_hardware(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def no_hardware(_config: object) -> None:
+        raise AssertionError("audio initialized")
+
+    monkeypatch.setattr(entry, "AudioHAL", no_hardware)
+    monkeypatch.setattr(entry, "load_dotenv", lambda _path: None)
+    monkeypatch.setattr(sys, "argv", ["jaapje", "--diagnostic-log-dir", str(tmp_path)])
+    with pytest.raises(SystemExit) as exited:
+        asyncio.run(entry.main_async())
+    assert exited.value.code == 2
+    assert list(tmp_path.iterdir()) == []

@@ -21,7 +21,12 @@ from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
 from .memory import MemoryStore, MemoryWorker
 from .tools import create_registry
-from .transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
+from .transcript import (
+    ConversationTranscript,
+    TranscriptConfig,
+    TranscriptWriter,
+    disabled_snapshot,
+)
 from .usb_watchdog import find_alsa_capture_device, probe_capture_health
 from .xvf import AECConvergenceMonitor, XVFPreflightError, preflight_hardware
 
@@ -151,19 +156,50 @@ async def main_async() -> None:
     persistence.add_argument(
         "--transcript-dir",
         type=Path,
-        help="opt in to private JSONL text persistence in this directory (prefer SSD)",
+        help="opt in to private JSONL text persistence in this directory (prefer SSD; "
+        "30 days/100 MiB; not learning input)",
+    )
+    persistence.add_argument(
+        "--diagnostic-log-dir",
+        type=Path,
+        help="SSD diagnostic profile: JSONL with tool events, 12 months/5 GB, the only "
+        "learning input; requires --diagnostic-mount",
     )
     persistence.add_argument(
         "--no-transcripts",
         action="store_true",
-        help="explicitly disable text persistence (the default)",
+        help="explicitly disable text persistence and learning (the default); "
+        "memory reads stay enabled",
+    )
+    parser.add_argument(
+        "--diagnostic-mount",
+        type=Path,
+        help="mount point (the SSD) that must hold --diagnostic-log-dir; if it is not "
+        "mounted, nothing is logged (no SD-card fallback)",
     )
     args = parser.parse_args()
 
     try:
+        transcript_config(args)  # Reject inconsistent flags before touching hardware.
         await _run(args)
     except ConfigurationError as exc:
         parser.error(str(exc))
+
+
+def transcript_config(args: argparse.Namespace) -> TranscriptConfig | None:
+    """The #34 opt-in transcript, the #49 SSD diagnostic profile, or neither."""
+    if (args.diagnostic_log_dir is None) != (args.diagnostic_mount is None):
+        raise ConfigurationError("--diagnostic-log-dir and --diagnostic-mount go together")
+    if args.diagnostic_log_dir is not None:
+        try:
+            return TranscriptConfig.diagnostic(
+                args.diagnostic_log_dir.expanduser(), args.diagnostic_mount.expanduser()
+            )
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from None
+    if args.transcript_dir is not None:
+        return TranscriptConfig(directory=args.transcript_dir.expanduser())
+    return None
 
 
 async def _run_monitored_session(agent: JaapjeAgent, convergence: AECConvergenceMonitor) -> None:
@@ -293,8 +329,14 @@ async def _run(args: argparse.Namespace) -> None:
         memory = MemoryWorker(MemoryStore(args.memory_root.expanduser()))
         initialized = await memory.initialize()
         logger.info("[Jaapje] Geheugen: %s (%s)", args.memory_root, initialized.status)
-        if args.transcript_dir is not None:
-            writer = TranscriptWriter(TranscriptConfig(directory=args.transcript_dir.expanduser()))
+        persistence = transcript_config(args)
+        if persistence is not None:
+            writer = TranscriptWriter(persistence)
+        logger.info(
+            "[Jaapje] Transcripts: %s; learning input %s",
+            persistence.profile if persistence else "disabled",
+            "enabled" if persistence and persistence.learning else "disabled",
+        )
         transcript = ConversationTranscript(writer)
         gate = None
         if not args.no_barge_in_gate:
@@ -369,7 +411,7 @@ async def _run(args: argparse.Namespace) -> None:
             health.increment("cleanup_failures", len(cleanup.errors))
         health.connection("stopped")
         snapshot = agent.health_snapshot(final=True) if agent else health.snapshot(final=True)
-        snapshot["transcript"] = writer.snapshot() if writer else {"enabled": False}
+        snapshot["transcript"] = writer.snapshot() if writer else disabled_snapshot()
         snapshot["console"] = console.snapshot()
         logger.info("[Health] %s", json.dumps(snapshot, sort_keys=True))
         if agent is not None:

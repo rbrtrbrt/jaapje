@@ -31,7 +31,7 @@ from .lifecycle import Cleanup, blocking
 from .memory import MemoryWorker
 from .provenance import CallContext
 from .tools import ToolRegistry, declarations
-from .transcript import ConversationTranscript
+from .transcript import ConversationTranscript, ToolOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -540,11 +540,14 @@ async def _handle_tool_calls(session: Any, tool_call: ToolCall, agent: JaapjeAge
 
         agent.tool_call_count += 1
         logger.info("[Jaapje] Functie-aanroep: %s", func_name)
+        agent.transcript.tool_call(origin, fc.id, func_name, args)
 
+        outcome: ToolOutcome
         handler = agent.registry.get(func_name)
         if handler is None:
             logger.warning("[Jaapje] Onbekende functie: %s", func_name)
             result = f"Onbekende functie: {func_name}"
+            outcome = "unknown_tool"
         else:
             try:
                 loop = asyncio.get_running_loop()
@@ -553,9 +556,16 @@ async def _handle_tool_calls(session: Any, tool_call: ToolCall, agent: JaapjeAge
                 else:
                     result = await loop.run_in_executor(None, handler, args, context)
                 logger.info("[Jaapje] Functie voltooid: %s", func_name)
+                outcome = "ok"
+            except asyncio.CancelledError:
+                # Session teardown: an executor handler may still finish.
+                agent.transcript.tool_result(origin, fc.id, func_name, None, "cancelled")
+                raise
             except Exception as e:
                 result = f"Fout: {e}"
                 logger.error("[Jaapje] Functie mislukt: %s", func_name)
+                outcome = "error"
+        agent.transcript.tool_result(origin, fc.id, func_name, result, outcome)
 
         agent.say(f"\n🔧 {func_name} → {result}")
         function_responses.append(

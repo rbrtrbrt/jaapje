@@ -160,6 +160,21 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
     ]
     assert len({r["session_id"] for r in records}) == 2
     assert [r["sequence"] for r in records] == list(range(1, len(records) + 1))
+    # The tool call opened a turn whose user transcription arrived only afterwards;
+    # the interruption then ended that same turn.
+    tool = [r for r in records if r["event"] in {"tool_call", "tool_result"}]
+    assert [(r["event"], r["actor"], r["call_id"]) for r in tool] == [
+        ("tool_call", "agent", "clock"),
+        ("tool_result", "agent", "clock"),
+    ]
+    assert (tool[1]["outcome"], tool[1]["result"]) == ("ok", "Het is twaalf uur.")
+    asked = next(r for r in records if r.get("text") == "Nog een vraag")
+    assert {r["turn_id"] for r in tool} == {r["caused_by_turn_id"] for r in tool}
+    assert {r["turn_id"] for r in tool} == {asked["turn_id"]}
+    assert tool[0]["session_id"] == asked["session_id"] != records[0]["session_id"]
+    end = next(r for r in records if r["event"] == "turn_end" and r["turn_id"] == asked["turn_id"])
+    assert end["status"] == "interrupted"
+    assert tool[0]["sequence"] < tool[1]["sequence"] < asked["sequence"] < end["sequence"]
     assert {p.suffix for p in (tmp_path / "transcripts").iterdir()} == {".jsonl"}
     assert agent.health_snapshot(final=True)["connection"] == "stopped"
 
