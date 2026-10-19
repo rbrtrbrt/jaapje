@@ -182,6 +182,21 @@ def test_tool_call_origin_freezes_input_time_without_persistence() -> None:
     assert (unprompted.run_id, unprompted.input_at) == (origin.run_id, later)
 
 
+def test_tool_call_origin_uses_user_input_time_when_late_output_opened_the_turn() -> None:
+    idle = datetime(2026, 10, 19, 21, 0, 0, tzinfo=UTC)
+    spoken = datetime(2026, 10, 19, 22, 0, 30, tzinfo=UTC)
+    now = [idle]
+    conversation = ConversationTranscript(None, clock=lambda: now[0])
+    conversation.start_session()
+    conversation.input("Hallo")
+    conversation.complete_turn()
+    # A late generated delta opens the next turn long before the user speaks.
+    conversation.output("nagekomen tekst")
+    now[0] = spoken
+    conversation.input("Notitie voor morgen")
+    assert conversation.tool_call_origin().input_at == spoken
+
+
 def test_private_modes_and_nested_directory_creation(tmp_path: Path) -> None:
     directory = tmp_path / "new" / "logs"
     writer = TranscriptWriter(TranscriptConfig(directory))

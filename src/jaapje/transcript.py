@@ -376,8 +376,8 @@ def _check_record_size(value: object, limit: int) -> None:
 class TurnOrigin:
     """Ledger identity of the turn a tool call belongs to.
 
-    ``input_at`` is the UTC time the turn opened: its first user input delta,
-    or, without input transcription, its first generated delta or tool call.
+    ``input_at`` is the UTC time of the turn's first user input delta; a turn
+    without input transcription freezes it at its first tool call instead.
     """
 
     run_id: str
@@ -406,7 +406,7 @@ class ConversationTranscript:
         self._run_id = uuid.uuid4().hex
         self._session_id: str | None = None
         self._turn_id: str | None = None
-        self._turn_started_at: datetime | None = None
+        self._input_at: datetime | None = None
         self._sequence = 0
         self._terminal = False
         self._interrupted = False
@@ -427,6 +427,8 @@ class ConversationTranscript:
         if not text or self._session_id is None:
             return
         self._ensure_turn()
+        if self._input_at is None:
+            self._input_at = self._clock()
         self._emit("text_delta", actor="user", text=text, text_source="input_transcription")
 
     def output(self, text: str) -> None:
@@ -440,8 +442,10 @@ class ConversationTranscript:
         if self._session_id is None:
             raise RuntimeError("tool call outside a Gemini session")
         self._ensure_turn()
-        assert self._turn_id is not None and self._turn_started_at is not None
-        return TurnOrigin(self._run_id, self._session_id, self._turn_id, self._turn_started_at)
+        if self._input_at is None:
+            self._input_at = self._clock()
+        assert self._turn_id is not None
+        return TurnOrigin(self._run_id, self._session_id, self._turn_id, self._input_at)
 
     def complete_turn(self) -> None:
         self._finish("completed")
@@ -462,7 +466,7 @@ class ConversationTranscript:
     def _ensure_turn(self) -> None:
         if self._turn_id is None or self._terminal:
             self._turn_id = uuid.uuid4().hex
-            self._turn_started_at = self._clock()
+            self._input_at = None
             self._terminal = False
             self._interrupted = False
 
