@@ -12,13 +12,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google.genai import types
 
-from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig, static_instruction
+from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
 from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
 from .config import ConfigurationError, GateConfig, HardwareConfig
 from .console import ConsoleSink
 from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
+from .memory import MemoryStore, MemoryWorker
 from .tools import create_registry
 from .transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
 from .usb_watchdog import find_alsa_capture_device, probe_capture_health
@@ -28,6 +29,7 @@ logger = logging.getLogger("jaapje")
 
 ENV_PATH = Path(__file__).parent.parent.parent / ".env"
 PERSONALITY_PATH = Path(__file__).parent.parent.parent / "personality.txt"
+MEMORY_ROOT = Path(__file__).parent.parent.parent / "memory"
 
 
 def resolve_device(hal: AudioHAL, value: str) -> int:
@@ -138,6 +140,13 @@ async def main_async() -> None:
         help="path to the pinned xvf_host executable (then XVF_HOST_PATH env "
         "var, then tools/xvf3800/xvf_host)",
     )
+    parser.add_argument(
+        "--memory-root",
+        type=Path,
+        default=Path(os.getenv("JAAPJE_MEMORY_ROOT", str(MEMORY_ROOT))),
+        help="Markdown memory directory (then JAAPJE_MEMORY_ROOT in .env; "
+        "default: the application's memory/ directory)",
+    )
     persistence = parser.add_mutually_exclusive_group()
     persistence.add_argument(
         "--transcript-dir",
@@ -228,6 +237,7 @@ async def _run(args: argparse.Namespace) -> None:
     health = RuntimeHealth()
     hal: AudioHAL | None = None
     writer: TranscriptWriter | None = None
+    memory: MemoryWorker | None = None
     agent: JaapjeAgent | None = None
     health_task: asyncio.Task[None] | None = None
     primary: BaseException | None = None
@@ -280,6 +290,9 @@ async def _run(args: argparse.Namespace) -> None:
                 "scripts/xvf3800_watchdog.py --reset."
             )
         logger.info("[Jaapje] XVF3800 opname OK (%s)", alsa_device)
+        memory = MemoryWorker(MemoryStore(args.memory_root.expanduser()))
+        initialized = await memory.initialize()
+        logger.info("[Jaapje] Geheugen: %s (%s)", args.memory_root, initialized.status)
         if args.transcript_dir is not None:
             writer = TranscriptWriter(TranscriptConfig(directory=args.transcript_dir.expanduser()))
         transcript = ConversationTranscript(writer)
@@ -302,9 +315,9 @@ async def _run(args: argparse.Namespace) -> None:
         )
         agent = JaapjeAgent(
             hal=hal,
-            registry=create_registry(),
+            registry=create_registry(memory),
             api_key=api_key,
-            system_instruction=static_instruction(personality),
+            system_instruction=memory.instruction_provider(personality),
             model=args.model,
             gate=gate,
             vad_config=VadConfig(
@@ -319,6 +332,7 @@ async def _run(args: argparse.Namespace) -> None:
             health=health,
             transcript=transcript,
             console=console,
+            memory=memory,
         )
         agent.print_devices()
         if args.input_device is not None:
@@ -346,6 +360,8 @@ async def _run(args: argparse.Namespace) -> None:
             await cleanup.run("startup audio cleanup", blocking(hal.shutdown))
         if health_task is not None:
             await cleanup.tasks((health_task,))
+        if memory is not None:
+            await cleanup.run("memory storage", memory.close())
         if writer is not None and not await writer.close():
             health.fault("transcript_failure")
             cleanup.errors.append(RuntimeError("transcript persistence or flush failed"))

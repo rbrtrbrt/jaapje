@@ -9,6 +9,15 @@ from typing import Any, Literal
 import httpx
 from google.genai import types
 
+from .memory import (
+    PERSONALITY_MODES,
+    PREFERENCE_KEYS,
+    MemoryResult,
+    MemoryWorker,
+    SetPreference,
+    WriteContext,
+)
+
 
 @dataclass(frozen=True, kw_only=True)
 class CallContext:
@@ -44,11 +53,13 @@ class ToolRegistry:
         return self._handlers.get(name)
 
 
-def create_registry() -> ToolRegistry:
+def create_registry(memory: MemoryWorker) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register("get_news", get_news)
     registry.register("get_time", get_time)
     registry.register("get_weather", get_weather)
+    registry.register("setPreference", _set_preference(memory))
+    registry.register("setPersonality", _set_personality(memory))
     return registry
 
 
@@ -104,6 +115,56 @@ def declarations() -> list[types.Tool]:
                         },
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="setPreference",
+                    behavior=types.Behavior.BLOCKING,
+                    description=(
+                        "Slaat een uitdrukkelijke, blijvende voorkeur van de gebruiker op, "
+                        "bijvoorbeeld 'Trouw wil ik altijd op 80% snelheid'. Alleen gebruiken "
+                        "als de gebruiker dit zelf vraagt, nooit op basis van een vermoeden. "
+                        "Het resultaat vertelt of het gelukt is; meld een mislukking eerlijk."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "key": types.Schema(
+                                type=types.Type.STRING,
+                                enum=list(PREFERENCE_KEYS),
+                                description=(
+                                    "newspaper_speed / book_speed: voorleessnelheid; "
+                                    "default_newspaper: Trouw of NRC; "
+                                    "personality: kort of gezellig."
+                                ),
+                            ),
+                            "value": types.Schema(
+                                type=types.Type.STRING,
+                                description=(
+                                    "De waarde zoals de gebruiker hem noemde, bv. '80%', "
+                                    "'0.8', 'NRC' of 'kort'."
+                                ),
+                            ),
+                        },
+                        required=["key", "value"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="setPersonality",
+                    behavior=types.Behavior.BLOCKING,
+                    description=(
+                        "Wisselt blijvend de persoonlijkheid van Jaapje als de gebruiker "
+                        "daarom vraagt: 'wees wat korter' is kort, 'praat wat gezelliger' is "
+                        "gezellig. Volg daarna de stijl uit het resultaat."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "mode": types.Schema(
+                                type=types.Type.STRING, enum=list(PERSONALITY_MODES)
+                            ),
+                        },
+                        required=["mode"],
+                    ),
+                ),
             ],
         ),
     ]
@@ -150,3 +211,45 @@ async def get_weather(args: dict[str, Any], _context: CallContext) -> str:
         f"Sorry, de weersinformatie voor {location} is nog niet beschikbaar. "
         "Deze functie volgt in een latere versie."
     )
+
+
+def _set_preference(memory: MemoryWorker) -> ToolHandler:
+    async def set_preference(args: dict[str, Any], context: CallContext) -> dict[str, object]:
+        return await _apply_preference(memory, args.get("key"), args.get("value"), context)
+
+    return set_preference
+
+
+def _set_personality(memory: MemoryWorker) -> ToolHandler:
+    async def set_personality(args: dict[str, Any], context: CallContext) -> dict[str, object]:
+        return await _apply_preference(memory, "personality", args.get("mode"), context)
+
+    return set_personality
+
+
+async def _apply_preference(
+    memory: MemoryWorker, key: object, value: object, context: CallContext
+) -> dict[str, object]:
+    """Shape-check Gemini's JSON; the memory module validates the meaning."""
+    if (
+        not isinstance(key, str)
+        or isinstance(value, bool)
+        or not isinstance(value, str | int | float)
+    ):
+        result = MemoryResult(
+            status="invalid_input",
+            message="Geef een voorkeur en een waarde als tekst. Er is niets opgeslagen.",
+        )
+    else:
+        result = await memory.apply(
+            SetPreference(key=key, value=str(value)),
+            WriteContext(
+                input_at=context.input_at,
+                run_id=context.run_id,
+                session_id=context.session_id,
+                turn_id=context.turn_id,
+                call_id=context.call_id,
+                actor=context.actor,
+            ),
+        )
+    return result.to_json()

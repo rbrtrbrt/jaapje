@@ -13,8 +13,9 @@ This repo is early-stage. What exists today:
 - A custom-trained Dutch wake word model ("Jaapje"), benchmarked on real Pi 4 hardware. See [`docs/spike-7-findings.md`](docs/spike-7-findings.md).
 - A standalone NRC Provider Binding for authenticated edition discovery, article listing/searching, and audio playback. It is documented and tested, but is not yet wired into the voice agent's tool registry.
 - Structured runtime health, opt-in private JSONL transcripts, and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
+- Preferences that survive restarts (#43): "Trouw wil ik altijd op 80% snelheid" or "praat wat korter" is stored as hand-editable Markdown by `setPreference`/`setPersonality` and seeded into every new Gemini connection. See "Memory" below.
 
-Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, persistent agent memory, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
+Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, the rest of agent memory (people, notes, book/newspaper progress, habits — issue #31), applying a stored playback speed, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
 
 ## Tech stack
 
@@ -62,6 +63,12 @@ Capture buffers now contain 640 samples at 16 kHz (40 ms), matching the speech g
 
 Text persistence is off by default. To enable it on the SSD, add `--transcript-dir /mnt/ssd/jaapje/transcripts`; `--no-transcripts` explicitly keeps it disabled. Interactive terminal output still contains conversation text. See [privacy, retention, health reports, shutdown, and the known audible barge-in limit](docs/issue-34-runtime-operations.md) before deploying under a supervisor.
 
+### Memory
+
+`--memory-root` (then `JAAPJE_MEMORY_ROOT`, default the repo's gitignored `memory/`) selects the Markdown memory directory. Startup creates the domain directories, empty preference/habit topic files and `person-attributes.md`, without overwriting anything. Explicit preferences live in `memory/preferences/` (`_defaults.md` for personality and default newspaper, `_kranten.md`/`_boeken.md` for speeds); a leading `_` loads the file into every session. Shipped defaults (gezellig, Trouw) are never written there. Edit these files by hand; a line starting `- !!!` is protected from voice changes and `- xxx` marks a rejected value. Changes apply at the next connection.
+
+Every application write holds `memory/.lock` (`flock`). Take it while editing so a voice change cannot interleave, e.g. `flock memory/.lock nano memory/preferences/_defaults.md`; voice writes then report that the memory is busy. An editor that ignores the lock is detected only if it saves before a write's final revision check.
+
 ### Raspberry Pi setup
 
 `scripts/setup-pi.sh` is an idempotent setup script for the actual device: it targets `/dev/sda`, may format it, writes an `/etc/fstab` entry, flashes ReSpeaker XVF3800 firmware if needed, installs system packages, and runs `uv sync`. Verify the device and back up anything on it first.
@@ -103,6 +110,7 @@ src/jaapje/
 ├── audio.py                # AudioHAL: PyAudio wrapper, mono/stereo + resampling helpers
 ├── wake_word.py             # WakeWordDetector implementations (stub, LiveKit, cached LiveKit)
 ├── tools.py                 # ToolRegistry + tool declarations/handlers
+├── memory/                  # Markdown memory: store, storage worker, atomic writer
 ├── __main__.py               # Entry point (CLI args, .env, signal handling)
 └── test_*.py                 # Smoke tests / benchmark harnesses (run directly, see above)
 

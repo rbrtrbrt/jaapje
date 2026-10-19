@@ -28,6 +28,7 @@ from .gemini_events import (
 )
 from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
+from .memory import MemoryWorker
 from .tools import CallContext, ToolRegistry, declarations
 from .transcript import ConversationTranscript
 
@@ -87,6 +88,7 @@ class JaapjeAgent:
         health: RuntimeHealth | None = None,
         transcript: ConversationTranscript | None = None,
         console: ConsoleSink | None = None,
+        memory: MemoryWorker | None = None,
     ) -> None:
         self.hal = hal
         self.registry = registry
@@ -100,6 +102,7 @@ class JaapjeAgent:
         self.health = health or RuntimeHealth()
         self.transcript = transcript or ConversationTranscript(None)
         self.console = console
+        self.memory = memory
         self._stop = asyncio.Event()
         self._close_task: asyncio.Task[None] | None = None
         self._audio_cleanup_wedged = False
@@ -342,6 +345,10 @@ class JaapjeAgent:
         snapshot["audio"] = audio
         snapshot["transcript"] = transcript
         degraded = audio["state"] == "degraded" or bool(transcript.get("failure_reason"))
+        if self.memory is not None:
+            memory = self.memory.snapshot()
+            snapshot["memory"] = memory
+            degraded = degraded or memory["state"] == "degraded"
         if self.console is not None:
             console = self.console.snapshot()
             snapshot["console"] = console

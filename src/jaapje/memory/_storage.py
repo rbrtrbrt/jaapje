@@ -1,0 +1,171 @@
+"""Root-relative, symlink-refusing file access and the shared atomic writer.
+
+Every path is resolved one component at a time through directory file
+descriptors opened with ``O_NOFOLLOW``, never by string-prefix checks, so a
+symlinked record or directory is refused rather than followed.
+"""
+
+import errno
+import fcntl
+import hashlib
+import os
+import stat
+import uuid
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
+from pathlib import Path
+
+MAX_RECORD_BYTES = 1024 * 1024
+LOCK_NAME = ".lock"
+"""Advisory lock in the memory root: every application writer holds it while
+publishing, and administrators can take it for cooperative maintenance
+(``flock memory/.lock vim ...``). A non-cooperating editor is not excluded."""
+
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class StorageError(Exception):
+    """Storage failed before anything changed; ``category`` is health-safe."""
+
+    def __init__(self, category: str) -> None:
+        super().__init__(category)
+        self.category = category
+
+
+class PublishUncertainError(Exception):
+    """The new content replaced the record, but its durability is unknown."""
+
+
+def _category(exc: OSError) -> str:
+    if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
+        return "unsafe_path"
+    if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+        return "storage_full"
+    if exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+        return "storage_denied"
+    return "storage_error"
+
+
+def revision(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def open_root(path: Path, *, create: bool) -> int | None:
+    """Return the memory root's directory descriptor, or None if it is absent."""
+    try:
+        if create:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return os.open(path, _DIRECTORY_FLAGS)
+    except FileNotFoundError:
+        if create:
+            raise StorageError("storage_error") from None
+        return None
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+
+
+def open_directory(parent_fd: int, name: str, *, create: bool) -> int | None:
+    """Open a child directory without following symlinks; None if absent."""
+    try:
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+        return os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if create:
+            raise StorageError("storage_error") from None
+        return None
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+
+
+def same_directory(first_fd: int, second_fd: int) -> bool:
+    first, second = os.fstat(first_fd), os.fstat(second_fd)
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+def read_file(dir_fd: int, name: str) -> bytes | None:
+    """Read one regular file, refusing symlinks, devices and oversized files."""
+    try:
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd
+        )
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise StorageError("unsafe_path")
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := os.read(descriptor, MAX_RECORD_BYTES + 1 - size):
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > MAX_RECORD_BYTES:
+                raise StorageError("oversized_record")
+        return b"".join(chunks)
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+    finally:
+        os.close(descriptor)
+
+
+def write_atomic(dir_fd: int, name: str, data: bytes) -> None:
+    """Publish ``data`` as ``name``: private same-directory temp, fsync,
+    replace, then directory fsync.
+
+    Raises ``StorageError`` when the record is unchanged and
+    ``PublishUncertainError`` when only the directory fsync after replacement failed.
+    """
+    temp = f".jaapje-{uuid.uuid4().hex}.tmp"
+    try:
+        descriptor = os.open(
+            temp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(descriptor, view) :]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except OSError as exc:
+        with suppress(OSError):
+            os.unlink(temp, dir_fd=dir_fd)
+        raise StorageError(_category(exc)) from exc
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        raise PublishUncertainError from exc
+
+
+@contextmanager
+def advisory_lock(root_fd: int) -> Generator[None]:
+    """Hold the shared writer lock; a concurrent holder fails fast as ``locked``."""
+    try:
+        descriptor = os.open(
+            LOCK_NAME,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=root_fd,
+        )
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StorageError("locked") from None
+        except OSError as exc:
+            raise StorageError(_category(exc)) from exc
+        yield
+    finally:
+        os.close(descriptor)

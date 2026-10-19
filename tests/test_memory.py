@@ -1,0 +1,561 @@
+import asyncio
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import stat
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from google.genai import types
+from test_agent import SimulatedPortAudio, make_agent, render_cues
+
+from jaapje import agent as agent_module
+from jaapje.memory import MemoryStore, MemoryWorker, SetPreference, WriteContext
+from jaapje.tools import create_registry
+
+CONTEXT = WriteContext(
+    input_at=datetime(2026, 10, 19, 8, 30, tzinfo=UTC),
+    run_id="run",
+    session_id="session",
+    turn_id="turn",
+    call_id="call",
+    actor="agent",
+)
+
+
+def tree(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and not path.is_symlink()
+    }
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    return tmp_path / "memory"
+
+
+@pytest.fixture
+def store(root: Path) -> MemoryStore:
+    store = MemoryStore(root)
+    assert store.initialize().status == "ok"
+    return store
+
+
+def set_preference(store: MemoryStore, key: str, value: str):
+    return store.apply(SetPreference(key=key, value=value), CONTEXT)
+
+
+def test_initialize_creates_skeleton_idempotently_without_fictional_records(root: Path) -> None:
+    store = MemoryStore(root)
+    assert store.initialize().status == "ok"
+    first = tree(root)
+
+    assert sorted(path.name for path in root.iterdir() if path.is_dir()) == [
+        "books",
+        "habits",
+        "notes",
+        "people",
+        "preferences",
+    ]
+    assert not any(any((root / domain).iterdir()) for domain in ("people", "books", "notes"))
+    assert sorted(os.listdir(root / "preferences")) == [
+        "_bediening.md",
+        "_boeken.md",
+        "_defaults.md",
+        "_kranten.md",
+        "_radio.md",
+        "_telefoon.md",
+    ]
+    assert sorted(os.listdir(root / "habits")) == [
+        "_bediening.md",
+        "_dagritme.md",
+        "boeken.md",
+        "kranten.md",
+        "radio.md",
+        "telefoon.md",
+    ]
+    assert first["preferences/_defaults.md"] == b"# Standaardinstellingen\n"
+    registry = first["person-attributes.md"].decode()
+    for attribute in (
+        "phone",
+        "birthday",
+        "relationship",
+        "partner",
+        "last_visit",
+        "address",
+        "email",
+        "note",
+    ):
+        assert f"\n- {attribute}: " in registry
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert stat.S_IMODE((root / "preferences").stat().st_mode) == 0o700
+    assert stat.S_IMODE((root / "preferences" / "_defaults.md").stat().st_mode) == 0o600
+
+    (root / "preferences" / "_defaults.md").write_text("# Standaardinstellingen\nEigen tekst.\n")
+    (root / "habits" / "radio.md").unlink()
+    assert store.initialize().status == "ok"
+
+    second = tree(root)
+    assert set(second) == set(first)
+    assert second["preferences/_defaults.md"] == b"# Standaardinstellingen\nEigen tekst.\n"
+    assert second["habits/radio.md"] == b"# Radio\n"
+    assert second["person-attributes.md"] == first["person-attributes.md"]
+    assert not [name for name in second if Path(name).name.startswith(".jaapje-")]
+
+
+def test_existing_pin_variant_is_reused_by_startup_and_writers(root: Path) -> None:
+    (root / "preferences").mkdir(parents=True)
+    (root / "preferences" / "kranten.md").write_text("# Kranten\n")
+    (root / "habits").mkdir()
+    (root / "habits" / "_radio.md").write_text("# Radio\n")
+    store = MemoryStore(root)
+    assert store.initialize().status == "ok"
+    assert not (root / "preferences" / "_kranten.md").exists()
+    assert not (root / "habits" / "radio.md").exists()
+
+    result = set_preference(store, "newspaper_speed", "80%")
+
+    assert result.record == "preferences/kranten.md"
+    assert (root / "preferences" / "kranten.md").read_text() == (
+        "# Kranten\n- newspaper_speed: 0.8\n"
+    )
+    assert not (root / "preferences" / "_kranten.md").exists()
+
+
+def test_both_pin_variants_are_a_conflict_never_merged(root: Path) -> None:
+    (root / "preferences").mkdir(parents=True)
+    (root / "preferences" / "_kranten.md").write_text("# Kranten\n- newspaper_speed: 0.9\n")
+    (root / "preferences" / "kranten.md").write_text("# Kranten\nOude aantekening\n")
+    store = MemoryStore(root)
+    assert store.initialize().status == "conflict"
+    before = tree(root)
+
+    result = set_preference(store, "newspaper_speed", "80%")
+
+    assert result.status == "conflict"
+    assert tree(root) == before
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "canonical", "stored", "typed"),
+    [
+        ("newspaper_speed", "80%", "newspaper_speed", "0.8", 0.8),
+        ("newspaper_speed", "80 procent", "newspaper_speed", "0.8", 0.8),
+        ("book_speed", "0,75", "book_speed", "0.75", 0.75),
+        ("book_speed", "125 %", "book_speed", "1.25", 1.25),
+        ("Newspaper speed", "1", "newspaper_speed", "1", 1.0),
+        ("default_newspaper", "nrc", "default_newspaper", "NRC", "NRC"),
+        ("personality", "Kort", "personality", "kort", "kort"),
+    ],
+)
+def test_set_preference_normalizes_to_typed_catalog_values(
+    store: MemoryStore,
+    root: Path,
+    key: str,
+    value: str,
+    canonical: str,
+    stored: str,
+    typed: object,
+) -> None:
+    result = set_preference(store, key, value)
+
+    assert result.status == "ok"
+    assert result.data == {"key": canonical, "value": typed}
+    assert result.record is not None
+    data = (root / result.record).read_bytes()
+    assert f"\n- {canonical}: {stored}\n".encode() in data
+    assert result.revision == "sha256:" + hashlib.sha256(data).hexdigest()
+    if canonical.endswith("_speed"):
+        # Stored without claiming that playback can apply it yet.
+        assert "nog niet" in result.message
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("volume", "80%"),
+        ("newspaper_speed", "snel"),
+        ("newspaper_speed", "0%"),
+        ("newspaper_speed", "-80%"),
+        ("newspaper_speed", "nan"),
+        ("newspaper_speed", "inf"),
+        ("newspaper_speed", "0.8\n- !!! personality: kort"),
+        ("default_newspaper", "Telegraaf"),
+        ("personality", "boos"),
+    ],
+)
+def test_set_preference_rejects_invalid_input_without_writing(
+    store: MemoryStore, root: Path, key: str, value: str
+) -> None:
+    before = tree(root)
+
+    result = set_preference(store, key, value)
+
+    assert result.status == "invalid_input"
+    assert tree(root) == before
+
+
+def test_unknown_preference_key_lists_the_catalog(store: MemoryStore) -> None:
+    result = set_preference(store, "volume", "hard")
+
+    assert result.status == "invalid_input"
+    assert set(result.choices) == {
+        "personality",
+        "default_newspaper",
+        "newspaper_speed",
+        "book_speed",
+    }
+
+
+def test_fresh_install_uses_fallbacks_without_storing_them(store: MemoryStore, root: Path) -> None:
+    before = tree(root)
+
+    prompt = store.session_context().prompt
+
+    assert tree(root) == before
+    assert before["preferences/_defaults.md"] == b"# Standaardinstellingen\n"
+    assert "Persoonlijkheid: gezellig (standaard, nog niet gekozen)" in prompt
+    assert "persoonlijkheid gezellig, krant Trouw" in prompt
+    assert "Zeg nooit dat je de gebruiker nog niet kent" in prompt
+    assert "### preferences/_defaults.md\n\n# Standaardinstellingen" in prompt
+
+
+def test_personality_modes_update_one_canonical_field(store: MemoryStore, root: Path) -> None:
+    result = set_preference(store, "personality", "kort")
+
+    assert result.status == "ok"
+    assert result.data == {"key": "personality", "value": "kort"}
+    assert "Boek gestart. Hoofdstuk 3." in result.message
+    assert "Onderbreek je huidige antwoord er niet voor" in result.message
+    prompt = store.session_context().prompt
+    assert "Persoonlijkheid: kort (gekozen door de gebruiker)" in prompt
+    assert "- personality: kort" in prompt
+    assert "Goedemorgen!" not in prompt
+
+    assert set_preference(store, "personality", "gezellig").status == "ok"
+    written = (root / "preferences" / "_defaults.md").read_bytes()
+    assert written == b"# Standaardinstellingen\n- personality: gezellig\n"
+    again = set_preference(store, "personality", "gezellig")
+    assert again.status == "ok"
+    assert "niets veranderd" in again.message
+    assert (root / "preferences" / "_defaults.md").read_bytes() == written
+    assert "Persoonlijkheid: gezellig (gekozen door de gebruiker)" in (
+        store.session_context().prompt
+    )
+
+
+def test_duplicate_keys_across_topic_files_are_conflicts(store: MemoryStore, root: Path) -> None:
+    preferences = root / "preferences"
+    (preferences / "_kranten.md").write_text("# Kranten\n- newspaper_speed: 0.8\n")
+    (preferences / "_defaults.md").write_text(
+        "# Standaardinstellingen\n- newspaper_speed: 1.2\n- personality: kort\n"
+    )
+    (preferences / "_radio.md").write_text("# Radio\n- personality: gezellig\n")
+    before = tree(root)
+
+    speed = set_preference(store, "newspaper_speed", "90%")
+    personality = set_preference(store, "personality", "kort")
+
+    assert (speed.status, personality.status) == ("conflict", "conflict")
+    assert "preferences/_kranten.md" in speed.message
+    assert "preferences/_defaults.md" in speed.message
+    assert tree(root) == before
+    context = store.session_context()
+    assert "De voorkeur newspaper_speed is tegenstrijdig" in context.prompt
+    assert "## Persoonlijkheid" not in context.prompt
+    assert set(context.conflicts) == {
+        "preference_key:newspaper_speed",
+        "preference_key:personality",
+    }
+
+
+def test_edits_change_only_the_owned_value_bytes(store: MemoryStore, root: Path) -> None:
+    kranten = root / "preferences" / "_kranten.md"
+    original = (
+        "# Kranten\r\n\r\n<!-- door Wim -->\r\nTrouw graag 's ochtends.  \r\n"
+        "- newspaper_speed:   1.0   \r\n- note: blijft\r\n"
+    )
+    kranten.write_bytes(original.encode())
+    boeken = root / "preferences" / "_boeken.md"
+    boeken.write_bytes(b"# Boeken\r\nproza zonder regeleinde")
+
+    assert set_preference(store, "newspaper_speed", "80%").status == "ok"
+    assert set_preference(store, "book_speed", "90%").status == "ok"
+
+    assert kranten.read_bytes() == original.replace("1.0", "0.8").encode()
+    assert boeken.read_bytes() == b"# Boeken\r\nproza zonder regeleinde\r\n- book_speed: 0.9\r\n"
+
+
+def test_marked_fields_are_protected_and_rejected_lines_are_not_seeded(
+    store: MemoryStore, root: Path
+) -> None:
+    defaults = root / "preferences" / "_defaults.md"
+    defaults.write_text("# Standaardinstellingen\n- !!! personality: gezellig\n")
+    kranten = root / "preferences" / "_kranten.md"
+    kranten.write_text("# Kranten\n- xxx newspaper_speed: 1.5\n")
+
+    assert set_preference(store, "personality", "kort").status == "protected"
+    assert set_preference(store, "personality", "gezellig").status == "ok"
+    assert set_preference(store, "newspaper_speed", "150%").status == "protected"
+    assert defaults.read_text() == "# Standaardinstellingen\n- !!! personality: gezellig\n"
+    assert kranten.read_text() == "# Kranten\n- xxx newspaper_speed: 1.5\n"
+
+    assert set_preference(store, "newspaper_speed", "80%").status == "ok"
+
+    assert kranten.read_text() == "# Kranten\n- xxx newspaper_speed: 1.5\n- newspaper_speed: 0.8\n"
+    prompt = store.session_context().prompt
+    assert "- newspaper_speed: 0.8" in prompt
+    assert "1.5" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("code", "fragment"),
+    [(errno.EIO, "niet beschikbaar"), (errno.ENOSPC, "vol")],
+)
+def test_failure_before_replacement_reports_nothing_changed(
+    store: MemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch, code: int, fragment: str
+) -> None:
+    before = tree(root)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise OSError(code, "injected")
+
+    monkeypatch.setattr(os, "replace", fail)
+    result = set_preference(store, "newspaper_speed", "80%")
+
+    assert result.status == "unavailable"
+    assert fragment in result.message
+    assert tree(root) == before
+
+
+def test_failure_after_replacement_reports_uncertain_outcome(
+    store: MemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_fsync = os.fsync
+
+    def fsync(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EIO, "injected")
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    result = set_preference(store, "newspaper_speed", "80%")
+
+    assert result.status == "outcome_uncertain"
+    # The truthful state: the new content may already be visible.
+    assert "- newspaper_speed: 0.8" in (root / "preferences" / "_kranten.md").read_text()
+
+
+def test_cooperative_advisory_lock_blocks_writes(store: MemoryStore, root: Path) -> None:
+    before = tree(root)
+    descriptor = os.open(root / ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        result = set_preference(store, "personality", "kort")
+    finally:
+        os.close(descriptor)
+
+    assert result.status == "unavailable"
+    assert "beheerder" in result.message
+    assert tree(root) == before
+
+
+def test_symlinked_records_are_refused(store: MemoryStore, root: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Kranten\n")
+    (root / "preferences" / "_kranten.md").unlink()
+    (root / "preferences" / "_kranten.md").symlink_to(outside)
+
+    result = set_preference(store, "newspaper_speed", "80%")
+
+    assert result.status == "unavailable"
+    assert outside.read_text() == "# Kranten\n"
+
+    async def scenario() -> str:
+        worker = MemoryWorker(store)
+        try:
+            return await worker.instruction_provider("Basis")()
+        finally:
+            await worker.close()
+
+    instruction = asyncio.run(scenario())
+    assert instruction.startswith("Basis\n\n# Geheugen\n\nHet geheugen is nu niet beschikbaar.")
+
+
+def test_worker_timeouts_report_truthfully_and_bar_mutations_until_settled(
+    store: MemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    real_replace = os.replace
+
+    def slow_replace(*args: object, **kwargs: object) -> None:
+        entered.set()
+        release.wait(5)
+        real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", slow_replace)
+    worker = MemoryWorker(store, timeout=0.1)
+
+    async def scenario() -> None:
+        assert (await worker.initialize()).status == "ok"
+        loop_thread = threading.get_ident()
+        stuck = asyncio.create_task(
+            worker.apply(SetPreference(key="newspaper_speed", value="80%"), CONTEXT)
+        )
+        while not entered.is_set():
+            await asyncio.sleep(0.001)
+        # Queued behind the stuck write: withdrawn on timeout, never applied.
+        queued = await worker.apply(SetPreference(key="book_speed", value="90%"), CONTEXT)
+        assert queued.status == "unavailable"
+        assert (await stuck).status == "outcome_uncertain"
+        barred = await worker.apply(SetPreference(key="personality", value="kort"), CONTEXT)
+        assert barred.status == "unavailable"
+        snapshot = worker.snapshot()
+        assert (snapshot["state"], snapshot["unsettled_writes"]) == ("degraded", 1)
+        assert threading.get_ident() == loop_thread
+
+        release.set()
+        while worker.snapshot()["unsettled_writes"]:
+            await asyncio.sleep(0.001)
+        settled = await worker.apply(SetPreference(key="personality", value="kort"), CONTEXT)
+        assert settled.status == "ok"
+        assert worker.snapshot()["state"] == "ready"
+        await worker.close()
+
+    asyncio.run(scenario())
+    files = tree(root)
+    assert b"- newspaper_speed: 0.8" in files["preferences/_kranten.md"]
+    assert files["preferences/_boeken.md"] == b"# Boeken\n"
+    assert b"- personality: kort" in files["preferences/_defaults.md"]
+
+
+def test_live_session_write_is_in_the_rebuilt_context_after_reconnect(
+    monkeypatch: pytest.MonkeyPatch, root: Path
+) -> None:
+    pa = SimulatedPortAudio()
+    agent = make_agent(monkeypatch, pa)
+    worker = MemoryWorker(MemoryStore(root))
+    agent.registry = create_registry(worker)
+    agent.system_instruction = worker.instruction_provider("Basisinstructie")
+    agent.memory = worker
+    configs: list[types.LiveConnectConfig] = []
+    responses: list[types.FunctionResponse] = []
+
+    class Session:
+        def __init__(self, number: int) -> None:
+            self.number = number
+
+        async def send_realtime_input(self, *, audio: object) -> None:
+            pass
+
+        async def send_tool_response(self, *, function_responses: list[types.FunctionResponse]):
+            responses.extend(function_responses)
+
+        async def receive(self):
+            if self.number == 2:
+                agent.request_shutdown()
+                await asyncio.Event().wait()
+            yield types.LiveServerMessage(
+                server_content=types.LiveServerContent(
+                    input_transcription=types.Transcription(
+                        text="Trouw wil ik altijd op 80% snelheid, en praat wat korter"
+                    )
+                )
+            )
+            yield types.LiveServerMessage(
+                tool_call=types.LiveServerToolCall(
+                    function_calls=[
+                        types.FunctionCall(
+                            name="setPreference",
+                            id="speed",
+                            args={"key": "newspaper_speed", "value": "80%"},
+                        ),
+                        types.FunctionCall(name="setPersonality", id="tone", args={"mode": "kort"}),
+                    ]
+                )
+            )
+            yield types.LiveServerMessage(
+                server_content=types.LiveServerContent(turn_complete=True)
+            )
+            yield types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="0s"))
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            self.aio = SimpleNamespace(
+                live=SimpleNamespace(connect=self.connect), aclose=self.aclose
+            )
+
+        def connect(self, **kwargs: object) -> Client:
+            configs.append(kwargs["config"])
+            return self
+
+        async def __aenter__(self) -> Session:
+            return Session(len(configs))
+
+        async def __aexit__(self, *_args: object) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(agent_module.genai, "Client", Client)
+
+    async def run() -> None:
+        assert (await worker.initialize()).status == "ok"
+        clock = asyncio.create_task(render_cues(pa, agent.hal))
+        try:
+            await asyncio.wait_for(agent.run_session(), 8)
+        finally:
+            clock.cancel()
+            await agent.shutdown()
+        health = agent.health_snapshot()["memory"]
+        assert isinstance(health, dict)
+        assert (health["state"], health["writes"]) == ("ready", 2)
+        assert not {"0.8", "kort", "newspaper", str(root)} & set(json.dumps(health).split('"'))
+        await worker.close()
+
+    asyncio.run(run())
+    results = [response.response["result"] for response in responses if response.response]
+    assert [(r["status"], r["data"]) for r in results] == [
+        ("ok", {"key": "newspaper_speed", "value": 0.8}),
+        ("ok", {"key": "personality", "value": "kort"}),
+    ]
+    first, second = (config.system_instruction.parts[0].text for config in configs)
+    assert first.startswith("Basisinstructie\n\n# Geheugen")
+    assert "newspaper_speed" not in first
+    assert "Persoonlijkheid: gezellig (standaard, nog niet gekozen)" in first
+    assert "- newspaper_speed: 0.8" in second
+    assert "Persoonlijkheid: kort (gekozen door de gebruiker)" in second
+
+
+def test_health_snapshot_contains_no_personal_text(store: MemoryStore, root: Path) -> None:
+    (root / "preferences" / "_radio.md").write_text("# Radio\n- personality: Wim belt dinsdag\n")
+
+    async def scenario() -> dict[str, object]:
+        worker = MemoryWorker(store)
+        try:
+            assert (await worker.initialize()).status == "ok"
+            await worker.apply(SetPreference(key="newspaper_speed", value="80%"), CONTEXT)
+            await worker.apply(SetPreference(key="personality", value="kort"), CONTEXT)
+            assert await worker.session_context() is not None
+            return worker.snapshot()
+        finally:
+            await worker.close()
+
+    snapshot = asyncio.run(scenario())
+    encoded = json.dumps(snapshot)
+    assert snapshot["state"] == "degraded"
+    assert snapshot["conflicts"] == 1
+    for private in ("Wim", "dinsdag", "0.8", "kort", "newspaper", "personality", str(root)):
+        assert private not in encoded

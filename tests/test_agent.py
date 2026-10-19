@@ -15,7 +15,7 @@ from jaapje import agent as agent_module
 from jaapje import audio as audio_module
 from jaapje.agent import JaapjeAgent
 from jaapje.audio import AudioConfig, AudioHAL
-from jaapje.tools import CallContext, ToolRegistry, create_registry
+from jaapje.tools import CallContext, ToolRegistry
 from jaapje.transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
 
 
@@ -96,7 +96,7 @@ def make_agent(monkeypatch: pytest.MonkeyPatch, pa: SimulatedPortAudio) -> Jaapj
     hal = AudioHAL(AudioConfig(frames_per_buffer=4))
     hal.set_input_device(1)
     hal.set_output_device(1)
-    return JaapjeAgent(hal=hal, registry=create_registry(), api_key="test")
+    return JaapjeAgent(hal=hal, registry=ToolRegistry(), api_key="test")
 
 
 async def render_cues(pa: SimulatedPortAudio, hal: AudioHAL) -> None:
