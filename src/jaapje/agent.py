@@ -85,6 +85,8 @@ class JaapjeAgent:
         self._stop = asyncio.Event()
         self._close_task: asyncio.Task[None] | None = None
         self._audio_cleanup_wedged = False
+        self.model_turn_open = False
+        self.discard_model_audio = False
 
         self.tool_call_count = 0
         self._shutdown = False
@@ -303,6 +305,8 @@ class JaapjeAgent:
             ):
                 raise ValueError("barge-in gate requires 40 ms mono PCM16 capture at 16 kHz")
             self.gate.reset()
+        self.model_turn_open = False
+        self.discard_model_audio = False
         self.hal.start_input_stream()
         logger.info("[Mic] Stream gestart")
 
@@ -328,9 +332,14 @@ class JaapjeAgent:
                 else [captured.chunk.data]
             )
             if self.gate is not None and self.gate.is_open and not was_open:
+                # Yield before the first network await. Clearing alone is not
+                # enough: old-turn audio may still arrive until its terminal event.
+                self.discard_model_audio = self.model_turn_open
+                self.hal.clear_playback()
                 logger.info(
                     "[Barge-in] Spraak bevestigd; PCM-duur %.0fms "
-                    "(geen hoorbare-stoplatentie); pre-roll vrijgegeven",
+                    "(geen hoorbare-stoplatentie); afspeelwachtrij lokaal gewist; "
+                    "pre-roll vrijgegeven",
                     self.gate.confirmation_latency_ms,
                 )
             for chunk in chunks:
@@ -388,7 +397,9 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         logger.warning("[Jaapje] GoAway: %s", event.time_left)
                         return
                     if isinstance(event, ModelAudio):
-                        _play_inline(agent.hal, event.data, event.sample_rate)
+                        agent.model_turn_open = True
+                        if not agent.discard_model_audio:
+                            _play_inline(agent.hal, event.data, event.sample_rate)
                     elif isinstance(event, InputTranscriptDelta):
                         agent.transcript.input(event.text)
                         agent.say(f"\n🎤 Jij: {event.text}")
@@ -398,10 +409,14 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                     elif isinstance(event, TurnComplete):
                         if interrupted:
                             continue
+                        agent.model_turn_open = False
+                        agent.discard_model_audio = False
                         logger.debug("[Jaapje] Turn complete")
                         agent.hal.finish_turn()
                         agent.transcript.complete_turn()
                     elif isinstance(event, Interrupted):
+                        agent.model_turn_open = False
+                        agent.discard_model_audio = False
                         elapsed = agent.hal.seconds_since_playback_start()
                         if elapsed is None:
                             logger.info("[Jaapje] Onderbroken")

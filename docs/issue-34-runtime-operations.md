@@ -242,25 +242,127 @@ bound), and no duplicate speech after opening. A restart regression verifies tha
 pending activity/pre-roll cannot leak across sessions and ordinary speech still
 flows after the acoustic tail expires.
 
-Hardware-free verification: Ruff and strict Pyright passed; **237 pytest tests
-passed**, including the retained #33/#34 lifecycle regressions. One existing Google
-SDK deprecation warning remains. A separate runtime smoke drove the real
-HAL/sender/gate using simulated PortAudio: 640 samples/frame, gate opening after
-280 ms of sustained active PCM, and 280 ms of ordered released speech. It also
-observed that local gate confirmation alone leaves queued old playback intact:
-1,720 ms remained in that synthetic scenario; explicit queue clearing made the
-next simulated callback silent. This is application-queue evidence, not a measured
-live delay or evidence that the device itself stopped.
+Hardware-free verification of the duration correction: Ruff and strict Pyright
+passed, and the full pytest suite passed with the #33/#34 lifecycle regressions.
+One existing Google SDK deprecation warning remains. A runtime smoke drove the
+real HAL/sender/gate through simulated PortAudio: 640 samples/frame, gate opening
+after 280 ms of sustained active PCM, and 280 ms of ordered released speech.
 
-**Acoustic acceptance is still pending.** No live audio was started for this
-correction without fresh user approval. The next supervised trial must distinguish
-actual speech onset, capture delivery/gate confirmation, provider `Interrupted`,
-application queue clearing, and already-submitted device playback. PortAudio DAC
-timestamps are scheduling estimates, not a microphone measurement of speaker
-silence. Record multiple genuine interruptions and multiple uninterrupted replies,
-counts/outcomes, setup/distance, physical gain, mixer level, gate/hardware settings,
-and user acceptance. The mixer read 100% / 0 dB on both PCM channels during this
-work; physical speaker gain is unknown. An independent room recording is needed
-to measure actual speech-onset-to-audible-stop duration; the AEC-processed ASR
-channel alone cannot establish it. Do not close #36 on the duration fix alone.
+### Local yield on gate confirmation
+
+Opening the gate now clears queued playback in `_audio_sender()` **before** the
+first network send of pre-roll, instead of waiting for Gemini's `Interrupted`.
+Model audio that arrives afterwards for the same provider turn is discarded until
+that turn's terminal event (`Interrupted` or `TurnComplete`). If the provider turn
+had already completed and only queued audio remained, nothing is suppressed; the
+next reply plays normally. Turn state resets when capture starts, so it cannot leak
+across reconnects. The thresholds are unchanged.
+
+`tests/test_audio.py::test_local_barge_in_yields_before_network_and_preserves_next_reply`
+drives the real duplex callback, sender, gate, and receiver. In-flight old audio,
+already-completed turns, and reconnects are each covered, with blocked pre-roll
+sending. It checks for silence on the next callback, ordered pre-roll, and playback
+of the following reply.
+
+### Supervised trials — 2026-10-18
+
+Setup: shared XVF3800 input/output, speaking distance 50 cm, speaker gain
+unchanged, XVF3800 PCM mixer 100% / 0 dB, firmware 2.0.9, pinned host preflight
+passed, gate -26 dBFS / 600 ms / 280 ms / 800 ms, 640-sample capture. A temporary
+in-memory probe recorded numeric milestones only (no PCM or text files).
+
+| Attempt | Build | User verdict | Gate → queue clear | Gate → `Interrupted` | Gate → silent callback |
+| --- | --- | --- | ---: | ---: | ---: |
+| 1 | Duration fix only | Talked over instruction; answered colours | 375.8 ms | 375.3 ms | 398 ms |
+| 2 | + local yield | Still talked over instruction | <1 ms | 322 ms | 38 ms |
+
+In attempt 1, the gate reported 600 ms of PCM and 23.9 s of story audio was
+queued at clearing. In attempt 2, the gate reported 280 ms and 14.1 s was queued.
+PortAudio estimated a further ~40 ms from callback to DAC; that is a scheduling
+estimate, not an acoustic measurement.
+
+Attempt 2 was also recorded on a phone. Its audio was aligned with the probe's
+per-callback speaker output by envelope correlation (r = 0.97, 10 ms resolution).
+That alignment maps each callback to the moment *its audio was heard*: callback
+time + output latency. Probe events placed on the phone timeline therefore carry
+the device output latency, which is not measured separately. User speech was
+identified as phone energy exceeding the speaker prediction
+(phone ≈ speaker − 4.3 dB; 90th-percentile prediction error 6.8 dB):
+
+| Milestone | Phone time | From speech onset |
+| --- | ---: | ---: |
+| User says “Stop” (acoustic onset, phone) | 44.20 s | 0 |
+| “Stop” loud in ASR channel (+ input **and** output latency) | ~44.52–44.64 s | ~0.32–0.44 s |
+| “Stop” rejected (5 frames ≥ -26 dBFS = 200 ms < 280 ms) | — | — |
+| “noem twee kleuren” loud in ASR (same shift) | ~45.20 s | ~1.0 s |
+| Gate confirms (callback time + output latency) | 45.45 s | 1.25 s |
+| Speaker audibly silent (acoustic, phone) | 45.48 s | **~1.28 s** |
+
+The end-to-end figure is acoustic at both ends: onset and silence are both phone
+observations. The intermediate rows are not wall-clock times: each carries the
+device round trip, which the loopback test below puts at about 140 ms.
+
+#### Device latency by loopback (2026-10-19)
+
+A throwaway probe played a windowed chirp, six repeats per configuration, on a
+full-duplex callback stream shaped like `AudioHAL`'s (PCM16, 2 ch, 16 kHz,
+640-frame buffers). It located each chirp in the capture by cross-correlation.
+Output and input of one callback share the device sample clock, so each loop
+delay is sample-exact. The XVF3800's right capture channel was temporarily
+re-routed to internal taps (`AUDIO_MGR_OP_R`, baseline `7 3`), restored
+afterwards, and verified by the normal preflight. No audio was persisted.
+
+| Loop (capture channel 1) | Delay | Spread (6 repeats) |
+| --- | ---: | ---: |
+| Far-end raw tap (host + USB only; no acoustics) | 82.8 ms | 0.5 ms |
+| AEC reference tap (far end + gain + `AUDIO_MGR_SYS_DELAY` 12) | 83.5 ms | 0.5 ms |
+| Raw mic 0 (adds DAC, speaker, air, mic ADC) | 85.8 ms | 0.5 ms |
+| **ASR channel (production; adds beamformer/AEC/NS)** | **140.4 ms** | 8.4 ms |
+
+PortAudio reported 40 ms input and 40 ms output stream latency (ALSA buffering at
+the 640-frame/40 ms period). That accounts for 80 of the 82.8 ms electronic loop.
+The device taps give the remaining components directly:
+
+| Direction | Components | Total |
+| --- | --- | ---: |
+| **Output** (playback cleared → sound stops) | host buffer 40 ms (PortAudio-reported) + USB/DAC/speaker/air ≈ 3 ms | **≈ 43 ms** |
+| **Input** (user speaks → ASR frame reaches the gate) | mic ADC ≈ 0–3 ms + XVF3800 ASR processing ≈ 55 ms + USB + host buffer 40 ms (PortAudio-reported) | **≈ 97 ms** |
+
+Only the 40/40 host split relies on PortAudio's report. Every other figure, and
+the 140 ms round-trip total, is measured. The channel-0 conference output was not
+usable for timing: its correlation peaks varied by up to 0.8 s between repeats.
+
+Consequences for the 1.28 s overlap:
+
+- About 0.10 s is input latency before the gate can see speech at all.
+- About 0.04 s is output latency after the playback queue is cleared.
+- About 1.1 s is the gate's duration rule: the short “Stop” was rejected, and the
+  gate opened only on the following phrase.
+
+The phone-based ~0.3 s round-trip estimate was an overestimate; it compared
+loudness peaks, not onsets.
+
+The remaining overlap therefore comes mainly from detection: the duration rule
+rejects a short interjection. “Stop” peaked
+at -10.5 dBFS in the ASR channel. Speaker-only ASR
+residual in the same session peaked at -25.1 dBFS (p99 -28.2) over 308 frames
+(~12 s), with no frame at or above -22 dBFS. Lowering `--gate-min-active-ms` to
+200 or 240 ms would also open on the repository's recorded 400 ms false-resume
+burst.
+
+**Decision (maintainer, 2026-10-18): keep the current gate.** One candidate was a
+second, high-confidence opening path: three consecutive frames at or above
+-20 dBFS. It would have opened about 0.8 s earlier in attempt 2 and still rejected
+the recorded false-resume burst. It was not adopted, because the evidence is a
+single trial with a one-frame margin and about 12 s of echo sampling. Any future
+gate change should first be profiled with longer `aec_probe.py
+gate-profile`/`gate-compare` echo and speech runs at the deployed volume.
+
+**Known limit:** with the current gate, a short spoken interjection is not
+confirmed. Jaapje yields once the interruption contains about 280 ms of sustained
+loud speech within 600 ms, about 1.3 s after onset in the measured trial.
+Audible acceptance (prompt yielding) was **not** achieved. The issue's repeated
+interruption/uninterrupted-reply acceptance trials were not run after this
+decision: two genuine interruptions were recorded, and no uninterrupted-reply
+trial was run on the final build.
 

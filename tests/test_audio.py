@@ -5,8 +5,9 @@ from typing import cast
 
 import pyaudio
 import pytest
+from google.genai import types
 
-from jaapje.agent import JaapjeAgent
+from jaapje.agent import JaapjeAgent, _receive_messages
 from jaapje.audio import AudioConfig, AudioHAL, PlaybackSpeechGate, _close_stream
 from jaapje.capture import CaptureBridgeClosed
 from jaapje.domain import PCMFormat
@@ -604,6 +605,129 @@ def test_gate_resets_pending_speech_across_capture_restart(audio):
         finally:
             sender.cancel()
             await sender
+            hal.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "terminal", ["interrupted", "turn_complete", "already_complete", "reconnect"]
+)
+def test_local_barge_in_yields_before_network_and_preserves_next_reply(audio, terminal):
+    hal, backend = audio
+    gate = PlaybackSpeechGate()
+    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=gate)
+
+    def model_audio(value):
+        return types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                model_turn=types.Content(
+                    parts=[
+                        types.Part(
+                            inline_data=types.Blob(
+                                data=struct.pack("<h", value) * 48000,
+                                mime_type="audio/pcm;rate=24000",
+                            )
+                        )
+                    ]
+                )
+            )
+        )
+
+    class Session:
+        def __init__(self):
+            self.responses = asyncio.Queue()
+            self.received = asyncio.Event()
+            self.delivered = asyncio.Event()
+            self.preroll_waiting = asyncio.Event()
+            self.release_network = asyncio.Event()
+            self.speech_sent = asyncio.Event()
+            self.sent = []
+
+        async def send_realtime_input(self, *, audio):
+            if any(audio.data) and not self.release_network.is_set():
+                self.preroll_waiting.set()
+                await self.release_network.wait()
+            self.sent.append(audio.data)
+            self.delivered.set()
+            if len(self.sent) == 13:
+                self.speech_sent.set()
+
+        async def receive(self):
+            while True:
+                yield await self.responses.get()
+                self.received.set()
+
+        async def deliver(self, message):
+            self.received.clear()
+            await self.responses.put(message)
+            await asyncio.wait_for(self.received.wait(), 1)
+
+    async def scenario():
+        session = Session()
+        agent._start_mic()
+        stream = backend.streams[-1]
+        sender = asyncio.create_task(agent._audio_sender(session))
+        receiver = asyncio.create_task(_receive_messages(session, agent))
+        speech = []
+        try:
+            await session.deliver(model_audio(1200))
+            if terminal == "already_complete":
+                await session.deliver(
+                    types.LiveServerMessage(server_content=types.LiveServerContent(turn_complete=True))
+                )
+            for index in range(7):
+                hardware, expected = capture_pcm(hal, 4000 + index, duplex=True)
+                speech.append(expected)
+                session.delivered.clear()
+                stream.emit(hardware)
+                if index < 6:
+                    await asyncio.wait_for(session.delivered.wait(), 1)
+            await asyncio.wait_for(session.preroll_waiting.wait(), 1)
+            assert gate.is_open
+            # Yield locally even when sending pre-roll is blocked and the
+            # provider has not acknowledged the interruption.
+            assert not hal.is_playing()
+            silence = bytes(hal.config.frames_per_buffer * 4)
+            rendered, _ = stream.emit(silence)
+            assert rendered == silence
+            if terminal != "already_complete":
+                await session.deliver(model_audio(-1200))
+                rendered, _ = stream.emit(silence)
+                assert rendered == silence  # In-flight old audio cannot refill playback.
+                if terminal == "reconnect":
+                    sender.cancel()
+                    receiver.cancel()
+                    await asyncio.gather(sender, receiver, return_exceptions=True)
+                    hal.clear_playback()
+                    agent._stop_mic()
+                    agent._start_mic()
+                    session = Session()
+                    receiver = asyncio.create_task(_receive_messages(session, agent))
+                    stream = backend.streams[-1]
+                    await session.deliver(model_audio(6000))
+                    rendered, _ = stream.emit(silence)
+                    assert rendered == struct.pack("<hh", 6000, 6000) * hal.config.frames_per_buffer
+                    return
+                await session.deliver(
+                    types.LiveServerMessage(
+                        server_content=types.LiveServerContent(**{terminal: True})
+                    )
+                )
+            # A completed provider turn can leave seconds of queued playback.
+            # In that case no Interrupted acknowledgement is required for new audio.
+            await session.deliver(model_audio(6000))
+            rendered, _ = stream.emit(silence)
+            assert rendered == struct.pack("<hh", 6000, 6000) * hal.config.frames_per_buffer
+            session.release_network.set()
+            await asyncio.wait_for(session.speech_sent.wait(), 1)
+            assert session.sent[:6] == [bytes(len(speech[0]))] * 6
+            assert session.sent[6:13] == speech
+        finally:
+            sender.cancel()
+            receiver.cancel()
+            await asyncio.gather(sender, receiver, return_exceptions=True)
+            hal.clear_playback()
             hal.shutdown()
 
     asyncio.run(scenario())
