@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 
+from ._index import topic_namespace
 from ._layout import DEFAULTS_TOPIC, PREFERENCE_TOPICS, FixedTopic
 from ._markdown import Field, append_field, normalize_name, owned_fields, replace_value
 from ._results import JsonScalar, MemoryResult
@@ -201,6 +202,24 @@ class PreferenceSnapshot:
             return False
         return not defaults or any(file.pinned for file in defaults)
 
+    @property
+    def defaults_unpinned(self) -> bool:
+        """The global defaults exist only unpinned: the session context seeds
+        their path and a read instruction, never their settings (#31 §6)."""
+        defaults = self.of(DEFAULTS_TOPIC)
+        return bool(defaults) and not any(file.pinned for file in defaults)
+
+    def personality(self) -> tuple[str, str] | None:
+        """(``mode (origin)``, style instructions) of the effective
+        personality; None when it is stored inconsistently."""
+        spec = CATALOG["personality"]
+        if spec.key in self.conflicted_keys():
+            return None
+        chosen = self.effective(spec)
+        mode = chosen or FALLBACK_PERSONALITY
+        origin = "gekozen door de gebruiker" if chosen else "standaard, nog niet gekozen"
+        return f"{mode} ({origin})", PERSONALITY_STYLES[mode]
+
 
 def _read(dir_fd: int | None) -> PreferenceSnapshot:
     files: list[TopicFile] = []
@@ -222,6 +241,26 @@ def preference_snapshot(root_fd: int | None) -> PreferenceSnapshot:
     """Read every preference topic; an absent root or directory is empty."""
     with directory(root_fd, DOMAIN, create=False) as dir_fd:
         return _read(dir_fd)
+
+
+def _defaults_guidance(root_fd: int, name: str) -> str:
+    """Reading the global defaults supplies the personality to use: unpinned
+    defaults leave it out of the session context (#31 §6)."""
+    if name not in DEFAULTS_TOPIC.variants:
+        return ""
+    personality = preference_snapshot(root_fd).personality()
+    if personality is None:
+        return (
+            "De persoonlijkheid is tegenstrijdig opgeslagen; pas hem niet toe en vraag de "
+            "gebruiker zo nodig wat hij wil."
+        )
+    title, style = personality
+    return f"Persoonlijkheid: {title}. {style} Gebruik deze stijl vanaf nu."
+
+
+NAMESPACE = topic_namespace(
+    PREFERENCE_TOPICS, "Voorkeuren", "geen voorkeuren opgeslagen", guidance=_defaults_guidance
+)
 
 
 def validate_preference(command: SetPreference) -> ValidPreference | MemoryResult:

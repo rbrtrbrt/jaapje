@@ -18,7 +18,13 @@ from typing import Any, Literal
 
 from ..provenance import CallContext
 from ._context import UNAVAILABLE_INSTRUCTION
-from ._results import MemoryContext, MemoryResult, outcome_uncertain, unavailable
+from ._results import (
+    MemoryContext,
+    MemoryResult,
+    outcome_uncertain,
+    read_unavailable,
+    unavailable,
+)
 from ._store import MemoryCommand, MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -168,6 +174,25 @@ class MemoryWorker:
             self._context_conflicts = context.conflicts
             self._failures.pop("read", None)
         return context
+
+    async def read(self, indexed_path: str) -> MemoryResult:
+        """``readMemory``. Reads are never barred by an unsettled write; a
+        failure is reported as a lookup failure, never as an absent record."""
+        try:
+            result: MemoryResult = await self._submit(
+                lambda store: store.read(indexed_path), mutation=False
+            )
+        except Exception as exc:
+            category = exc.category if isinstance(exc, _RejectedError) else "read_unavailable"
+            logger.error("[Geheugen] Lezen mislukt (%s)", type(exc).__name__)
+            self._failed("read", category, "read_failures")
+            return read_unavailable()
+        if result.status == "unavailable":
+            self._failed("read", "read_unavailable", "read_failures")
+        else:
+            with self._condition:
+                self._failures.pop("read", None)
+        return result
 
     def instruction_provider(self, base: str) -> Callable[[], Awaitable[str]]:
         """A per-connection ``SystemInstructionProvider``: base personality plus

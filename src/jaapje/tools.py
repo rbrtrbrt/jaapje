@@ -34,6 +34,7 @@ def create_registry(memory: MemoryWorker) -> ToolRegistry:
     registry.register("get_weather", get_weather)
     registry.register("setPreference", _set_preference(memory))
     registry.register("setPersonality", _set_personality(memory))
+    registry.register("readMemory", _read_memory(memory))
     return registry
 
 
@@ -139,6 +140,30 @@ def declarations() -> list[types.Tool]:
                         required=["mode"],
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="readMemory",
+                    behavior=types.Behavior.BLOCKING,
+                    description=(
+                        "Leest één opgeslagen geheugenbestand dat niet geladen is ('op "
+                        "aanvraag'), met precies het pad uit het geheugenoverzicht, bv. "
+                        "'people/Pieter de Vries_Piet_(buurman).md'. Gebruik dit voordat je "
+                        "zegt dat je iets over de gebruiker, zijn mensen, boeken, notities of "
+                        "voorkeuren niet weet, en voordat je een standaardinstelling of "
+                        "gewoonte toepast. Geeft alleen dat ene bestand terug; bij een oud pad "
+                        "krijg je het actuele overzicht."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "file": types.Schema(
+                                type=types.Type.STRING,
+                                description="Pad uit het geheugenoverzicht, relatief aan het "
+                                "geheugen.",
+                            ),
+                        },
+                        required=["file"],
+                    ),
+                ),
             ],
         ),
     ]
@@ -217,3 +242,16 @@ async def _apply_preference(
     else:
         result = await memory.apply(SetPreference(key=key, value=str(value)), context)
     return result.to_json()
+
+
+def _read_memory(memory: MemoryWorker) -> ToolHandler:
+    async def read_memory(args: dict[str, Any], _context: CallContext) -> dict[str, object]:
+        file = args.get("file")
+        if not isinstance(file, str):
+            return MemoryResult(
+                status="invalid_input",
+                message="Geef het pad uit het geheugenoverzicht als tekst. Er is niets gelezen.",
+            ).to_json()
+        return (await memory.read(file)).to_json()
+
+    return read_memory

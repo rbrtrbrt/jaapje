@@ -3,7 +3,8 @@
 Call only from the storage worker: it performs blocking filesystem I/O and
 relies on that single thread to serialize application writers. A new domain
 adds a command to ``MemoryCommand``, a ``case`` in ``apply`` (validate, then
-write under ``_locked``) and its sections in ``_context``.
+write under ``_locked``), its ``Namespace`` in ``NAMESPACES`` and its
+sections in ``_context``.
 """
 
 from collections.abc import Callable
@@ -12,9 +13,18 @@ from pathlib import Path
 
 from ..provenance import CallContext
 from ._context import build_context
-from ._layout import create_skeleton
+from ._index import Namespace, read_record, scan, topic_namespace
+from ._layout import HABIT_TOPICS, create_skeleton
+from ._preferences import NAMESPACE as PREFERENCES
 from ._preferences import SetPreference, validate_preference, write_preference
-from ._results import MemoryContext, MemoryResult, outcome_uncertain, record_changed, unavailable
+from ._results import (
+    MemoryContext,
+    MemoryResult,
+    outcome_uncertain,
+    read_unavailable,
+    record_changed,
+    unavailable,
+)
 from ._storage import (
     PublishUncertainError,
     RecordChangedError,
@@ -25,6 +35,16 @@ from ._storage import (
 
 type MemoryCommand = SetPreference
 """Closed union of domain commands; never a generic (path, text) write."""
+
+NAMESPACES: tuple[Namespace, ...] = (
+    Namespace("people", "Personen", "geen personen bekend"),
+    Namespace("books", "Boeken", "geen boeken bekend"),
+    PREFERENCES,
+    Namespace("notes", "Notities", "geen notities"),
+    topic_namespace(HABIT_TOPICS, "Gewoontes", "geen gewoontes bekend"),
+)
+"""The only scanned (and readable) record namespaces, in index order; a domain
+module replaces its generic entry with its own ``Namespace``."""
 
 
 class MemoryStore:
@@ -44,10 +64,22 @@ class MemoryStore:
         return self._locked(_skeleton_result)
 
     def session_context(self, now: datetime) -> MemoryContext:
-        """Deterministic memory section for one connection; raises
-        ``StorageError`` when storage cannot be read safely."""
+        """Deterministic memory section for one connection, from a fresh scan;
+        raises ``StorageError`` when storage cannot be read safely."""
         with root_directory(self.root, create=False) as root_fd:
-            return build_context(root_fd, now)
+            return build_context(root_fd, scan(root_fd, NAMESPACES), now)
+
+    def read(self, indexed_path: str) -> MemoryResult:
+        """``readMemory``: exactly one current indexed record plus its revision.
+
+        Takes no writer lock: records are replaced atomically, so a read sees
+        whole old or new content, even while an administrator holds the lock.
+        """
+        try:
+            with root_directory(self.root, create=False) as root_fd:
+                return read_record(root_fd, NAMESPACES, indexed_path)
+        except StorageError:
+            return read_unavailable()
 
     def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
         """Validate the complete request, then publish at most one atomic write.

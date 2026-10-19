@@ -13,7 +13,7 @@ This repo is early-stage. What exists today:
 - A custom-trained Dutch wake word model ("Jaapje"), benchmarked on real Pi 4 hardware. See [`docs/spike-7-findings.md`](docs/spike-7-findings.md).
 - A standalone NRC Provider Binding for authenticated edition discovery, article listing/searching, and audio playback. It is documented and tested, but is not yet wired into the voice agent's tool registry.
 - Structured runtime health, opt-in private JSONL transcripts, and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
-- Preferences that survive restarts (#43): "Trouw wil ik altijd op 80% snelheid" or "praat wat korter" is stored as hand-editable Markdown by `setPreference`/`setPersonality` and seeded into every new Gemini connection. See "Memory" below.
+- Preferences that survive restarts (#43): "Trouw wil ik altijd op 80% snelheid" or "praat wat korter" is stored as hand-editable Markdown by `setPreference`/`setPersonality` and seeded into every new Gemini connection. Unpinned memory is listed in a filename index and read on demand with `readMemory` (#44). See "Memory" below.
 
 Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, the rest of agent memory (people, notes, book/newspaper progress, habits — issue #31), applying a stored playback speed, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
 
@@ -66,6 +66,8 @@ Text persistence is off by default. To enable it on the SSD, add `--transcript-d
 ### Memory
 
 `--memory-root` (then `JAAPJE_MEMORY_ROOT`, default the repo's gitignored `memory/`) selects the Markdown memory directory. Startup creates the domain directories, empty preference/habit topic files and `person-attributes.md`, without overwriting anything. Explicit preferences live in `memory/preferences/` (`_defaults.md` for personality and default newspaper, `_kranten.md`/`_boeken.md` for speeds); a leading `_` loads the file into every session. Shipped defaults (gezellig, Trouw) are never written there. Edit these files by hand; a line starting `- !!!` is protected from voice changes and `- xxx` marks a rejected value. Changes apply at the next connection.
+
+Every session also gets a filename index of all records under `people/ books/ preferences/ notes/ habits/`, including unpinned ones (marked "op aanvraag"), plus the attribute names from `person-attributes.md`. Removing the leading `_` keeps a file out of the initial context; Jaapje then reads it on demand with `readMemory`, which returns exactly one indexed record and refuses anything else (dotfiles, `.bak`/`~` backups, subdirectories, symlinks, paths outside these directories). Unpinning `preferences/_defaults.md` makes Jaapje read it before its first answer instead of seeding the settings, trading first-response latency for a smaller prompt.
 
 Every application write holds `memory/.lock` (`flock`). Take it while editing so a voice change cannot interleave, e.g. `flock memory/.lock nano memory/preferences/_defaults.md`; voice writes then report that the memory is busy. An editor that ignores the lock is detected only if it saves before a write's final revision check.
 

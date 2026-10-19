@@ -87,6 +87,17 @@ def owned_fields(text: str, keys: Collection[str]) -> list[Field]:
     return fields
 
 
+def top_level_keys(text: str) -> list[str]:
+    """Normalized keys of unindented, non-rejected ``- key: value`` bullets,
+    in order and without duplicates (e.g. the attribute registry's names)."""
+    keys: dict[str, None] = {}
+    for _, line in iter_lines(text):
+        match = _FIELD.fullmatch(line)
+        if match and not line[:1].isspace() and line_marker(line) != "rejected":
+            keys[normalize_name(match["key"])] = None
+    return list(keys)
+
+
 def replace_value(text: str, field: Field, value: str) -> str:
     return text[: field.start] + value + text[field.end :]
 

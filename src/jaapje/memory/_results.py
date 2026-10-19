@@ -90,3 +90,12 @@ def record_changed() -> MemoryResult:
         message="Het bestand werd net door iemand anders gewijzigd; er is niets veranderd. "
         "Probeer het opnieuw.",
     )
+
+
+def read_unavailable() -> MemoryResult:
+    """A failed lookup: never proof that the fact or record does not exist."""
+    return MemoryResult(
+        status="unavailable",
+        message="Het geheugen kon nu niet gelezen worden. Zeg eerlijk dat je het nu niet kunt "
+        "nakijken; dat betekent niet dat het gegeven niet bestaat.",
+    )

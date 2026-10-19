@@ -2,10 +2,11 @@
 
 ``MemoryStore`` owns synchronous file access under an explicitly configured
 root and dispatches to one private module per domain (``_preferences``, ...);
-``_context`` assembles every prompt section. ``MemoryWorker`` runs the store
-on one bounded daemon thread for the runtime. Writes go only through the
-closed ``MemoryCommand`` union with trusted ``provenance.CallContext`` and
-return a structured ``MemoryResult``.
+``_index`` scans filenames into the discovery index and serves single-record
+reads (``readMemory``); ``_context`` assembles every prompt section.
+``MemoryWorker`` runs the store on one bounded daemon thread for the runtime.
+Writes go only through the closed ``MemoryCommand`` union with trusted
+``provenance.CallContext`` and return a structured ``MemoryResult``.
 """
 
 from ._preferences import PERSONALITY_MODES, PREFERENCE_KEYS, SetPreference

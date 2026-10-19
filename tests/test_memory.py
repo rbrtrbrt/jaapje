@@ -9,6 +9,7 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from google.genai import types
@@ -439,9 +440,16 @@ def test_worker_timeouts_report_truthfully_and_bar_mutations_until_settled(
     assert b"- personality: kort" in files["preferences/_defaults.md"]
 
 
-def test_live_session_write_is_in_the_rebuilt_context_after_reconnect(
-    monkeypatch: pytest.MonkeyPatch, root: Path
-) -> None:
+def run_live(
+    monkeypatch: pytest.MonkeyPatch,
+    root: Path,
+    connections: list[tuple[str, list[types.FunctionCall]]],
+) -> tuple[list[str], list[dict[str, Any]], dict[str, object]]:
+    """Drive the real agent through fake Gemini connections with the real
+    memory worker and tool registry. Connection n hears ``connections[n]``'s
+    utterance and issues its calls, then goes away; the next one shuts down.
+    Returns every connection's system instruction, every tool result and the
+    final memory health."""
     pa = SimulatedPortAudio()
     agent = make_agent(monkeypatch, pa)
     worker = MemoryWorker(MemoryStore(root))
@@ -462,28 +470,16 @@ def test_live_session_write_is_in_the_rebuilt_context_after_reconnect(
             responses.extend(function_responses)
 
         async def receive(self):
-            if self.number == 2:
+            if self.number > len(connections):
                 agent.request_shutdown()
                 await asyncio.Event().wait()
+            utterance, calls = connections[self.number - 1]
             yield types.LiveServerMessage(
                 server_content=types.LiveServerContent(
-                    input_transcription=types.Transcription(
-                        text="Trouw wil ik altijd op 80% snelheid, en praat wat korter"
-                    )
+                    input_transcription=types.Transcription(text=utterance)
                 )
             )
-            yield types.LiveServerMessage(
-                tool_call=types.LiveServerToolCall(
-                    function_calls=[
-                        types.FunctionCall(
-                            name="setPreference",
-                            id="speed",
-                            args={"key": "newspaper_speed", "value": "80%"},
-                        ),
-                        types.FunctionCall(name="setPersonality", id="tone", args={"mode": "kort"}),
-                    ]
-                )
-            )
+            yield types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=calls))
             yield types.LiveServerMessage(
                 server_content=types.LiveServerContent(turn_complete=True)
             )
@@ -512,6 +508,7 @@ def test_live_session_write_is_in_the_rebuilt_context_after_reconnect(
             pass
 
     monkeypatch.setattr(agent_module.genai, "Client", Client)
+    health: dict[str, object] = {}
 
     async def run() -> None:
         assert (await worker.initialize()).status == "ok"
@@ -521,24 +518,96 @@ def test_live_session_write_is_in_the_rebuilt_context_after_reconnect(
         finally:
             clock.cancel()
             await agent.shutdown()
-        health = agent.health_snapshot()["memory"]
-        assert isinstance(health, dict)
-        assert (health["state"], health["writes"]) == ("ready", 2)
-        assert not {"0.8", "kort", "newspaper", str(root)} & set(json.dumps(health).split('"'))
+        memory = agent.health_snapshot()["memory"]
+        assert isinstance(memory, dict)
+        health.update(memory)
         await worker.close()
 
     asyncio.run(run())
+    instructions = [config.system_instruction.parts[0].text for config in configs]
     results = [response.response["result"] for response in responses if response.response]
+    return instructions, results, health
+
+
+def test_live_session_write_is_in_the_rebuilt_context_after_reconnect(
+    monkeypatch: pytest.MonkeyPatch, root: Path
+) -> None:
+    instructions, results, health = run_live(
+        monkeypatch,
+        root,
+        [
+            (
+                "Trouw wil ik altijd op 80% snelheid, en praat wat korter",
+                [
+                    types.FunctionCall(
+                        name="setPreference",
+                        id="speed",
+                        args={"key": "newspaper_speed", "value": "80%"},
+                    ),
+                    types.FunctionCall(name="setPersonality", id="tone", args={"mode": "kort"}),
+                ],
+            )
+        ],
+    )
+
+    assert (health["state"], health["writes"]) == ("ready", 2)
+    assert not {"0.8", "kort", "newspaper", str(root)} & set(json.dumps(health).split('"'))
     assert [(r["status"], r["data"]) for r in results] == [
         ("ok", {"key": "newspaper_speed", "value": 0.8}),
         ("ok", {"key": "personality", "value": "kort"}),
     ]
-    first, second = (config.system_instruction.parts[0].text for config in configs)
+    first, second = instructions
     assert first.startswith("Basisinstructie\n\n# Geheugen")
     assert "newspaper_speed" not in first
     assert "Persoonlijkheid: gezellig (standaard, nog niet gekozen)" in first
     assert "- newspaper_speed: 0.8" in second
     assert "Persoonlijkheid: kort (gekozen door de gebruiker)" in second
+
+
+def test_unpinned_preference_survives_reconnect_and_is_read_on_demand(
+    monkeypatch: pytest.MonkeyPatch, root: Path
+) -> None:
+    (root / "preferences").mkdir(parents=True)
+    (root / "preferences" / "kranten.md").write_text("# Kranten\n")
+
+    instructions, results, _ = run_live(
+        monkeypatch,
+        root,
+        [
+            (
+                "Trouw wil ik altijd op 80% snelheid",
+                [
+                    types.FunctionCall(
+                        name="setPreference",
+                        id="speed",
+                        args={"key": "newspaper_speed", "value": "80%"},
+                    )
+                ],
+            ),
+            (
+                "Hoe snel lees je de krant voor?",
+                [
+                    types.FunctionCall(
+                        name="readMemory", id="read", args={"file": "preferences/kranten.md"}
+                    )
+                ],
+            ),
+        ],
+    )
+
+    stored, read = results
+    assert (stored["status"], stored["record"]) == ("ok", "preferences/kranten.md")
+    assert not (root / "preferences" / "_kranten.md").exists()
+    after_reconnect = instructions[1]
+    assert "newspaper_speed" not in after_reconnect
+    assert "- preferences/kranten.md (op aanvraag)" in after_reconnect
+    assert read == {
+        "status": "ok",
+        "message": "Actuele inhoud van preferences/kranten.md.",
+        "record": "preferences/kranten.md",
+        "revision": stored["revision"],
+        "data": {"text": "# Kranten\n- newspaper_speed: 0.8\n"},
+    }
 
 
 def test_health_snapshot_contains_no_personal_text(store: MemoryStore, root: Path) -> None:
@@ -607,6 +676,257 @@ def test_health_failures_clear_only_on_success_of_the_same_kind(
         snapshot = worker.snapshot()
         assert (snapshot["failures"], snapshot["conflicts"]) == ({}, 1)
         assert snapshot["state"] == "degraded"
+        await worker.close()
+
+    asyncio.run(scenario())
+
+
+def write(path: Path, text: str) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path.read_bytes()
+
+
+WILLEM = "people/_Willem Janssen_Wim_(zoon).md"
+PIETER = "people/Pieter de Vries_Piet_(buurman).md"
+
+
+def test_context_seeds_only_pinned_bodies_and_indexes_every_record(
+    store: MemoryStore, root: Path
+) -> None:
+    write(root / WILLEM, "# Willem Janssen\n- phone: +31612345678\n")
+    write(root / PIETER, "# Pieter de Vries\n- phone: +31687654321\n")
+    write(root / "books" / "De ontdekking van de hemel_Harry Mulisch.md", "# Boek\n- chapter: 3\n")
+    write(root / "habits" / "kranten.md", "# Kranten\n- Leest Trouw bij het ontbijt\n")
+    for noise in (
+        "people/.jaapje-0123.tmp",
+        "people/Pieter.md~",
+        "people/.Verborgen.md",
+        "people/lijst.txt",
+        "people/Archief/Oud.md",
+        "habits/kranten.md.bak",
+        "habits/Extra.md",
+        "state/Geheim.md",
+        "Los.md",
+    ):
+        write(root / noise, "# GEHEIM\n")
+
+    prompt = store.session_context(NOW).prompt
+
+    assert "+31612345678" in prompt
+    for unloaded in ("+31687654321", "chapter: 3", "Leest Trouw", "GEHEIM"):
+        assert unloaded not in prompt
+    for line in (
+        f"- {PIETER} (op aanvraag)",
+        f"- {WILLEM} (vastgezet)",
+        "- books/De ontdekking van de hemel_Harry Mulisch.md (op aanvraag)",
+        "- habits/kranten.md (op aanvraag)",
+        "- preferences/_defaults.md (vastgezet)",
+    ):
+        assert line in prompt
+    for noise in (".jaapje-", "md~", "Verborgen", "lijst", "Archief", ".bak", "Extra", "Los.md"):
+        assert noise not in prompt
+    assert "Bekende namen voor persoonsgegevens: phone, birthday, relationship," in prompt
+    headings = (
+        "# Geheugen",
+        "## Opzoeken en eerlijkheid",
+        "## Persoonlijkheid: gezellig",
+        "## Geheugenoverzicht",
+        "## Persoonsattributen",
+        "## Vastgezette geheugenbestanden",
+    )
+    positions = [prompt.index(heading) for heading in headings]
+    assert positions == sorted(positions)
+    assert prompt == store.session_context(NOW).prompt
+
+
+def test_empty_and_unloaded_domains_render_differently(store: MemoryStore, root: Path) -> None:
+    empty = store.session_context(NOW).prompt
+    write(root / "notes" / "12 Tandarts.md", "# Notitie 12\n- text: De tandarts belt.\n")
+    write(root / PIETER, "# Pieter de Vries\n")
+
+    unloaded = store.session_context(NOW).prompt
+
+    assert "Notities: geen notities." in empty
+    assert "Personen: geen personen bekend." in empty
+    assert "geen notities" not in unloaded
+    assert "geen personen bekend" not in unloaded
+    assert "Notities:\n- notes/12 Tandarts.md (op aanvraag)\n" in unloaded
+    assert "De tandarts belt" not in unloaded
+
+
+def test_read_memory_returns_exactly_one_record_with_its_revision(
+    store: MemoryStore, root: Path
+) -> None:
+    write(root / WILLEM, "# Willem Janssen\n- phone: +31612345678\n")
+    pieter = write(root / PIETER, "# Pieter de Vries\n- phone: +31687654321\n")
+    habits = write(root / "habits" / "kranten.md", "# Kranten\n- xxx Leest NRC\n- Leest Trouw\n")
+    write(root / "people" / "Jose\u0301.md", "# José\n")
+
+    result = store.read(PIETER)
+
+    assert result.to_json() == {
+        "status": "ok",
+        "message": f"Actuele inhoud van {PIETER}.",
+        "record": PIETER,
+        "revision": "sha256:" + hashlib.sha256(pieter).hexdigest(),
+        "data": {"text": pieter.decode()},
+    }
+    habit = store.read("habits/kranten.md")
+    assert habit.data == {"text": "# Kranten\n- Leest Trouw\n"}
+    assert habit.revision == "sha256:" + hashlib.sha256(habits).hexdigest()
+    nfc = store.read("people/Jos\u00e9.md")
+    assert (nfc.status, nfc.record) == ("ok", "people/Jose\u0301.md")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/etc/passwd",
+        "../outside.md",
+        "people/../../outside.md",
+        "people/../preferences/_defaults.md",
+        "people/Archief/Oud.md",
+        "people/.Verborgen.md",
+        "people/.jaapje-0123.tmp",
+        "people/Pieter.md~",
+        "habits/kranten.md.bak",
+        "memory/people/Pieter.md",
+        "person-attributes.md",
+        ".lock",
+        "people/",
+        "people/_.md",
+        "people/Pie\x00ter.md",
+        "",
+    ],
+)
+def test_read_memory_refuses_paths_outside_indexed_records(
+    store: MemoryStore, root: Path, tmp_path: Path, path: str
+) -> None:
+    write(tmp_path / "outside.md", "GEHEIM\n")
+    for name in (
+        "people/Archief/Oud.md",
+        "people/.Verborgen.md",
+        "people/.jaapje-0123.tmp",
+        "people/Pieter.md~",
+        "habits/kranten.md.bak",
+    ):
+        write(root / name, "GEHEIM\n")
+
+    result = store.read(path)
+
+    assert result.status == "invalid_input"
+    assert "GEHEIM" not in json.dumps(result.to_json())
+
+
+def test_read_memory_refuses_escaping_symlinks_including_parents(
+    store: MemoryStore, root: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "buiten"
+    write(outside / "Geheim.md", "GEHEIM\n")
+    (root / "people" / "Spion.md").symlink_to(outside / "Geheim.md")
+    (root / "people" / "Map.md").symlink_to(outside)
+    (root / "books").rmdir()
+    (root / "books").symlink_to(outside)
+
+    for path in ("people/Spion.md", "people/Map.md", "books/Geheim.md"):
+        result = store.read(path)
+        assert result.status == "invalid_input", path
+        assert "GEHEIM" not in json.dumps(result.to_json())
+    context = store.session_context(NOW)
+
+    assert "GEHEIM" not in context.prompt
+    assert "Spion" not in context.prompt
+    assert "- (2 bestand(en) niet veilig leesbaar" in context.prompt
+    assert "Boeken: kon niet veilig gelezen worden; dat betekent niet dat het leeg is." in (
+        context.prompt
+    )
+    assert {"unsafe_directory:books", "unsafe_entry:people"} <= context.conflicts
+
+
+def test_stale_path_returns_not_found_with_the_refreshed_domain_index(
+    store: MemoryStore, root: Path
+) -> None:
+    write(root / PIETER, "# Pieter de Vries\n- phone: +31687654321\n")
+    assert store.read(PIETER).status == "ok"
+    renamed = "people/Pieter de Vries_Piet_(oud-buurman).md"
+    (root / PIETER).rename(root / renamed)
+
+    stale = store.read(PIETER)
+
+    assert (stale.status, stale.choices) == ("not_found", (renamed,))
+    assert f"- {renamed} (op aanvraag)" in stale.message
+    assert "+31687654321" not in stale.message
+    assert store.read(stale.choices[0]).status == "ok"
+    unknown_topic = store.read("preferences/krant.md")
+    assert unknown_topic.status == "not_found"
+    assert "preferences/_kranten.md" in unknown_topic.choices
+    (root / renamed).unlink()
+    empty = store.read("people/Onbekend.md")
+    assert (empty.status, empty.choices) == ("not_found", ())
+    assert "Personen: geen personen bekend." in empty.message
+
+
+def test_unpinned_defaults_seed_their_path_and_read_instruction_not_settings(
+    store: MemoryStore, root: Path
+) -> None:
+    assert set_preference(store, "personality", "kort").status == "ok"
+    assert set_preference(store, "default_newspaper", "NRC").status == "ok"
+    (root / "preferences" / "_defaults.md").rename(root / "preferences" / "defaults.md")
+
+    context = store.session_context(NOW)
+
+    assert "staan in preferences/defaults.md en zijn niet vastgezet" in context.prompt
+    assert "Lees dat bestand met readMemory vóór je eerste antwoord" in context.prompt
+    for setting in ("personality:", "NRC", "Persoonlijkheid:", "zakelijk", "hartelijk"):
+        assert setting not in context.prompt
+    assert context.conflicts == frozenset()
+    result = store.read("preferences/defaults.md")
+    assert result.status == "ok"
+    assert result.data == {
+        "text": "# Standaardinstellingen\n- personality: kort\n- default_newspaper: NRC\n"
+    }
+    assert "Persoonlijkheid: kort (gekozen door de gebruiker). Kort: antwoord zo kort" in (
+        result.message
+    )
+
+
+def test_read_memory_tool_reads_while_locked_and_reports_failures_as_lookups(
+    store: MemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(root / PIETER, "# Pieter de Vries\n- phone: +31687654321\n")
+
+    async def scenario() -> None:
+        worker = MemoryWorker(store)
+        registry = create_registry(worker)
+        read_memory = registry.get("readMemory")
+        set_pref = registry.get("setPreference")
+        assert read_memory is not None and set_pref is not None
+        descriptor = os.open(root / ".lock", os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            locked = await set_pref({"key": "book_speed", "value": "0.9"}, CONTEXT)
+            read = await read_memory({"file": PIETER}, CONTEXT)
+        finally:
+            os.close(descriptor)
+        assert locked["status"] == "unavailable"
+        assert (read["status"], read["data"]) == (
+            "ok",
+            {"text": "# Pieter de Vries\n- phone: +31687654321\n"},
+        )
+        assert (await read_memory({"file": ["people"]}, CONTEXT))["status"] == "invalid_input"
+
+        def broken(_path: str) -> object:
+            raise OSError(errno.EIO, "I/O error")
+
+        monkeypatch.setattr(store, "read", broken)
+        failed = await read_memory({"file": PIETER}, CONTEXT)
+        assert failed["status"] == "unavailable"
+        assert "betekent niet dat het gegeven niet bestaat" in failed["message"]
+        assert worker.snapshot()["failures"] == {
+            "read": "read_unavailable",
+            "write": "write_unavailable",
+        }
         await worker.close()
 
     asyncio.run(scenario())
