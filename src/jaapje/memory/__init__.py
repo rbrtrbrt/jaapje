@@ -21,14 +21,7 @@ from ._habit_merge import (
     merge_habits,
     protected_habit_lines,
 )
-from ._habit_publish import (
-    HabitLearning,
-    HabitPublication,
-    learn_habits,
-    load_observations,
-    publish_habits,
-    read_habits,
-)
+from ._habit_publish import HabitPublication, HabitsUnreadable, load_observations
 from ._newspapers import SUPPORTED_NEWSPAPERS, SetNewspaperProgress
 from ._notes import AddNote, RemoveNote
 from ._people import SetPersonFact
@@ -45,7 +38,7 @@ __all__ = [
     "AdminRecord",
     "AddNote",
     "SUPPORTED_NEWSPAPERS",
-    "HabitLearning",
+    "HabitsUnreadable",
     "HabitObservation",
     "HabitPlan",
     "HabitPublication",
@@ -66,10 +59,7 @@ __all__ = [
     "ProtectedLine",
     "Rejection",
     "SourceEvent",
-    "learn_habits",
     "load_observations",
     "merge_habits",
     "protected_habit_lines",
-    "publish_habits",
-    "read_habits",
 ]

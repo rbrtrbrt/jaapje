@@ -1,7 +1,8 @@
 """Operational state of the nightly habit analysis (#31 §9–§10).
 
-A Markdown file in the memory root, outside every discovery namespace, so it
-is never indexed, read by the model or used as a merge input::
+``habits.md`` in the operational-state directory (``_state``), outside every
+discovery namespace, so it is never indexed, read by the model or used as a
+merge input::
 
     # Gewoonte-analyse
     - habit h17: newspaper.morning
@@ -24,7 +25,7 @@ from types import MappingProxyType
 from ._habits import TOKEN, iso_date
 from ._markdown import iter_lines
 
-STATE_NAME = "habit-analysis.md"
+STATE_NAME = "habits.md"
 
 _HEADER = (
     "# Gewoonte-analyse\n\n"

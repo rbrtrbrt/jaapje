@@ -17,6 +17,14 @@ from ._admin import AdminDomain, RawRecord, overview, read_raw
 from ._books import NAMESPACE as BOOKS_NAMESPACE
 from ._books import UpdateBookProgress, validate_book_progress, write_book_progress
 from ._context import build_context
+from ._habit_merge import HabitPlan, HabitSnapshot
+from ._habit_publish import (
+    HabitPublication,
+    HabitsUnreadable,
+    changes,
+    publish_plan,
+    read_snapshot,
+)
 from ._habits import NAMESPACE as HABITS
 from ._index import (
     DomainIndex,
@@ -148,6 +156,32 @@ class MemoryStore:
                 return read_raw(root_fd, NAMESPACES, path)
         except StorageError as exc:
             return RawRecord("unreadable", path, category=exc.category)
+
+    def read_habits(self) -> HabitSnapshot | HabitsUnreadable:
+        """The nightly job's input (#31 §8–§9): all six habit topics and the
+        analysis state at one moment. Build the extraction prompt and the
+        ``merge_habits`` plan from this same snapshot. Takes no writer lock:
+        ``publish_habits`` revalidates the whole snapshot under it."""
+        try:
+            with root_directory(self.root, create=False) as root_fd:
+                return read_snapshot(root_fd, self.state_dir)
+        except StorageError as exc:
+            return HabitsUnreadable(exc.category)
+
+    def publish_habits(self, plan: HabitPlan) -> HabitPublication:
+        """Publish a ``merge_habits`` plan under the shared writer lock (see
+        ``_habit_publish``); a plan that changes nothing takes no lock."""
+        if not changes(plan):
+            return HabitPublication("unchanged")
+        reports: list[HabitPublication] = []
+
+        def publish(root_fd: int) -> MemoryResult:
+            reports.append(publish_plan(root_fd, self.state_dir, plan))
+            return MemoryResult(status="ok", message="")
+
+        # Without a report, ``_locked`` failed before the plan ran.
+        failure = self._locked(publish)
+        return reports[0] if reports else HabitPublication("failed", reason=failure.status)
 
     def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
         """Validate the complete request, then publish under the writer lock.

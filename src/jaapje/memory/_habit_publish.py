@@ -1,24 +1,24 @@
-"""Safe publication of a habit merge plan (#31 §5, §9) and the fixture entry
-point that runs merge plus publication without Gemini.
+"""Safe publication of a habit merge plan (#31 §5, §9) and validated-candidate
+fixtures for running merge plus publication without Gemini.
 
-``read_habits`` captures all six topics, the analysis state and the habits
-directory identity at one moment. ``publish_habits`` then takes the shared
-writer lock and revalidates that whole snapshot before its first write: any
-change (a caregiver edit in an unrelated topic, a deleted file or directory,
-a state change) invalidates the entire plan. Each changed topic first gets
-``<filename>.bak`` with its exact current bytes, then is replaced
-atomically; unchanged topics keep their backups. Atomicity is per topic, so
-the result names exactly which topics were published, failed or are
-uncertain; replay metadata travels inside each topic, so rerunning the same
-observations later recovers without double counting. Backups are never
-merge inputs.
+``read_snapshot`` captures all six topics, the analysis state and the habits
+directory identity at one moment; the nightly job builds its extraction
+prompt from that snapshot and merges against the same one, so the plan
+always describes the text the model assessed. ``publish_plan`` runs under the
+shared writer lock (``MemoryStore.publish_habits``) and revalidates that whole
+snapshot before its first write: any change (a caregiver edit in an unrelated
+topic, a re-pin, a deleted file or directory, a state change) invalidates the
+entire plan. Each changed topic first gets ``<filename>.bak`` with its exact
+current bytes, then is replaced atomically; unchanged topics keep their
+backups. Atomicity is per topic, so the result names exactly which files
+were published, failed or are uncertain; replay metadata travels inside each
+topic, so rerunning the same observations recovers without double counting.
+Backups are never merge inputs.
 """
 
 import json
 import os
-from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, cast
@@ -30,31 +30,34 @@ from ._habit_merge import (
     SourceEvent,
     TopicFile,
     habit_identities,
-    merge_habits,
 )
 from ._habit_state import STATE_NAME, AnalysisState, parse_state, render_state
 from ._habits import iso_date
 from ._layout import HABIT_TOPICS, FixedTopic
+from ._state import open_state
 from ._storage import (
     PublishUncertainError,
+    RecordChangedError,
     StorageError,
-    advisory_lock,
     directory,
     read_file,
-    root_directory,
     write_atomic,
 )
 
 DOMAIN = HABIT_TOPICS[0].domain
 BACKUP_SUFFIX = ".bak"
+STATE_RECORD = f"state/{STATE_NAME}"
+"""How publication reports the analysis state file."""
 
-type PublicationOutcome = Literal["published", "unchanged", "partial", "invalidated", "failed"]
+type PublicationOutcome = Literal[
+    "published", "unchanged", "partial", "uncertain", "invalidated", "failed"
+]
 
 
 @dataclass(frozen=True)
 class HabitPublication:
     """What publication did. ``published``/``failed``/``uncertain`` name
-    topic records (``habits/kranten``) or the state file; a failed topic is
+    topic records (``habits/kranten``) or ``STATE_RECORD``; a failed file is
     unchanged, an uncertain one was replaced but may not be durable."""
 
     outcome: PublicationOutcome
@@ -63,69 +66,52 @@ class HabitPublication:
     """(record, health-safe storage category)."""
     uncertain: tuple[str, ...] = ()
     reason: str | None = None
-    """Why nothing was written (``invalidated``/``failed``): ``record_changed``
-    or a storage category such as ``locked``."""
+    """Why nothing was written (``invalidated``/``failed``/``uncertain``),
+    e.g. ``record_changed``, ``unavailable``, ``busy`` or ``timeout``."""
 
 
 @dataclass(frozen=True)
-class HabitLearning:
-    plan: HabitPlan
-    publication: HabitPublication
+class HabitsUnreadable:
+    """The habit snapshot could not be read safely: a storage category,
+    ``split_topic``, ``undecodable``, ``state_corrupt`` or ``timeout``."""
+
+    reason: str
 
 
-def read_habits(root: Path) -> HabitSnapshot:
-    """Snapshot every habit topic and the analysis state.
-
-    Raises ``StorageError`` when the root is missing or unsafe, a topic exists
-    as both pin variants (``split_topic``), a topic is not UTF-8
-    (``undecodable``) or the state does not parse (``state_corrupt``).
-    """
-    with root_directory(root, create=False) as root_fd:
-        if root_fd is None:
-            raise StorageError("storage_error")
-        state_data = read_file(root_fd, STATE_NAME)
-        state = AnalysisState() if state_data is None else parse_state(_decode(state_data))
-        if state is None:
-            raise StorageError("state_corrupt")
-        with directory(root_fd, DOMAIN, create=False) as dir_fd:
-            topics = tuple(_topic_file(dir_fd, topic) for topic in HABIT_TOPICS)
-            return HabitSnapshot(topics, state, state_data, _identity(dir_fd))
+def read_snapshot(root_fd: int | None, state_dir: Path) -> HabitSnapshot:
+    """Every habit topic and the analysis state; an absent root, directory or
+    state is empty. Raises ``StorageError`` when a topic exists as both pin
+    variants (``split_topic``), is not UTF-8 (``undecodable``) or the state
+    does not parse (``state_corrupt``)."""
+    state_data = _read_state(state_dir)
+    state = AnalysisState() if state_data is None else parse_state(_decode(state_data))
+    if state is None:
+        raise StorageError("state_corrupt")
+    with directory(root_fd, DOMAIN, create=False) as dir_fd:
+        topics = tuple(_topic_file(dir_fd, topic) for topic in HABIT_TOPICS)
+        return HabitSnapshot(topics, state, state_data, _identity(dir_fd))
 
 
-def publish_habits(root: Path, plan: HabitPlan) -> HabitPublication:
-    """Publish ``plan`` if its whole snapshot is still current (see module)."""
+def changes(plan: HabitPlan) -> bool:
+    """Whether publishing ``plan`` would write anything."""
+    current = {file.topic.name: file.text for file in plan.snapshot.topics}
+    return bool(plan.texts) or _next_state(plan, current) is not None
+
+
+def publish_plan(root_fd: int, state_dir: Path, plan: HabitPlan) -> HabitPublication:
+    """Publish ``plan`` if its whole snapshot is still current (see module);
+    call holding the writer lock."""
     snapshot = plan.snapshot
-    if (
-        not plan.texts
-        and _next_state(plan, {f.topic.name: f.text for f in snapshot.topics}) is None
-    ):
-        return HabitPublication("unchanged")
-    try:
-        with root_directory(root, create=False) as root_fd:
-            if root_fd is None:
-                return HabitPublication("invalidated", reason="record_changed")
-            with advisory_lock(root_fd):
-                with directory(root_fd, DOMAIN, create=False) as dir_fd:
-                    if _identity(dir_fd) != snapshot.directory or not _current(
-                        root_fd, dir_fd, snapshot
-                    ):
-                        return HabitPublication("invalidated", reason="record_changed")
-                with directory(root_fd, DOMAIN, create=True) as dir_fd:
-                    assert dir_fd is not None
-                    return _write(root_fd, dir_fd, plan)
-    except StorageError as exc:
-        return HabitPublication("failed", reason=exc.category)
-
-
-def learn_habits(
-    root: Path, observations: Sequence[HabitObservation], cutoff: date
-) -> HabitLearning:
-    """Merge validated observations into the current topics and publish:
-    the nightly job's last step, and the verification path from fixtures
-    (``load_observations``) without Gemini. Raises ``StorageError`` like
-    ``read_habits`` when the snapshot cannot be read."""
-    plan = merge_habits(read_habits(root), observations, cutoff)
-    return HabitLearning(plan, publish_habits(root, plan))
+    if _read_state(state_dir) != snapshot.state_data:
+        return HabitPublication("invalidated", reason="record_changed")
+    with directory(root_fd, DOMAIN, create=False) as dir_fd:
+        if _identity(dir_fd) != snapshot.directory or not _topics_current(dir_fd, snapshot):
+            return HabitPublication("invalidated", reason="record_changed")
+        if dir_fd is not None:
+            return _write(dir_fd, state_dir, plan)
+    with directory(root_fd, DOMAIN, create=True) as dir_fd:
+        assert dir_fd is not None
+        return _write(dir_fd, state_dir, plan)
 
 
 def load_observations(text: str) -> tuple[HabitObservation, ...]:
@@ -194,6 +180,11 @@ def _decode(data: bytes) -> str:
         raise StorageError("undecodable") from None
 
 
+def _read_state(state_dir: Path) -> bytes | None:
+    with open_state(state_dir, create=False) as state:
+        return None if state is None else state.read(STATE_NAME)
+
+
 def _identity(dir_fd: int | None) -> tuple[int, int] | None:
     if dir_fd is None:
         return None
@@ -215,11 +206,9 @@ def _topic_file(dir_fd: int | None, topic: FixedTopic) -> TopicFile:
     return TopicFile(topic, name, data, _decode(data))
 
 
-def _current(root_fd: int, dir_fd: int | None, snapshot: HabitSnapshot) -> bool:
-    """Whether the state and both pin variants of all six topics still hold
-    exactly the snapshot's bytes (absent where it saw none)."""
-    if read_file(root_fd, STATE_NAME) != snapshot.state_data:
-        return False
+def _topics_current(dir_fd: int | None, snapshot: HabitSnapshot) -> bool:
+    """Whether both pin variants of all six topics still hold exactly the
+    snapshot's bytes (absent where it saw none)."""
     for file in snapshot.topics:
         for name in file.topic.variants:
             expected = file.data if name == file.name else None
@@ -230,7 +219,7 @@ def _current(root_fd: int, dir_fd: int | None, snapshot: HabitSnapshot) -> bool:
 
 
 def _next_state(plan: HabitPlan, texts: dict[str, str]) -> AnalysisState | None:
-    """The state to record after ``texts`` are in place; None if unchanged."""
+    """The state to record once ``texts`` are in place; None if unchanged."""
     habits = habit_identities(texts.values())
     current = plan.snapshot.state
     if habits == dict(current.habits) and dict(plan.floors) == dict(current.floors):
@@ -238,7 +227,7 @@ def _next_state(plan: HabitPlan, texts: dict[str, str]) -> AnalysisState | None:
     return AnalysisState(MappingProxyType(habits), plan.floors)
 
 
-def _write(root_fd: int, dir_fd: int, plan: HabitPlan) -> HabitPublication:
+def _write(dir_fd: int, state_dir: Path, plan: HabitPlan) -> HabitPublication:
     published: list[str] = []
     failed: list[tuple[str, str]] = []
     uncertain: list[str] = []
@@ -270,13 +259,23 @@ def _write(root_fd: int, dir_fd: int, plan: HabitPlan) -> HabitPublication:
     state = _next_state(plan, in_place)
     if state is not None:
         try:
-            write_atomic(root_fd, STATE_NAME, render_state(state).encode("utf-8"))
+            with open_state(state_dir, create=True) as files:
+                assert files is not None
+                data = render_state(state).encode("utf-8")
+                files.publish(STATE_NAME, data, expected=plan.snapshot.state_data)
         except StorageError as exc:
-            failed.append((STATE_NAME, exc.category))
+            failed.append((STATE_RECORD, exc.category))
+        except RecordChangedError:
+            failed.append((STATE_RECORD, "record_changed"))
         except PublishUncertainError:
-            uncertain.append(STATE_NAME)
-    if not failed and not uncertain:
-        return HabitPublication("published" if published else "unchanged", tuple(published))
-    if published or uncertain:
-        return HabitPublication("partial", tuple(published), tuple(failed), tuple(uncertain))
-    return HabitPublication("failed", (), tuple(failed), reason=failed[0][1])
+            uncertain.append(STATE_RECORD)
+        else:
+            published.append(STATE_RECORD)
+    report = (tuple(published), tuple(failed), tuple(uncertain))
+    if failed:
+        if published or uncertain:
+            return HabitPublication("partial", *report)
+        return HabitPublication("failed", *report, reason=failed[0][1])
+    if uncertain:
+        return HabitPublication("uncertain", *report)
+    return HabitPublication("published" if published else "unchanged", *report)

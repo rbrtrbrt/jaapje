@@ -12,9 +12,11 @@ and each candidate's semantic assessment against every marked line is
 checked individually: one doubtful candidate never blocks the others. The
 merge never deletes a line: a CONFLICT adds a pending challenger that, at
 three distinct dates, supersedes its still-active predecessor in the same
-topic replacement.
+topic replacement; the predecessor's other challengers then challenge the
+successor, counting only evidence dated after its activation.
 """
 
+import hashlib
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -23,7 +25,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 from ._habit_state import AnalysisState
-from ._habits import TOKEN, HabitLine, HabitState, normalize_text, parse_topic
+from ._habits import TOKEN, HabitLine, HabitState, iso_date, normalize_text, parse_topic
 from ._layout import HABIT_TOPICS, FixedTopic
 from ._markdown import Marker
 
@@ -115,7 +117,8 @@ class ProtectedLine:
     """A marked line every candidate is assessed against (by ``line_id``)."""
 
     line_id: str
-    """``<topic>:<line number>``, stable for the snapshot's revisions."""
+    """``<topic>@<revision>:<line number>``: bound to the topic bytes the
+    model saw, so assessments of an older revision never match."""
     topic: str
     marker: Marker
     text: str
@@ -166,6 +169,9 @@ class _Habit:
     events: set[str]
     state: HabitState
     challenges: str | None
+    since: date | None
+    """A challenger's evidence counts towards activation only after this date
+    (when its target took over from the line it originally challenged)."""
     extra: tuple[tuple[str, str], ...]
     line: HabitLine | None
     applied: frozenset[str]
@@ -176,7 +182,7 @@ def protected_habit_lines(snapshot: HabitSnapshot) -> tuple[ProtectedLine, ...]:
     """Every marked line of every topic, in topic and line order."""
     return tuple(
         ProtectedLine(
-            f"{file.topic.name}:{number}",
+            f"{file.topic.name}@{_revision(file.text)}:{number}",
             file.topic.name,
             line.marker,
             line.prose,
@@ -187,6 +193,10 @@ def protected_habit_lines(snapshot: HabitSnapshot) -> tuple[ProtectedLine, ...]:
         for number, line in enumerate(parse_topic(file.text), start=1)
         if line.marker is not None
     )
+
+
+def _revision(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def habit_identities(texts: Iterable[str]) -> dict[str, str]:
@@ -445,6 +455,7 @@ class _Merge:
                 set(events),
                 state,
                 challenges,
+                None,
                 (),
                 None,
                 frozenset(),
@@ -475,27 +486,33 @@ class _Merge:
             self._reject(observation, reason)
 
     def _promote(self) -> None:
-        """A pending challenger with three distinct dates supersedes its active
-        predecessor in the same topic; when several reach their third date on
-        the same earliest day, none is chosen."""
-        contenders: dict[str, list[tuple[date, _Habit]]] = {}
+        """A pending challenger with three distinct counting dates supersedes
+        its active predecessor in the same topic. Among several, the earliest
+        third date wins, then more dates, then the most recent date; a full
+        tie waits for later evidence. The predecessor's other challengers are
+        reclassified against the successor: only their evidence dated after
+        its activation counts, and none activates in this run."""
+        contenders: dict[str, list[_Habit]] = {}
         for habit in self.habits.values():
             if habit.state != "pending" or habit.challenges is None:
-                continue
-            if len(habit.dates) < CORROBORATION:
                 continue
             target = self.habits.get(habit.challenges)
             if target is None or target.state != "active" or target.topic != habit.topic:
                 continue
-            third = sorted(habit.dates)[CORROBORATION - 1]
-            contenders.setdefault(habit.challenges, []).append((third, habit))
-        for target_id, items in contenders.items():
-            items.sort(key=lambda item: (item[0], item[1].habit_id))
-            if len(items) > 1 and items[0][0] == items[1][0]:
+            if len(_counting(habit)) >= CORROBORATION:
+                contenders.setdefault(habit.challenges, []).append(habit)
+        for target_id, items in sorted(contenders.items()):
+            items.sort(key=_rank)
+            if len(items) > 1 and _rank(items[0])[:3] == _rank(items[1])[:3]:
                 continue
-            winner, target = items[0][1], self.habits[target_id]
+            winner, target = items[0], self.habits[target_id]
             target.state, winner.state = "superseded", "active"
             target.changed = winner.changed = True
+            activated = _counting(winner)[CORROBORATION - 1]
+            for habit in self.habits.values():
+                if habit.state == "pending" and habit.challenges == target_id:
+                    habit.challenges, habit.since = winner.habit_id, activated
+                    habit.changed = True
 
     def _render(self) -> dict[str, str]:
         texts: dict[str, str] = {}
@@ -586,7 +603,10 @@ def _habit(topic: str, line: HabitLine) -> _Habit | None:
     extra = dict(metadata.extra)
     events = _events(extra.get("events", ""))
     challenges = extra.get("challenges")
+    since = None if "since" not in extra else iso_date(extra["since"])
     if events is None or (challenges is not None and not TOKEN.fullmatch(challenges)):
+        return None
+    if "since" in extra and since is None:
         return None
     return _Habit(
         topic,
@@ -597,10 +617,24 @@ def _habit(topic: str, line: HabitLine) -> _Habit | None:
         events,
         state,
         challenges,
-        tuple(item for item in metadata.extra if item[0] not in {"events", "challenges"}),
+        since,
+        tuple(item for item in metadata.extra if item[0] not in _MERGE_FIELDS),
         line,
         frozenset(events),
     )
+
+
+_MERGE_FIELDS = frozenset({"events", "challenges", "since"})
+
+
+def _counting(habit: _Habit) -> list[date]:
+    """The sorted dates that count towards activating a challenger."""
+    return sorted(day for day in habit.dates if habit.since is None or day > habit.since)
+
+
+def _rank(habit: _Habit) -> tuple[date, int, int, str]:
+    counting = _counting(habit)
+    return (counting[CORROBORATION - 1], -len(counting), -counting[-1].toordinal(), habit.habit_id)
 
 
 def _reinforce(habit: _Habit, events: dict[str, date]) -> None:
@@ -624,6 +658,8 @@ def _render_line(habit: _Habit) -> str:
         fields.append("events=" + ",".join(sorted(habit.events)))
     if habit.challenges:
         fields.append(f"challenges={habit.challenges}")
+    if habit.since:
+        fields.append(f"since={habit.since.isoformat()}")
     fields.extend(f"{name}={value}" for name, value in habit.extra)
     fields.append(f"state={habit.state}")
     prefix = "- " if habit.line is None else habit.line.raw[: habit.line.prefix.text]

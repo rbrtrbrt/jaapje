@@ -1,3 +1,4 @@
+import asyncio
 import fcntl
 import json
 import os
@@ -5,20 +6,23 @@ import random
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
 from jaapje.memory import (
     HabitObservation,
+    HabitPlan,
+    HabitPublication,
+    HabitSnapshot,
+    HabitsUnreadable,
     MemoryStore,
+    MemoryWorker,
     SourceEvent,
     _habit_publish,
-    learn_habits,
     load_observations,
     merge_habits,
     protected_habit_lines,
-    publish_habits,
-    read_habits,
 )
 from jaapje.memory._habits import parse_topic, usable
 from jaapje.memory._storage import StorageError
@@ -37,6 +41,31 @@ def root(tmp_path: Path) -> Path:
     root = tmp_path / "memory"
     assert MemoryStore(root).initialize(NOW).status == "ok"
     return root
+
+
+class Learned(NamedTuple):
+    plan: HabitPlan
+    publication: HabitPublication
+
+
+def read_habits(root: Path) -> HabitSnapshot:
+    snapshot = MemoryStore(root).read_habits()
+    assert isinstance(snapshot, HabitSnapshot)
+    return snapshot
+
+
+def publish_habits(root: Path, plan: HabitPlan) -> HabitPublication:
+    return MemoryStore(root).publish_habits(plan)
+
+
+def learn_habits(root: Path, observations: list[HabitObservation], cutoff: date) -> Learned:
+    """The nightly job's last step: merge against a snapshot, then publish."""
+    plan = merge_habits(read_habits(root), observations, cutoff)
+    return Learned(plan, publish_habits(root, plan))
+
+
+def state_file(root: Path) -> Path:
+    return root / ".state" / "habits.md"
 
 
 def write_topic(root: Path, name: str, body: str, *, crlf: bool = False) -> bytes:
@@ -86,8 +115,10 @@ def observe(
     )
 
 
-def challenge(root: Path, key: str, text: str, day: date, new_id: str) -> HabitObservation:
-    return observe(root, key, text, "CONFLICT", [day], target="h1", new_id=new_id)
+def challenge(
+    root: Path, key: str, text: str, day: date, new_id: str, target: str = "h1"
+) -> HabitObservation:
+    return observe(root, key, text, "CONFLICT", [day], target=target, new_id=new_id)
 
 
 # --- evidence and replay ---------------------------------------------------
@@ -217,6 +248,59 @@ def test_corroboration_never_supersedes_a_protected_predecessor(root: Path) -> N
     assert plan.rejection_counts() == {"protected_target": 3}
 
 
+def states(root: Path) -> list[tuple[str, str | None]]:
+    return [(line.prose, line.state) for line in habit_lines(root, "kranten.md")]
+
+
+def test_remaining_challengers_are_reclassified_against_the_successor(root: Path) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    trouw, nrc, volks = "Leest 's ochtends Trouw.", "Leest NRC.", "Leest de Volkskrant."
+    d5, d6 = date(2026, 10, 15), date(2026, 10, 16)
+
+    learn_habits(root, [challenge(root, "newspaper.nrc", nrc, D1, "h2"),
+                        challenge(root, "newspaper.volkskrant", volks, D1, "h3")], CUTOFF)  # fmt: skip
+    for day, new_id in ((D2, "h4"), (D3, "h5")):
+        learn_habits(root, [challenge(root, "newspaper.nrc", nrc, day, new_id)], CUTOFF)
+    promoted = states(root)
+    pending = habit_lines(root, "kranten.md")[2].metadata
+    runs = [
+        learn_habits(
+            root, [challenge(root, "newspaper.volkskrant", volks, day, new_id, "h2")], CUTOFF
+        )
+        for day, new_id in ((D4, "h6"), (d5, "h7"))
+    ]
+    after_two = states(root)
+    runs.append(learn_habits(
+        root, [challenge(root, "newspaper.volkskrant", volks, d6, "h8", "h2")], CUTOFF
+    ))  # fmt: skip
+
+    assert promoted == [(trouw, "superseded"), (nrc, "active"), (volks, "pending")]
+    assert pending is not None
+    assert dict(pending.extra)["challenges"] == "h2"
+    assert dict(pending.extra)["since"] == "2026-10-13"
+    assert after_two == promoted  # evidence from before NRC took over does not count
+    assert states(root) == [(trouw, "superseded"), (nrc, "superseded"), (volks, "active")]
+    assert all(not run.plan.rejections for run in runs)
+    assert usable(topic(root, "kranten.md")) == f"# Kranten\n- {volks} _(4x, laatst 2026-10-16)_\n"
+
+
+def test_a_challenger_tie_waits_for_later_evidence(root: Path) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    nrc, volks = "Leest NRC.", "Leest de Volkskrant."
+    tied = [
+        observe(root, "newspaper.nrc", nrc, "CONFLICT", [D1, D2, D3], target="h1", new_id="h2"),
+        observe(root, "newspaper.volkskrant", volks, "CONFLICT", [D1, D2, D3], target="h1",
+                new_id="h3"),
+    ]  # fmt: skip
+
+    learn_habits(root, tied, CUTOFF)
+    tie = [state for _, state in states(root)]
+    learn_habits(root, [challenge(root, "newspaper.volkskrant", volks, D4, "h4")], CUTOFF)
+
+    assert tie == ["active", "pending", "pending"]
+    assert [state for _, state in states(root)] == ["superseded", "pending", "active"]
+
+
 # --- protection ----------------------------------------------------------------
 
 
@@ -235,7 +319,7 @@ def test_nested_marked_lines_keep_every_byte(root: Path) -> None:
                                               target="h1")], CUTOFF)  # fmt: skip
 
     data = (root / "habits" / "kranten.md").read_bytes()
-    assert result.publication.published == ("habits/kranten",)
+    assert result.publication.published == ("habits/kranten", "state/habits.md")
     for line in marked:
         assert f"\r\n{line}\r\n".encode() in data
     assert data.startswith(original[: original.index(b"\r\n") + 2])
@@ -295,7 +379,7 @@ def test_a_doubtful_candidate_is_excluded_while_an_unrelated_one_publishes(
     result = learn_habits(root, [doubtful, unrelated], CUTOFF)
 
     assert result.plan.rejection_counts() == {reason: 1}
-    assert result.publication.published == ("habits/telefoon",)
+    assert result.publication.published == ("habits/telefoon", "state/habits.md")
     assert "Slaapt" not in topic(root, "_dagritme.md")
 
 
@@ -384,9 +468,9 @@ def test_partial_multi_topic_failure_is_reported_and_replay_safe(
     second = learn_habits(root, observations, CUTOFF)
 
     assert first.publication.outcome == "partial"
-    assert first.publication.published == ("habits/kranten",)
+    assert first.publication.published == ("habits/kranten", "state/habits.md")
     assert first.publication.failed == (("habits/boeken", "storage_full"),)
-    assert second.publication.published == ("habits/boeken",)
+    assert second.publication.published == ("habits/boeken", "state/habits.md")
     assert (root / "habits" / "kranten.md").read_bytes() == kranten
     assert (root / "habits" / "kranten.md.bak").read_bytes() == backup
     assert backup == b"# Kranten\n"
@@ -405,7 +489,8 @@ def _pin_other_topic(root: Path) -> None:
 
 
 def _record_reset(root: Path) -> None:
-    (root / "habit-analysis.md").write_text("- floor radio.evening: 2026-10-19\n")
+    state_file(root).parent.mkdir(exist_ok=True)
+    state_file(root).write_text("- floor radio.evening: 2026-10-19\n")
 
 
 def _replace_directory(root: Path) -> None:
@@ -434,6 +519,22 @@ def test_any_change_to_the_planned_snapshot_aborts_publication(
     assert not (root / "habits" / "radio.md.bak").exists()
 
 
+def test_a_caregiver_edit_during_extraction_invalidates_the_plan(root: Path) -> None:
+    write_topic(root, "kranten.md", "- !!! Leest Trouw.")
+    snapshot = read_habits(root)  # what the extraction prompt was built from
+    (line,) = protected_habit_lines(snapshot)
+    write_topic(root, "kranten.md", "- !!! Nooit NRC voorstellen.")
+    nrc = observe(root, "newspaper.nrc", "Leest NRC.", "ADD", [D1], new_id="h2",
+                  relations={line.line_id: "unrelated"})  # fmt: skip
+
+    publication = publish_habits(root, merge_habits(snapshot, [nrc], CUTOFF))
+    stale = merge_habits(read_habits(root), [nrc], CUTOFF)
+
+    assert (publication.outcome, publication.reason) == ("invalidated", "record_changed")
+    assert topic(root, "kranten.md") == "# Kranten\n- !!! Nooit NRC voorstellen.\n"
+    assert stale.rejection_counts() == {"missing_assessment": 1}
+
+
 def test_a_held_writer_lock_publishes_nothing(root: Path) -> None:
     add = observe(root, "radio.evening", "Luistert 's avonds.", "ADD", [D1],
                   topic_name="radio", new_id="h1")  # fmt: skip
@@ -445,7 +546,7 @@ def test_a_held_writer_lock_publishes_nothing(root: Path) -> None:
     finally:
         os.close(descriptor)
 
-    assert (publication.outcome, publication.reason) == ("failed", "locked")
+    assert (publication.outcome, publication.reason) == ("failed", "unavailable")
     assert topic(root, "radio.md") == "# Radio\n"
 
 
@@ -460,11 +561,13 @@ def test_deleting_a_learned_habit_floors_its_pre_reset_evidence(root: Path) -> N
     later = learn_habits(root, [add([D2, CUTOFF], "h3")], date(2026, 10, 21))
 
     assert resurrect.plan.rejection_counts() == {"before_floor": 1}
-    assert "- floor radio.evening: 2026-10-19" in (root / "habit-analysis.md").read_text()
+    assert resurrect.publication.published == ("state/habits.md",)
+    assert "- floor radio.evening: 2026-10-19" in state_file(root).read_text()
+    assert not (root / "habit-analysis.md").exists()
     (line,) = habit_lines(root, "radio.md")
     assert line.metadata is not None and line.metadata.habit_id == "h3"
     assert line.metadata.dates == (CUTOFF,)
-    assert later.publication.published == ("habits/radio",)
+    assert later.publication.published == ("habits/radio", "state/habits.md")
 
 
 def test_removed_metadata_cannot_fabricate_or_receive_evidence(root: Path) -> None:
@@ -496,12 +599,37 @@ def test_removed_metadata_cannot_fabricate_or_receive_evidence(root: Path) -> No
 
 
 def test_corrupt_analysis_state_is_refused(root: Path) -> None:
-    (root / "habit-analysis.md").write_text("# Gewoonte-analyse\n- floor x: gisteren\n")
+    state_file(root).parent.mkdir(exist_ok=True)
+    state_file(root).write_text("# Gewoonte-analyse\n- floor x: gisteren\n")
 
-    with pytest.raises(StorageError) as error:
-        read_habits(root)
+    assert MemoryStore(root).read_habits() == HabitsUnreadable("state_corrupt")
 
-    assert error.value.category == "state_corrupt"
+
+def test_the_worker_publishes_fixture_habits_into_the_next_session(root: Path) -> None:
+    fixture = json.dumps([
+        {"pattern_key": "routine.nap", "destination_topic": "dagritme",
+         "text_nl": "Doet na de lunch een dutje.", "operation": "ADD", "new_habit_id": "h1",
+         "evidence": [{"event_id": "e1", "date": "2026-10-11"}], "relations": {}},
+    ])  # fmt: skip
+
+    async def run() -> tuple[HabitPublication, str]:
+        worker = MemoryWorker(MemoryStore(root), clock=lambda: NOW)
+        try:
+            snapshot = await worker.read_habits()
+            assert isinstance(snapshot, HabitSnapshot)
+            plan = merge_habits(snapshot, load_observations(fixture), CUTOFF)
+            publication = await worker.publish_habits(plan)
+            context = await worker.session_context()
+            assert context is not None
+            return publication, context.prompt
+        finally:
+            await worker.close()
+
+    publication, prompt = asyncio.run(run())
+
+    assert publication.published == ("habits/dagritme", "state/habits.md")
+    assert "- Doet na de lunch een dutje. _(1x, laatst 2026-10-11)_" in prompt
+    assert "habit:" not in prompt
 
 
 def test_fixture_shape_errors_are_refused() -> None:

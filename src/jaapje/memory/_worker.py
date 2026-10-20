@@ -19,6 +19,8 @@ from typing import Any, Literal
 from ..provenance import CallContext
 from ._admin import AdminDomain, RawRecord
 from ._context import UNAVAILABLE_INSTRUCTION
+from ._habit_merge import HabitPlan, HabitSnapshot
+from ._habit_publish import HabitPublication, HabitsUnreadable
 from ._results import (
     MemoryContext,
     MemoryResult,
@@ -31,6 +33,9 @@ from ._store import MemoryCommand, MemoryStore
 logger = logging.getLogger(__name__)
 
 STORAGE_TIMEOUT_SECONDS = 3.0
+HABIT_TIMEOUT_SECONDS = 60.0
+"""Habit publication backs up and replaces up to six topics plus the state,
+each fsynced, on the SD card: far more than one voice write."""
 QUEUE_CAPACITY = 8
 
 type _Job = tuple[Callable[[MemoryStore], Any], concurrent.futures.Future[Any]]
@@ -74,11 +79,13 @@ class MemoryWorker:
         *,
         clock: Callable[[], datetime] = _utc_now,
         timeout: float = STORAGE_TIMEOUT_SECONDS,
+        habit_timeout: float = HABIT_TIMEOUT_SECONDS,
         capacity: int = QUEUE_CAPACITY,
     ) -> None:
         self._store = store
         self._clock = clock
         self._timeout = timeout
+        self._habit_timeout = habit_timeout
         self._capacity = capacity
         self._condition = threading.Condition()
         self._queue: deque[_Job] = deque()
@@ -220,6 +227,41 @@ class MemoryWorker:
             logger.warning("[Geheugen] Beheerlezen mislukt (%s)", type(exc).__name__)
             return RawRecord("unreadable", path, category="lookup_unavailable")
 
+    async def read_habits(self) -> HabitSnapshot | HabitsUnreadable:
+        """``MemoryStore.read_habits`` for the nightly job. Analysis is not a
+        voice health channel: its caller reports failures itself."""
+        try:
+            return await self._submit(
+                lambda store: store.read_habits(), mutation=False, timeout=self._habit_timeout
+            )
+        except _RejectedError as exc:
+            return HabitsUnreadable(exc.category)
+        except _DeadlineError:
+            return HabitsUnreadable("timeout")
+        except Exception as exc:
+            logger.warning("[Geheugen] Gewoontes lezen mislukt (%s)", type(exc).__name__)
+            return HabitsUnreadable("storage_error")
+
+    async def publish_habits(self, plan: HabitPlan) -> HabitPublication:
+        """``MemoryStore.publish_habits``, serialized with voice writes. Like
+        a write, a publication that times out after starting is ``uncertain``
+        and bars further mutations until it settles."""
+        with self._condition:
+            busy = self._unsettled > 0
+        if busy:
+            return HabitPublication("failed", reason="busy")
+        try:
+            return await self._submit(
+                lambda store: store.publish_habits(plan), mutation=True, timeout=self._habit_timeout
+            )
+        except _RejectedError as exc:
+            return HabitPublication("failed", reason=exc.category)
+        except _DeadlineError as exc:
+            return HabitPublication("uncertain" if exc.started else "failed", reason="timeout")
+        except Exception as exc:
+            logger.error("[Geheugen] Gewoontes publiceren mislukt (%s)", type(exc).__name__)
+            return HabitPublication("uncertain", reason="storage_error")
+
     def instruction_provider(self, base: str) -> Callable[[], Awaitable[str]]:
         """A per-connection ``SystemInstructionProvider``: base personality plus
         current memory, degrading to an explicit notice rather than failing."""
@@ -266,7 +308,13 @@ class MemoryWorker:
             self._failures[channel] = category
             self._counters[counter] += 1
 
-    async def _submit[T](self, operation: Callable[[MemoryStore], T], *, mutation: bool) -> T:
+    async def _submit[T](
+        self,
+        operation: Callable[[MemoryStore], T],
+        *,
+        mutation: bool,
+        timeout: float | None = None,
+    ) -> T:
         future: concurrent.futures.Future[T] = concurrent.futures.Future()
         with self._condition:
             if self._closing:
@@ -277,7 +325,9 @@ class MemoryWorker:
             self._condition.notify()
         waiter = asyncio.wrap_future(future)
         try:
-            done, _ = await asyncio.wait((waiter,), timeout=self._timeout)
+            done, _ = await asyncio.wait(
+                (waiter,), timeout=self._timeout if timeout is None else timeout
+            )
         except BaseException:
             self._abandon(future, waiter, mutation=mutation)
             raise
