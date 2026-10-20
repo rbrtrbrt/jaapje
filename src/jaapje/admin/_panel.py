@@ -1,11 +1,15 @@
-"""The panel's HTTP server: stdlib ``http.server`` on one dedicated thread.
+"""The panel's HTTP server: stdlib ``http.server``, one thread per connection,
+one request processed at a time.
 
-One daemon thread accepts and answers one request at a time (HTTP/1.0, no
-keep-alive), so panel work is bounded to a single request in flight and never
-runs on the event loop that feeds Gemini, nor on the PortAudio callback
-thread. Runtime state is read on the event loop (``run_coroutine_threadsafe``)
-and memory only through ``MemoryWorker``, so the panel occupies at most one
-storage-queue slot. See ADR-0003 for the measurements behind this model.
+Each connection gets its own daemon thread (``ThreadingHTTPServer``), so a
+browser's idle pre-opened connection or a slow client never delays another
+request; at most ``MAX_CONNECTIONS`` are held. Admitted requests are then
+routed one at a time under a single lock, so panel work is bounded to one
+request in flight and never runs on the event loop that feeds Gemini, nor on
+the PortAudio callback thread. Runtime state is read on the event loop
+(``run_coroutine_threadsafe``) and memory only through ``MemoryWorker``, so
+the panel occupies at most one storage-queue slot. Every request passes
+``_network.admit`` first. See ADR-0003 for the measurements behind this model.
 """
 
 import asyncio
@@ -15,21 +19,23 @@ import socket
 import threading
 from collections.abc import Callable, Coroutine, Mapping
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from typing import Any, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 from ..health import RuntimeHealth
 from ..lifecycle import blocking
 from ..memory import MemoryWorker
 from . import _pages
-from ._network import host_allowed, interface_address
+from ._network import SAFE_METHODS, Refusal, Request, admit, interface_address
 
 logger = logging.getLogger(__name__)
 
 REQUEST_READ_TIMEOUT_SECONDS = 5.0
-"""A client that sends nothing is dropped after this; it bounds a stalled request."""
+"""A client that sends nothing is dropped after this; bounds a stalled connection."""
+MAX_CONNECTIONS = 16
+"""Open connections beyond this are closed unanswered."""
 RESPONSE_TIMEOUT_SECONDS = 5.0
 """Waiting for the event loop or the storage worker (whose own timeout is 3 s)."""
 CLOSE_TIMEOUT_SECONDS = 5.0
@@ -44,11 +50,14 @@ _HEADERS = (
 )
 
 
-class _Server(HTTPServer):
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
     def __init__(self, address: tuple[str, int], panel: AdminPanel) -> None:
         self.panel = panel
         self._lock = threading.Lock()
-        self._active: socket.socket | None = None
+        self._active: set[socket.socket] = set()
         self._closing = False
         super().__init__(address, _Handler)
 
@@ -60,27 +69,28 @@ class _Server(HTTPServer):
         self.server_port = cast(tuple[str, int], self.socket.getsockname())[1]
 
     def finish_request(self, request: Any, client_address: Any) -> None:
+        connection = cast(socket.socket, request)
         with self._lock:
-            if self._closing:
+            if self._closing or len(self._active) >= MAX_CONNECTIONS:
                 return
-            self._active = cast(socket.socket, request)
+            self._active.add(connection)
         try:
             super().finish_request(request, client_address)
         finally:
             with self._lock:
-                self._active = None
+                self._active.discard(connection)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # The default prints a traceback (with request details) to stderr.
         logger.warning("[Beheer] Verzoek afgebroken")
 
     def stop(self) -> None:
-        """Refuse new requests, unblock the one in flight, then stop serving."""
+        """Refuse new connections, unblock every open one, then stop serving."""
         with self._lock:
             self._closing = True
-            if self._active is not None:
+            for connection in self._active:
                 with contextlib.suppress(OSError):
-                    self._active.shutdown(socket.SHUT_RDWR)
+                    connection.shutdown(socket.SHUT_RDWR)
         self.shutdown()
         self.server_close()
 
@@ -92,6 +102,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 -- http.server's dispatch name
         cast(_Server, self.server).panel.respond(self)
+
+    # Every method reaches the gate, so a forged write is refused there, not
+    # by http.server's generic 501.
+    do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_GET  # noqa: N815
 
     def log_message(self, format: str, *args: Any) -> None:
         # Request lines name memory files; keep them out of the console log.
@@ -119,6 +133,7 @@ class AdminPanel:
         self._memory = memory
         self._loop = loop
         self._hostname = socket.gethostname().split(".")[0]
+        self._serial = threading.Lock()
         self._server: _Server | None = None
         self.address = ""
         self.port = 0
@@ -161,21 +176,37 @@ class AdminPanel:
 
     def respond(self, handler: BaseHTTPRequestHandler) -> None:
         self._health.increment("admin_requests")
-        try:
-            status, html = self._route(handler.path, handler.headers.get("Host"))
-        except Exception as exc:
-            logger.warning("[Beheer] Pagina mislukt (%s)", type(exc).__name__)
-            status, html = (
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                _pages.message("Niet beschikbaar", "De runtime antwoordde niet; probeer opnieuw."),
-            )
+        admitted = admit(
+            handler.command,
+            handler.path,
+            {name.lower(): value for name, value in handler.headers.items()},
+            handler.rfile.read,
+            address=self.address,
+            port=self.port,
+            hostname=self._hostname,
+        )
+        if isinstance(admitted, Refusal):
+            status, html = admitted.status, _pages.message("Geweigerd", admitted.reason)
+        else:
+            try:
+                with self._serial:
+                    status, html = self._route(admitted)
+            except Exception as exc:
+                logger.warning("[Beheer] Pagina mislukt (%s)", type(exc).__name__)
+                status, html = (
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    _pages.message(
+                        "Niet beschikbaar", "De runtime antwoordde niet; probeer opnieuw."
+                    ),
+                )
         body = html.encode("utf-8")
         handler.send_response(status)
         for name, value in _HEADERS:
             handler.send_header(name, value)
         handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
-        handler.wfile.write(body)
+        if handler.command != "HEAD":
+            handler.wfile.write(body)
 
     def _failed(self, reason: str, interface: str) -> bool:
         self._health.admin_panel("failed", reason=reason)
@@ -194,12 +225,13 @@ class AdminPanel:
     async def _current_snapshot(self) -> Mapping[str, object]:
         return self._snapshot()
 
-    def _route(self, target: str, host: str | None) -> tuple[HTTPStatus, str]:
-        if not host_allowed(host, self.address, self._hostname):
-            return HTTPStatus.FORBIDDEN, _pages.message(
-                "Geweigerd", "Open het paneel via het Tailscale-adres of de Tailscale-hostnaam."
+    def _route(self, request: Request) -> tuple[HTTPStatus, str]:
+        """Called only with an admitted request, one at a time."""
+        if request.method not in SAFE_METHODS:
+            return HTTPStatus.METHOD_NOT_ALLOWED, _pages.message(
+                "Niet toegestaan", "Het paneel is alleen-lezen."
             )
-        path = urlsplit(target).path
+        path = request.path
         if path == "/":
             return HTTPStatus.OK, _pages.dashboard(self._on_loop(self._current_snapshot))
         if path == "/memory":

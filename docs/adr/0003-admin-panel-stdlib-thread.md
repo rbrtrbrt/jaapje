@@ -1,4 +1,4 @@
-# Admin panel: stdlib HTTP server on its own thread, not an async framework
+# Admin panel: stdlib HTTP server on its own threads, not an async framework
 
 The admin panel (#54) runs inside the voice process (PRD: "same process as agent brain").
 That process has two latency-critical paths: the PortAudio callback thread (every 40 ms,
@@ -7,12 +7,13 @@ running the barge-in gate, sending audio to Gemini Live, feeding playback). Both
 GIL. Spike #13 asked which framework to use (FastAPI + htmx, Litestar or aiohttp) and
 whether the panel should share the event loop, use a thread, or run as a separate process.
 
-We serve the panel with the standard library's `http.server`: one dedicated daemon thread,
-one request at a time over HTTP/1.0, with server-rendered HTML and no JavaScript. The thread
+We serve the panel with the standard library's `http.server` (`ThreadingHTTPServer`), with
+server-rendered HTML and no JavaScript. Each connection gets its own daemon thread (at most
+16), but admitted requests are routed one at a time under a single lock. The routing thread
 reads runtime health on the event loop (`run_coroutine_threadsafe`, which only builds a dict
-there) and memory only through the existing `MemoryWorker`, so the panel takes at most one
-storage-queue slot. The Dashboard polls with a 10-second meta refresh instead of using
-Server-Sent Events or WebSockets.
+there) and memory only through the existing `MemoryWorker`, so the panel has at most one
+request's work in flight and takes at most one storage-queue slot. The Dashboard polls with
+a 10-second meta refresh instead of using Server-Sent Events or WebSockets.
 
 ## Considered options
 
@@ -26,9 +27,12 @@ Server-Sent Events or WebSockets.
   health and a second, uncoordinated memory reader, against the PRD's single-process
   architecture ("same process as agent brain"). If a later Terminal or Logs screen proves
   heavy, that screen can move out of process.
-- **A thread pool (`ThreadingHTTPServer`).** Rejected. One serving thread already bounds the
-  panel to one request in flight, and therefore at most one storage-queue slot. The cost is
-  that a slow client delays the next one, by at most the 5 s read timeout.
+- **A single serving thread (`HTTPServer`).** Rejected after review. It also bounds work to
+  one request, but it is bound to the connection, not the request: browsers routinely
+  pre-open a spare connection and send nothing on it (CPython gh-75820, why
+  `python -m http.server` became threaded). That idle socket then holds the only thread
+  until the 5 s read timeout, and a client that trickles bytes can hold it indefinitely.
+  Per-connection threads with a routing lock keep the one-request bound without that stall.
 
 ## Measurements (2026-10-20)
 
@@ -58,6 +62,13 @@ underran playback (800 ms prebuffer). At realistic use, one page every 10 s, the
 cost is negligible. Saturated, it costs up to one core's worth of GIL time, which is the
 residual risk.
 
+The table above measured the original single-thread server. After the review change to
+per-connection threads plus a routing lock, a re-run (20 s, 2 clients, load average 6 to 10)
+gave baseline callback lateness 0.2 / 20.9 / 29.1 and loop lag 1.1 / 16.3 / 48.6, and the
+thread mode 3.8 / 29.7 / 43.9 and 3.8 / 28.5 / 61.4 (816 requests). Both modes had 0 drops
+and 0 underruns. The noisier machine widens both rows; the request work itself is unchanged,
+since routing is still serialized.
+
 ## Consequences
 
 - The panel adds no dependencies, and no panel code runs on the PortAudio thread or (beyond
@@ -68,5 +79,5 @@ residual risk.
   use during a live Gemini session, then `scripts/admin_panel_load.py` on the device.
 - If hardware shows contention, first throttle the panel (for example, a minimum interval
   between requests). Move it out of process only if that fails.
-- Later screens that stream (Logs) should keep to bounded polling on this thread, or
-  justify a change to this decision.
+- Later screens that stream (Logs) should keep to bounded polling under the routing lock,
+  or justify a change to this decision.

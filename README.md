@@ -122,7 +122,7 @@ src/jaapje/
 ├── audio.py                # AudioHAL: PyAudio wrapper, mono/stereo + resampling helpers
 ├── wake_word.py             # WakeWordDetector implementations (stub, LiveKit, cached LiveKit)
 ├── tools.py                 # ToolRegistry + tool declarations/handlers
-├── admin/                   # Admin panel: Dashboard + read-only Memory browser (stdlib HTTP thread)
+├── admin/                   # Admin panel: Dashboard + read-only Memory browser (stdlib HTTP threads)
 ├── memory/                  # Markdown memory: store, storage worker, atomic writer
 ├── __main__.py               # Entry point (CLI args, .env, signal handling)
 └── test_*.py                 # Smoke tests / benchmark harnesses (run directly, see above)

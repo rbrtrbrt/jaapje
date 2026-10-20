@@ -39,7 +39,11 @@ encrypted at rest. So it must never be reachable outside the tailnet:
 - Do not publish the port with `tailscale funnel` (public internet); `tailscale serve` is
   unnecessary. A tailnet ACL can further restrict port 8080 to the administrator's devices.
 - The `Host` check stops a web page in the administrator's browser from reading the panel
-  through DNS rebinding.
+  through DNS rebinding. It does **not** protect writes: a form POST from any website carries
+  a valid `Host`. So every request goes through one gate (`_network.admit`) before routing,
+  and any method other than GET/HEAD must also carry `Sec-Fetch-Site: same-origin` or an
+  `Origin` naming the panel itself, else `403`. Request bodies are capped at 4 MiB (`413`).
+  Today every write is `405` anyway (read-only); later editor screens inherit the gate.
 - Secrets are never shown: the Dashboard renders only the health snapshot (states, counts
   and fixed categories by construction), and the panel serves nothing outside memory records.
   `.env`, the memory root's `.lock` and any stray file are unreachable.
@@ -57,14 +61,15 @@ A domain with unsafe entries says so, without serving them.
 
 ## Runtime behaviour
 
-- One daemon thread (`admin-panel`) serves one request at a time over HTTP/1.0. A client
-  that sends nothing is dropped after 5 s.
+- Each connection gets its own daemon thread (at most 16 open), so a browser's idle
+  pre-opened connection never delays a page; a connection that sends nothing is dropped
+  after 5 s. Admitted requests are routed one at a time under one lock.
 - Health is read on the event loop and memory through `MemoryWorker`, so the panel holds at
   most one storage-queue slot and never touches the PortAudio callback.
 - Request lines (which name memory files) are not logged. The `admin_requests` health
   counter counts requests.
-- Shutdown runs after audio cleanup and before memory storage closes. It unblocks a request
-  in flight and is bounded at 5 s; a timeout is a cleanup failure, not a hang.
+- Shutdown runs after audio cleanup and before memory storage closes. It unblocks every open
+  connection and is bounded at 5 s; a timeout is a cleanup failure, not a hang.
 
 ## Verification
 

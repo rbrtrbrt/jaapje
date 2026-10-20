@@ -13,10 +13,11 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from jaapje.admin import AdminPanel
+from jaapje.admin import MAX_BODY_BYTES, AdminPanel
 from jaapje.health import RuntimeHealth
 from jaapje.memory import MemoryStore, MemoryWorker
 
@@ -45,12 +46,24 @@ def plant_unsafe_entries(root: Path) -> None:
     (root / "stray.md").write_text("geen geheugenbestand\n", encoding="utf-8")
 
 
-def fetch(port: int, target: str, *, host: str | None = None) -> tuple[int, str]:
+def fetch(
+    port: int,
+    target: str,
+    *,
+    host: str | None = None,
+    method: str = "GET",
+    headers: Mapping[str, str] | None = None,
+    body: bytes = b"",
+) -> tuple[int, str]:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        connection.putrequest("GET", target, skip_host=True)
+        connection.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
         connection.putheader("Host", host or f"127.0.0.1:{port}")
-        connection.endheaders()
+        for name, value in (headers or {}).items():
+            connection.putheader(name, value)
+        if "Content-Length" not in (headers or {}) and (body or method != "GET"):
+            connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders(body or None)
         response = connection.getresponse()
         return response.status, response.read().decode("utf-8")
     finally:
@@ -75,7 +88,7 @@ async def serving(root: Path) -> AsyncIterator[tuple[AdminPanel, RuntimeHealth, 
         await memory.close()
 
 
-def get(panel: AdminPanel, target: str, **kwargs: str) -> asyncio.Future[tuple[int, str]]:
+def get(panel: AdminPanel, target: str, **kwargs: Any) -> asyncio.Future[tuple[int, str]]:
     return asyncio.ensure_future(asyncio.to_thread(fetch, panel.port, target, **kwargs))
 
 
@@ -225,19 +238,67 @@ def test_startup_failure_degrades_health_without_raising(root: Path) -> None:
     assert missing["state"] == taken["state"] == "degraded"
 
 
-def test_shutdown_is_bounded_with_a_stalled_client(root: Path) -> None:
+def test_an_idle_preopened_connection_does_not_delay_requests(root: Path) -> None:
+    """Browsers open spare connections and send nothing on them."""
+
+    async def scenario() -> tuple[int, float]:
+        async with serving(root) as (panel, _, _):
+            idle = [socket.create_connection(("127.0.0.1", panel.port)) for _ in range(2)]
+            await asyncio.sleep(0.2)
+            started = time.monotonic()
+            status, _ = await get(panel, "/memory")
+            elapsed = time.monotonic() - started
+            for connection in idle:
+                connection.close()
+            return status, elapsed
+
+    status, elapsed = asyncio.run(scenario())
+
+    assert status == 200
+    assert elapsed < 2.0  # well under the 5 s read timeout an idle socket would cost
+
+
+def test_cross_site_writes_are_refused_before_routing(root: Path) -> None:
+    async def scenario() -> list[int]:
+        async with serving(root) as (panel, _, _):
+            own = f"http://127.0.0.1:{panel.port}"
+            attempts = [
+                {"Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"},
+                {"Origin": "http://evil.example"},
+                {},  # provenance unknown
+                {"Origin": own, "Sec-Fetch-Site": "same-site"},
+                {"Origin": f"http://127.0.0.1:{panel.port + 1}"},
+                {"Sec-Fetch-Site": "same-origin"},
+                {"Origin": own},
+                {"Origin": own, "Content-Length": str(MAX_BODY_BYTES + 1)},
+            ]
+            statuses: list[int] = []
+            for headers in attempts:
+                body = b"" if "Content-Length" in headers else b"a=1"
+                status, _ = await get(panel, "/memory", method="POST", headers=headers, body=body)
+                statuses.append(status)
+            return statuses
+
+    # Forged or unprovable writes: 403. The panel's own origin passes the gate
+    # and reaches routing, which is read-only today (405); oversized: 413.
+    assert asyncio.run(scenario()) == [403, 403, 403, 403, 403, 405, 405, 413]
+
+
+def test_shutdown_is_bounded_with_stalled_clients(root: Path) -> None:
     async def scenario() -> tuple[float, object, int]:
         health = RuntimeHealth()
         memory = MemoryWorker(MemoryStore(root))
         panel = AdminPanel(health, health.snapshot, memory, loop=asyncio.get_running_loop())
         assert panel.start("lo", 0)
-        stalled = socket.create_connection(("127.0.0.1", panel.port))
-        stalled.sendall(b"GET / HTTP/1.0\r\n")  # never finishes its headers
+        stalled = [socket.create_connection(("127.0.0.1", panel.port)) for _ in range(3)]
+        for connection in stalled[:2]:
+            connection.sendall(b"GET / HTTP/1.0\r\n")  # never finishes its headers
         await asyncio.sleep(0.2)
         started = time.monotonic()
         await panel.close()
         elapsed = time.monotonic() - started
-        stalled.close()
+        for connection in stalled:
+            connection.close()
         await memory.close()
         with socket.socket() as probe:
             refused = probe.connect_ex(("127.0.0.1", panel.port))
