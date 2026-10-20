@@ -8,7 +8,14 @@ from typing import Any
 import httpx
 from google.genai import types
 
-from .memory import PERSONALITY_MODES, PREFERENCE_KEYS, MemoryResult, MemoryWorker, SetPreference
+from .memory import (
+    PERSONALITY_MODES,
+    PREFERENCE_KEYS,
+    MemoryResult,
+    MemoryWorker,
+    SetPersonFact,
+    SetPreference,
+)
 from .provenance import CallContext
 
 type ToolHandler = Callable[[dict[str, Any], CallContext], object]
@@ -35,6 +42,7 @@ def create_registry(memory: MemoryWorker) -> ToolRegistry:
     registry.register("setPreference", _set_preference(memory))
     registry.register("setPersonality", _set_personality(memory))
     registry.register("readMemory", _read_memory(memory))
+    registry.register("setPersonFact", _set_person_fact(memory))
     return registry
 
 
@@ -164,6 +172,50 @@ def declarations() -> list[types.Tool]:
                         required=["file"],
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="setPersonFact",
+                    behavior=types.Behavior.BLOCKING,
+                    description=(
+                        "Legt één gegeven vast over iemand die de gebruiker kent, als de "
+                        "gebruiker het vertelt: telefoonnummer, verjaardag, relatie, adres of "
+                        "iets anders ('note'). Een nieuw soort gegeven wordt gewoon geaccepteerd. "
+                        "De persoon wordt gezocht op volledige naam, bijnaam of relatie uit het "
+                        "geheugenoverzicht; een nieuwe persoon alleen met voor- en achternaam. "
+                        "Bij 'ambiguous' vraag je wie bedoeld wordt; kies nooit zelf. Meld een "
+                        "mislukking eerlijk."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "name": types.Schema(
+                                type=types.Type.STRING,
+                                description=(
+                                    "Volledige naam, bijnaam of relatie zoals in het "
+                                    "overzicht (bv. 'Willem Janssen', 'Wim', 'zoon'), of "
+                                    "precies een pad uit het overzicht als er meerdere "
+                                    "personen passen."
+                                ),
+                            ),
+                            "attribute": types.Schema(
+                                type=types.Type.STRING,
+                                description=(
+                                    "Soort gegeven, bij voorkeur een bekende naam uit de "
+                                    "persoonsattributen, bv. phone, birthday, relationship "
+                                    "of note."
+                                ),
+                            ),
+                            "value": types.Schema(
+                                type=types.Type.STRING,
+                                description=(
+                                    "De waarde zoals de gebruiker hem noemde, bv. "
+                                    "'06 12345678' of verjaardag '1956-02-29' (of '02-29' "
+                                    "zonder jaar)."
+                                ),
+                            ),
+                        },
+                        required=["name", "attribute", "value"],
+                    ),
+                ),
             ],
         ),
     ]
@@ -255,3 +307,23 @@ def _read_memory(memory: MemoryWorker) -> ToolHandler:
         return (await memory.read(file)).to_json()
 
     return read_memory
+
+
+def _set_person_fact(memory: MemoryWorker) -> ToolHandler:
+    async def set_person_fact(args: dict[str, Any], context: CallContext) -> dict[str, object]:
+        name, attribute, value = args.get("name"), args.get("attribute"), args.get("value")
+        if (
+            not isinstance(name, str)
+            or not isinstance(attribute, str)
+            or isinstance(value, bool)
+            or not isinstance(value, str | int | float)
+        ):
+            return MemoryResult(
+                status="invalid_input",
+                message="Geef een persoon, een soort gegeven en een waarde als tekst. Er is "
+                "niets opgeslagen.",
+            ).to_json()
+        command = SetPersonFact(name=name, attribute=attribute, value=str(value))
+        return (await memory.apply(command, context)).to_json()
+
+    return set_person_fact

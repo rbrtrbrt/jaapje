@@ -25,6 +25,8 @@ from ._index import (
     scan,
 )
 from ._layout import create_skeleton
+from ._people import NAMESPACE as PEOPLE
+from ._people import SetPersonFact, validate_person_fact, write_person_fact
 from ._preferences import NAMESPACE as PREFERENCES
 from ._preferences import SetPreference, validate_preference, write_preference
 from ._results import (
@@ -43,11 +45,11 @@ from ._storage import (
     root_directory,
 )
 
-type MemoryCommand = SetPreference
+type MemoryCommand = SetPreference | SetPersonFact
 """Closed union of domain commands; never a generic (path, text) write."""
 
 NAMESPACES: tuple[Namespace, ...] = (
-    Namespace("people", "Personen", "geen personen bekend"),
+    PEOPLE,
     Namespace("books", "Boeken", "geen boeken bekend"),
     PREFERENCES,
     Namespace("notes", "Notities", "geen notities"),
@@ -114,13 +116,17 @@ class MemoryStore:
         ``context`` is trusted provenance; preferences record none, later
         domains derive dates and call identity from it.
         """
-        del context
         match command:
             case SetPreference():
                 request = validate_preference(command)
                 if isinstance(request, MemoryResult):
                     return request
                 return self._locked(lambda root_fd: write_preference(root_fd, request))
+            case SetPersonFact():
+                fact = validate_person_fact(command)
+                if isinstance(fact, MemoryResult):
+                    return fact
+                return self._locked(lambda root_fd: write_person_fact(root_fd, fact, context))
 
     def _locked(self, write: Callable[[int], MemoryResult]) -> MemoryResult:
         """Run ``write`` holding the shared writer lock; map storage failures
