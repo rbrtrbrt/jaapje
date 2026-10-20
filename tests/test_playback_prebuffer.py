@@ -74,6 +74,25 @@ def test_default_prebuffer_releases_at_800ms_in_original_order(playback):
     run_scenario(hal, scenario)
 
 
+def test_paced_local_chunks_bypass_jitter_wait_and_preserve_resampler(playback):
+    hal, backend, duplex = playback
+
+    async def scenario():
+        if duplex:
+            hal.start_input_stream()
+        hal.enqueue_local_audio(pcm(1111, 641), 16000)
+        assert render(backend, duplex) == pcm(1111, 640)
+        hal.enqueue_local_audio(pcm(2222, 640), 16000)
+        assert render(backend, duplex) == pcm(1111, 1) + pcm(2222, 639)
+        hal.finish_turn()
+        # Returning to conversational production restores the configured wait.
+        hal.enqueue_audio(pcm(3333, 101), 16000)
+        assert render(backend, duplex) == bytes(1280)
+        assert hal.health_snapshot()["playback_queue_bytes"] == 200
+
+    run_scenario(hal, scenario)
+
+
 def test_confirmed_same_turn_starvation_restarts_prebuffer(playback):
     hal, backend, duplex = playback
 
@@ -211,7 +230,9 @@ def test_zero_disables_initial_and_restart_prebuffer(monkeypatch):
 def test_threshold_rounds_up_using_actual_hardware_rate(monkeypatch):
     backend = FakePortAudio(1)
     monkeypatch.setattr(pyaudio, "PyAudio", lambda: backend)
-    hal = AudioHAL(AudioConfig(playback_prebuffer_ms=1, playback_hardware_rate=11025, frames_per_buffer=1))
+    hal = AudioHAL(
+        AudioConfig(playback_prebuffer_ms=1, playback_hardware_rate=11025, frames_per_buffer=1)
+    )
     try:
         # 1 ms at 11,025 Hz needs 12 whole mono frames, not 11 or 16.
         hal.enqueue_audio(pcm(1234, 12), 11025)
@@ -230,7 +251,9 @@ def test_exact_capacity_prebuffer_releases_and_larger_duration_fails_before_back
     # capacity boundary can be exercised without processing 26 minutes of PCM.
     monkeypatch.setattr("jaapje.audio.MAX_PLAYBACK_BYTES", 64)
     rate = 32000
-    hal = AudioHAL(AudioConfig(playback_prebuffer_ms=1, playback_hardware_rate=rate, frames_per_buffer=1))
+    hal = AudioHAL(
+        AudioConfig(playback_prebuffer_ms=1, playback_hardware_rate=rate, frames_per_buffer=1)
+    )
     try:
         hal.enqueue_audio(pcm(1234, 32), rate)
         assert render(backend, False) == bytes(2)

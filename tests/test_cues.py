@@ -353,7 +353,7 @@ def test_operator_stop_during_opening_cue_ends_wait_promptly_without_closing_cue
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_operator_signal_while_listening_plays_closing_cue_and_exits_cleanly(signum):
+def test_operator_signal_while_listening_plays_closing_cue_and_exits_cleanly(signum, tmp_path):
     # The real entrypoint and signal handlers; only device and SDK are simulated.
     script = r"""
 import asyncio, os, sys
@@ -421,7 +421,11 @@ print("CUES", opened, closed, flush=True)
         text=True,
         capture_output=True,
         timeout=15,
-        env={**os.environ, "PERSONALITY_PATH": str(root / "personality.txt")},
+        env={
+            **os.environ,
+            "PERSONALITY_PATH": str(root / "personality.txt"),
+            "NRC_DATA_DIR": str(tmp_path / "nrc"),
+        },
     )
     assert result.returncode == 0, result.stderr
     opened, closed = map(int, result.stdout.split("CUES ", 1)[1].split())

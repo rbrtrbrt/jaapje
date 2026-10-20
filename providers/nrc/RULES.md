@@ -1,72 +1,56 @@
-# NRC Provider — Single Source of Truth Rules
+# NRC reading-module rules
 
-All other NRC binding artifacts (module, skill, specs) reference this file by section and never restate a rule with different wording.
+Current implementation: [provider README](README.md), [seven-tool contract](spec/tool-calling-api.md), and `module/`. Older binding/CLI specs and operational notes are historical; their `NRCClient` and exception subclasses were removed during the clean rebuild.
 
-## Exception Hierarchy
+## Results and failures
 
-The Provider Module raises typed exceptions. Every operation (see `mental-model/operations.md`) maps its error scenarios to one of these. The mental-model and skill files reference these by name; only the module (F1) defines their Python classes.
+Tools return an unwrapped result object with `status` (`ready`, `partial`, `accepted`, `needs_clarification`, `confirmation_required`, `unavailable`). Missing capabilities, confirmed absent editions, legitimate empty selections and required clarification are not network errors. Slow discovery/preparation returns a job ID; it is not proof of playback.
 
-| Exception | Code string | Raised when |
-|---|---|---|
-| `AuthError` | `nrc.auth` | The cached session cookie is absent, expired, or rejected (paywall-deny on a subscriber article, `login-status` returns `{}`). Re-authentication is the recovery. |
-| `ArgumentError` | `nrc.argument` | A caller-supplied value is invalid before any network call (malformed edition date, unknown section name, unparseable article identifier). No provider state is touched. |
-| `NotFoundError` | `nrc.not_found` | The named entity exists in the mental model's vocabulary but no matching edition/section/article was published (e.g. no edition on a requested date, article identifier not in the archive). Distinguished from `EmptyResultError`. |
-| `EmptyResultError` | `nrc.empty_result` | The operation completed but yielded no items (e.g. a section that exists but holds no articles in a given edition, a search query with zero hits). Not a failure of the request — a legitimate empty answer. |
-| `RateLimitError` | `nrc.rate_limit` | The self-imposed courtesy limit was hit (see §Transport Selection). The module raises this *before* the server would, per the "don't get banned by discovery" rule. Never observed from NRC in recon. |
-| `NetworkError` | `nrc.network` | Transport failure with no provider response (DNS, connection refused, TLS, timeout). Retryable. |
-| `ServerError` | `nrc.server` | NRC returned an HTTP 5xx or an unexpected non-2xx that is not auth/not-found/rate-limit. Retryable after backoff. |
-| `DriftError` | `nrc.drift` | A response arrived but its shape broke a documented contract (selector missing, JSON-LD absent where always present, unexpected content-type). Triggers health write-back to `suspect`. |
-
-## JSON Envelope
-
-Every operation returns either a **success shape** (verb-specific, defined in `spec/cli-contract.md`) or an **error envelope**. The module raises typed exceptions internally; a wrapper (the CLI entrypoint, or the ToolRegistry integration) converts exceptions to the error envelope.
-
-### Success shape
-
-The verb-specific JSON object from `spec/cli-contract.md` (e.g. `{"editions": [...]}`, `{"article": {...}, "body": [...]}`). No wrapping — the shape IS the envelope on success.
-
-### Error envelope
+Internally `NRCError(code, message, retry, reason)` carries sanitized failures; `Unavailable(reason, **details)` carries valid capability/resource outcomes. CLI/voice results never return credentials, authentication cookies or private filesystem paths.
 
 ```json
-{
-  "error": {
-    "code": "nrc.<category>",
-    "message": "Human-readable description of what went wrong.",
-    "retry": "<strategy>"
-  }
-}
+{"error":{"code":"nrc.access","message":"NRC denied access.","retry":"none","reason":"entitlement_denied"}}
 ```
 
-The `retry` field names the documented recovery strategy, one of:
+| Code | Meaning | Recovery advice |
+| --- | --- | --- |
+| `nrc.argument` | Invalid schema/action/field combination; validate before side effects | `none` |
+| `nrc.auth` | Missing/rejected NRC session or unsuccessful login | `reauthenticate` |
+| `nrc.access` | Source entitlement denied or unknown independently of login | `none` |
+| `nrc.not_found` | NRC resource returned not found; not proof of a non-publication day | `none` |
+| `nrc.network` | Connection/timeout or incomplete transfer | `retry` |
+| `nrc.server` | Unexpected provider HTTP response | `backoff` |
+| `nrc.rate_limit` | NRC HTTP 429 or too many pending local jobs | `backoff` |
+| `nrc.drift` | Unknown response shape, content type, selector, canonical identity or redirect contract | `recon` |
+| `nrc.synthesis` | Exact Gemini narration failed | reason-specific; never automatic paid retry |
+| `nrc.storage` | Local validation, persistence, permissions, disk or decoder prerequisite failure | `none` |
+| `nrc.playback` | Local decoder or audio output failed | `none` |
+| `nrc.error` | Unexpected sanitized implementation failure; retains exception type, not remote error text | `none` |
 
-| `retry` value | When | Source |
-|---|---|---|
-| `reauthenticate` | `AuthError` — session expired/invalid | `mental-model/operations.md` O4/O6 |
-| `fallback_to_get` | `EmptyResultError` on `play` (no Luister-versie) | `mental-model/workflows/listen-to-an-article.md` |
-| `none` | `ArgumentError`, `NotFoundError` — no retry helps | `mental-model/operations.md` |
-| `retry` | `NetworkError` — transient transport failure | `mental-model/operations.md` O1 |
-| `backoff` | `ServerError`, `RateLimitError` — retry after delay | `RULES.md` §Transport Selection |
-| `recon` | `DriftError` — contract broke; needs re-recon, not retry | `RULES.md` §Drift Detection |
+`nrc.synthesis` includes `source: gemini` and exact `model: gemini-3.8-flash-tts`. Reasons distinguish `key_missing`, `key_rejected`, `quota`, `model_unavailable`, `network`, `incomplete_output`, and `generation_failed`. No key, request headers or token-bearing source URLs appear in failure messages. Recovery advice is information, not permission to switch models or incur another synthesis charge.
 
-## Error Code Vocabulary
+Mutating failures include `operation_id` and `operation_committed` (`true`, `false`, or `null` for uncertain persistence). Retain job/artifact IDs for committed work and reconcile uncertain outcomes through status/history before retry. Cancellation does not delete already-published artifacts. Terminal job records retain bounded invocation/result context; completed-job events are separate host updates, never duplicate FunctionResponses.
 
-See the **Code string** column of the Exception Hierarchy above. Codes are namespaced `nrc.<category>`, lowercase, dot-separated. The skill and spec reference codes by this string, never by Python class name.
+## Access and retrieval
 
-## Transport Selection
+- Credential flow: actual NRC CAS form, including hidden execution/service fields, followed by independent `/login-status` verification. Private session cache is reusable; a cached edition is not a fresh authentication check.
+- Article entitlement: NRC's own Zephr decision, separately from session permissions. SSR length, premium flags, HTTP 200 and audio-widget presence do not authorize full text or a new native-audio download.
+- Caller targets are article IDs/module-issued references/typed edition queries, never arbitrary URLs. Remote source links and every redirect are validated against exact NRC hosts. Credentials are submitted only to the observed login host; cross-host credential-preserving redirects are rejected.
+- NRC request starts are serialized at least two seconds apart, including redirects. The courteous wait is asynchronous. There is no automatic source/model broadening.
+- Missing dated edition requires a successfully parsed authoritative index covering that date, or an explicit source absence. A failed day request is not absence evidence.
+- Edition membership comes from edition JSON, not article publication date or website category. Section names are edition-local. Counts deduplicate supported editorial article identities; report excluded service/ad/game/image-only material.
+- Ordered extraction preserves inline spacing, headings and list items. Captions remain explicitly classified for optional narration profiles; promotions/related navigation are excluded. Historical editions may retrieve current online versions; report that provenance.
 
-- **Rung**: plain HTTP via `curl_cffi` (browser-impersonation TLS profile, no headless browser).
-- **Rationale**: NRC does not resist automation (no CAPTCHA, no Cloudflare managed challenge — `recon/rating.md`). Article bodies are server-rendered in the initial HTML (`recon/content-delivery.md`), so no XHR/hydration replay is needed.
-- **Rate limit**: self-imposed at **1 request per 2 seconds** (conservative courtesy; NRC publishes no numeric limit — `recon/tos.md`). The module enforces this client-side and raises `RateLimitError` before exceeding it.
+## Local audio and state
 
-## Naming Conventions
+- New native downloads require granted article access. Playback consumes a completed validated local artifact, never a remote URL.
+- Full decoding, media/container/duration checks, atomic private publication and exact source/content/configuration identity precede offline readiness. Cache lookups reject missing/changed files; refreshed copies preserve old/in-use versions.
+- Gemini uses authorized complete text, deterministic profiles/chunks and exact `gemini-3.8-flash-tts`. NRC is default; Gemini/fallback requires explicit selection. Native download/network/authentication failure is not permission for synthesis fallback.
+- The local player feeds bounded PCM through HAL, with pitch-preserving speed. Pause/seek clear queued article PCM and fence stale decoder writes. Position accuracy is explicitly approximate; native paragraph alignment is unknown.
+- Browse state, player/queue, artifacts/jobs and durable history/bookmarks are independent. Stable choice ordinals survive detours. Stop preserves queue; forgetting history preserves audio; deletion preserves in-use artifacts.
+- Confirm destructive bulk scope before committing. A confirmation ID is scoped, expiring and single-use. Marking unheard/forgetting does not recreate progress from a merely paused item.
+- Timers use monotonic wall time, including pauses. “Tomorrow continue” saves a plan; it does not schedule autonomous playback.
 
-- Edition identity: ISO date `YYYY-MM-DD` + title (default `NRC`).
-- Article identity: the `a<numeric>` suffix (e.g. `a4930367`) — the stable identifier that survives slug/correction changes. The human-readable slug is display-only.
-- Section identity: the print katern name (e.g. `Binnenland`, `Sport`). The mental model follows the print katernen, not the website navigation.
-- Mental-model files use **print vocabulary only** (Dutch newspaper terms). Web jargon (`page`, `route`, `card`, `endpoint`, `slug`) appears only in `spec/` and `recon/`, never in `mental-model/`.
+## Evidence and limits
 
-## Drift Detection
-
-- **Drift signals** (any one flips health to `suspect`): the body selector `.googlebot-article-content` is absent on an article that JSON-LD marks as text-bearing; JSON-LD `<script>` block is absent on an article; the krant data API returns a non-JSON content-type; the `dmt-audioplayer[src]` selector is absent on >15% of articles where the krant API reports `article_type ≠ illustratie`.
-- **Health states**: `healthy` (default), `suspect` (a drift signal fired; module follows its C5 fallback path), `broken` (a core operation — edition listing or article fetch — fails outright).
-- **Write-back**: health is written to the device-local overlay (E5), never edited into this seed file. Promotion from overlay → seed happens via re-recon.
+[The implementation verification](README.md#verification) distinguishes actual source/Gemini/HAL smoke from hermetic tests and design examples. Unknown alignment, entitlement, metadata, archive coverage, pricing or fidelity must remain unknown rather than invented. No subjective hearing/quality guarantee, publisher API stability guarantee or distribution license is inferred from successful access.

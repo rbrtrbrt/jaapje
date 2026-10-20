@@ -385,10 +385,14 @@ class AudioHAL:
             sample_width=cfg.sample_width,
         )
         # Round up to complete hardware PCM frames, independent of capture/gate timing.
-        prebuffer_frames = (cfg.playback_prebuffer_ms * self._playback_format.sample_rate + 999) // 1000
+        prebuffer_frames = (
+            cfg.playback_prebuffer_ms * self._playback_format.sample_rate + 999
+        ) // 1000
         prebuffer_bytes = prebuffer_frames * self._playback_format.frame_bytes
         if prebuffer_bytes > MAX_PLAYBACK_BYTES:
-            capacity_ms = self._playback_format.duration_seconds_for_bytes(MAX_PLAYBACK_BYTES) * 1000
+            capacity_ms = (
+                self._playback_format.duration_seconds_for_bytes(MAX_PLAYBACK_BYTES) * 1000
+            )
             raise ConfigurationError(
                 f"--playback-prebuffer-ms exceeds playback capacity ({capacity_ms:g} ms)"
             )
@@ -763,6 +767,15 @@ class AudioHAL:
         with self._playback_meta_lock:
             self._play_last_enqueue = time.time()
         self._ensure_output_stream()
+
+    def enqueue_local_audio(self, pcm_data: bytes, source_rate: int) -> None:
+        """Enqueue paced local-file PCM without the network-jitter prebuffer.
+
+        The caller owns exclusive output and keeps its queue bounded. Unlike
+        finish_turn(), this preserves resampler continuity between chunks.
+        """
+        self.enqueue_audio(pcm_data, source_rate)
+        self._playback.release_prebuffer()
 
     def clear_playback(self) -> None:
         self._playback.interrupt()

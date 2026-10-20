@@ -2,7 +2,7 @@
 
 import sys
 
-from providers.nrc.module.nrc import cli
+from .cli import main
 
 if __name__ == "__main__":
-    sys.exit(cli())
+    sys.exit(main())

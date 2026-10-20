@@ -1,5 +1,7 @@
 # NRC Binding Spec (technical control file)
 
+> Historical specification of the removed binding. Current implementation: [provider README](../README.md) and [seven-tool contract](tool-calling-api.md). This document is retained as recon/design history, not the current implementation control file.
+
 This is the single technical control file for the NRC Provider Module. It assembles the recon (B), the canonical CLI contract (D1), the Integrator scope decisions (D2), and the strategy note (D3) into one reference that the module (F) implements against and the skill (G) derives from.
 
 The spec layer is the **controlled jargon boundary**: print vocabulary on the argument side (the mental model), web vocabulary on the source side (the implementation). Web jargon appears freely here, by design — it does not appear in `mental-model/`.

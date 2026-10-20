@@ -495,7 +495,7 @@ def test_success_racing_operator_stop_is_retained_without_task_leaks(monkeypatch
     asyncio.run(run())
 
 
-def test_cli_runtime_convergence_failure_exits_nonzero_without_hardware():
+def test_cli_runtime_convergence_failure_exits_nonzero_without_hardware(tmp_path):
     # Run the actual CLI ownership path; the only replacements are device/SDK
     # boundaries and hardware preflight (the monitor and adapter remain real).
     script = r"""
@@ -566,7 +566,11 @@ m.main()
         text=True,
         capture_output=True,
         timeout=8,
-        env={**os.environ, "PERSONALITY_PATH": str(root / "personality.txt")},
+        env={
+            **os.environ,
+            "PERSONALITY_PATH": str(root / "personality.txt"),
+            "NRC_DATA_DIR": str(tmp_path / "nrc"),
+        },
     )
     assert result.returncode != 0
     assert "15 cumulative seconds" in result.stderr

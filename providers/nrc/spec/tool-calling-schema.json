@@ -1,0 +1,1385 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:jaapje:nrc:tool-calling-design:1",
+  "title": "Proposed NRC voice-tool calls; structural contract, not registered runtime tools",
+  "description": "Validate {tool, arguments}. Action-specific semantic constraints are normative in tool-calling-api.md. No implementation or remote Gemini schema acceptance is implied.",
+  "$defs": {
+    "edition": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "latest",
+                "today",
+                "yesterday",
+                "latest_saturday"
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "exact"
+              ]
+            },
+            "dates": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "date",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+              },
+              "minItems": 1,
+              "maxItems": 8
+            }
+          },
+          "required": [
+            "mode",
+            "dates"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "previous",
+                "next"
+              ]
+            },
+            "anchor_date": {
+              "type": "string",
+              "format": "date",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "before"
+              ]
+            },
+            "date": {
+              "type": "string",
+              "format": "date",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          "required": [
+            "mode",
+            "date"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "range"
+              ]
+            },
+            "from": {
+              "type": "string",
+              "format": "date",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "through": {
+              "type": "string",
+              "format": "date",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          "required": [
+            "mode",
+            "from",
+            "through"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "all_available"
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "filters": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
+            "in": {
+              "type": "string",
+              "enum": [
+                "headlines",
+                "metadata",
+                "full_text"
+              ]
+            }
+          },
+          "required": [
+            "query",
+            "in"
+          ],
+          "additionalProperties": false
+        },
+        "authors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "minItems": 1,
+          "maxItems": 10
+        },
+        "genres": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "minItems": 1,
+          "maxItems": 10
+        },
+        "topics": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "minItems": 1,
+          "maxItems": 10
+        },
+        "rubric": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "nrc_audio": {
+          "type": "string",
+          "enum": [
+            "present",
+            "absent"
+          ]
+        },
+        "listening": {
+          "type": "string",
+          "enum": [
+            "unheard",
+            "partial",
+            "completed"
+          ]
+        },
+        "duration": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "nrc",
+                "gemini"
+              ]
+            },
+            "min_seconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "max_seconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "allow_estimates": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        "offline_ready": {
+          "type": "boolean"
+        },
+        "exclude_article_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^a\\d+$"
+          },
+          "minItems": 1,
+          "maxItems": 100
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "query": {
+      "type": "object",
+      "properties": {
+        "edition": {
+          "$ref": "#/$defs/edition"
+        },
+        "sections": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "minItems": 1,
+          "maxItems": 10
+        },
+        "page": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "print"
+                  ]
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                }
+              },
+              "required": [
+                "kind",
+                "label"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "viewer",
+                    "spread"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "filters": {
+          "$ref": "#/$defs/filters"
+        },
+        "order": {
+          "type": "string",
+          "enum": [
+            "paper",
+            "duration_asc",
+            "duration_desc",
+            "relevance"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "target": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "query": {
+              "$ref": "#/$defs/query"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "article_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^a\\d+$"
+              },
+              "minItems": 1,
+              "maxItems": 20
+            }
+          },
+          "required": [
+            "article_ids"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "selection_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            }
+          },
+          "required": [
+            "selection_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bookmark_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            }
+          },
+          "required": ["bookmark_id"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "list_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "ordinals": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "minItems": 1,
+              "maxItems": 20
+            }
+          },
+          "required": [
+            "list_id",
+            "ordinals"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "context": {
+              "type": "string",
+              "enum": [
+                "browse",
+                "playing",
+                "interruption",
+                "queue",
+                "last_listened"
+              ]
+            }
+          },
+          "required": [
+            "context"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "neighbor": {
+              "type": "object",
+              "properties": {
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "edition",
+                    "section",
+                    "article",
+                    "page",
+                    "spread"
+                  ]
+                },
+                "direction": {
+                  "type": "string",
+                  "enum": [
+                    "previous",
+                    "next"
+                  ]
+                },
+                "anchor": {
+                  "type": "string",
+                  "enum": [
+                    "browse",
+                    "playing"
+                  ]
+                }
+              },
+              "required": [
+                "unit",
+                "direction",
+                "anchor"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "neighbor"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "narration": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": [
+            "nrc",
+            "gemini",
+            "nrc_then_gemini"
+          ]
+        },
+        "model": {
+          "type": "string",
+          "enum": [
+            "gemini-3.8-flash-tts"
+          ]
+        },
+        "voice": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "style": {
+          "type": "string",
+          "enum": [
+            "neutral",
+            "calm",
+            "clear"
+          ]
+        },
+        "text_profile": {
+          "type": "string",
+          "enum": [
+            "editorial",
+            "editorial_without_lead",
+            "editorial_with_captions"
+          ]
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "position": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "start",
+                "saved",
+                "interruption"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "seconds"
+              ]
+            },
+            "seconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "artifact_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            }
+          },
+          "required": [
+            "kind",
+            "seconds",
+            "artifact_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "block"
+              ]
+            },
+            "article_id": {
+              "type": "string",
+              "pattern": "^a\\d+$"
+            },
+            "version_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "block_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            }
+          },
+          "required": [
+            "kind",
+            "article_id",
+            "version_id",
+            "block_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "phrase"
+              ]
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "nrc_browse": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "show",
+            "open",
+            "back"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "editions",
+            "contents",
+            "articles",
+            "pages",
+            "spreads"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "list_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "remember_list_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "exclude_article_ids": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^a\\d+$"},
+          "minItems": 1,
+          "maxItems": 100
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "counts",
+              "exclusions",
+              "lead_designation"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties": {"action": {"enum": ["show"]}}},
+          "then": {"not": {"required": ["remember_list_id"]}}
+        },
+        {
+          "if": {"properties": {"action": {"enum": ["back"]}}},
+          "then": {"propertyNames": {"enum": ["action"]}}
+        },
+        {
+          "if": {"properties": {"action": {"enum": ["open"]}}},
+          "then": {"not": {"anyOf": [
+            {"required": ["list_id"]},
+            {"required": ["cursor"]},
+            {"required": ["exclude_article_ids"]}
+          ]}}
+        },
+        {
+          "if": {"required": ["list_id"]},
+          "then": {"propertyNames": {"enum": ["action", "list_id", "exclude_article_ids"]}}
+        },
+        {
+          "if": {"required": ["cursor"]},
+          "then": {"not": {"required": ["target"]}}
+        }
+      ]
+    },
+    "nrc_inspect": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "metadata",
+              "lead",
+              "body",
+              "headings",
+              "occurrences",
+              "access",
+              "audio",
+              "assets",
+              "evidence"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 9
+        },
+        "locate": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "blocks"
+                  ]
+                },
+                "version_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                },
+                "block_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "minItems": 1,
+                  "maxItems": 30
+                }
+              },
+              "required": [
+                "kind",
+                "version_id",
+                "block_ids"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "phrase"
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                }
+              },
+              "required": [
+                "kind",
+                "text"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "at_position"
+                  ]
+                },
+                "anchor": {
+                  "type": "string",
+                  "enum": [
+                    "playing",
+                    "interruption"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "anchor"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 60000
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "target",
+        "include"
+      ],
+      "additionalProperties": false
+    },
+    "nrc_listen": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "play",
+            "append",
+            "next"
+          ]
+        },
+        "narration": {
+          "$ref": "#/$defs/narration"
+        },
+        "position": {
+          "$ref": "#/$defs/position"
+        },
+        "artifact_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "access": {
+          "type": "string",
+          "enum": [
+            "online_allowed",
+            "local_only"
+          ]
+        },
+        "reuse": {
+          "type": "string",
+          "enum": [
+            "prefer_cached",
+            "require_cached"
+          ]
+        },
+        "skip": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "unavailable"
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 2
+        },
+        "after_article": {
+          "type": "string",
+          "enum": [
+            "continue",
+            "stop"
+          ]
+        },
+        "speed": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 2
+        },
+        "expected_playback_revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "target",
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    "nrc_control": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "enum": [
+            "pause",
+            "resume",
+            "stop",
+            "restart",
+            "seek",
+            "replay",
+            "settings",
+            "timer",
+            "skip",
+            "remove",
+            "clear_queue",
+            "cancel_job"
+          ]
+        },
+        "position": {
+          "$ref": "#/$defs/position"
+        },
+        "relative_seconds": {
+          "type": "number"
+        },
+        "structure": {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "type": "string",
+              "enum": [
+                "paragraph",
+                "heading"
+              ]
+            },
+            "direction": {
+              "type": "string",
+              "enum": [
+                "previous",
+                "next"
+              ]
+            }
+          },
+          "required": [
+            "unit",
+            "direction"
+          ],
+          "additionalProperties": false
+        },
+        "replay_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 300
+        },
+        "speed": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 2
+        },
+        "speed_delta": {
+          "type": "number",
+          "minimum": -1.5,
+          "maximum": 1.5
+        },
+        "volume": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "volume_delta": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "after_article": {
+          "type": "string",
+          "enum": [
+            "continue",
+            "stop"
+          ]
+        },
+        "skip": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["completed", "unavailable"]
+          },
+          "minItems": 0,
+          "maxItems": 2
+        },
+        "timer": {
+          "type": "object",
+          "properties": {
+            "seconds": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 86400
+            },
+            "effect": {
+              "type": "string",
+              "enum": [
+                "stop",
+                "notify"
+              ]
+            }
+          },
+          "required": [
+            "seconds",
+            "effect"
+          ],
+          "additionalProperties": false
+        },
+        "clear_timer": {
+          "type": "boolean"
+        },
+        "queue_item_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "minItems": 1,
+          "maxItems": 100
+        },
+        "job_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "expected_playback_revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "nrc_library": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "prepare",
+            "refresh",
+            "estimate",
+            "delete",
+            "compare_excerpt",
+            "check_fidelity"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "audio",
+            "pdf"
+          ]
+        },
+        "narration": {
+          "$ref": "#/$defs/narration"
+        },
+        "extent": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "whole"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "version_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                },
+                "block_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "minItems": 1,
+                  "maxItems": 10
+                }
+              },
+              "required": [
+                "version_id",
+                "block_ids"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "access": {
+          "type": "string",
+          "enum": [
+            "online_allowed",
+            "local_only"
+          ]
+        },
+        "artifact_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "minItems": 1,
+          "maxItems": 100
+        },
+        "confirmation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "nrc_history": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "show",
+            "mark",
+            "bookmark",
+            "forget"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "unheard",
+            "completed"
+          ]
+        },
+        "confirmation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties": {"action": {"enum": ["mark"]}}},
+          "then": {
+            "required": ["target", "state"],
+            "propertyNames": {"enum": ["action", "target", "state"]}
+          }
+        },
+        {
+          "if": {"properties": {"action": {"enum": ["bookmark"]}}},
+          "then": {
+            "required": ["target"],
+            "propertyNames": {"enum": ["action", "target"]}
+          }
+        },
+        {
+          "if": {"properties": {"action": {"enum": ["forget"]}}},
+          "then": {
+            "required": ["target"],
+            "propertyNames": {"enum": ["action", "target", "confirmation_id"]}
+          }
+        },
+        {
+          "if": {"properties": {"action": {"enum": ["show"]}}},
+          "then": {"propertyNames": {"enum": ["action", "target", "limit", "cursor"]}}
+        }
+      ]
+    },
+    "nrc_status": {
+      "type": "object",
+      "properties": {
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "browse",
+              "playback",
+              "queue",
+              "jobs",
+              "assets",
+              "history",
+              "capabilities",
+              "access"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "job_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "properties": {
+    "tool": {
+      "type": "string",
+      "enum": [
+        "nrc_browse",
+        "nrc_inspect",
+        "nrc_listen",
+        "nrc_control",
+        "nrc_library",
+        "nrc_history",
+        "nrc_status"
+      ]
+    },
+    "arguments": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "tool",
+    "arguments"
+  ],
+  "additionalProperties": false,
+  "anyOf": [
+    {
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "nrc_browse"
+          ]
+        },
+        "arguments": {
+          "$ref": "#/$defs/nrc_browse"
+        }
+      }
+    },
+    {
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "nrc_inspect"
+          ]
+        },
+        "arguments": {
+          "$ref": "#/$defs/nrc_inspect"
+        }
+      }
+    },
+    {
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "nrc_listen"
+          ]
+        },
+        "arguments": {
+          "$ref": "#/$defs/nrc_listen"
+        }
+      }
+    },
+    {
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "nrc_control"
+          ]
+        },
+        "arguments": {
+          "$ref": "#/$defs/nrc_control"
+        }
+      }
+    },
+    {
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "nrc_library"
+          ]
+        },
+        "arguments": {
+          "$ref": "#/$defs/nrc_library"
+        }
+      }
+    },
+    {
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "nrc_history"
+          ]
+        },
+        "arguments": {
+          "$ref": "#/$defs/nrc_history"
+        }
+      }
+    },
+    {
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "nrc_status"
+          ]
+        },
+        "arguments": {
+          "$ref": "#/$defs/nrc_status"
+        }
+      }
+    }
+  ]
+}

@@ -9,19 +9,19 @@ Jaapje is a custom hardware device — a Pi in a lasercut plywood enclosure with
 This repo is early-stage. What exists today:
 
 - A working voice loop: wake-word detection (standalone, see below) and a live, bidirectional Gemini conversation with tool-calling, built and testable on a regular dev machine (Mac/Linux), no Pi required.
-- Three tools: `get_news` (NOS/NRC/Trouw RSS headlines), `get_time`, and `get_weather` (currently a stub — always replies that weather isn't available yet).
+- Ten tools: the seven NRC edition-reading tools plus `get_news` (NOS/NRC/Trouw RSS headlines), `get_time`, and `get_weather` (currently a stub — always replies that weather isn't available yet).
 - A custom-trained Dutch wake word model ("Jaapje"), benchmarked on real Pi 4 hardware. See [`docs/spike-7-findings.md`](docs/spike-7-findings.md).
-- A standalone NRC Provider Binding for authenticated edition discovery, article listing/searching, and audio playback. It is documented and tested, but is not yet wired into the voice agent's tool registry.
+- An integrated NRC edition reader, rebuilt from scratch: authenticated dated editions/articles, validated local MP3/PDF downloads, explicit Gemini 3.8 TTS narration, interruptible HAL playback, queues, bookmarks and local history. See the [provider interface, setup and verification](providers/nrc/README.md).
 - Structured runtime health, opt-in private JSONL transcripts, and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
 
-Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, persistent agent memory, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
+Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), phone calls, radio, persistent agent memory, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
 
 ## Tech stack
 
 - **Python 3.14**, single-process production runtime — no TypeScript, no Bun, no separate services. Vendored examples may contain other languages.
 - [`google-genai`](https://pypi.org/project/google-genai/) 2.x for the Gemini Live API (`gemini-3.8-live` by default), bidirectional audio + tool calling over one WebSocket session.
 - `pyaudio` for audio I/O, `livekit-wakeword` (ONNX, conv-attention) for local wake word detection.
-- `httpx` for RSS/news and `curl-cffi` plus `selectolax` for the standalone NRC binding.
+- `httpx` for RSS/Gemini narration, `curl-cffi` plus `selectolax` for authenticated NRC sources, and `jsonschema` for the canonical NRC tool contract. Local article media needs `ffmpeg`/`ffprobe`; PDF validation needs Poppler's `pdfinfo`.
 - `uv` for dependency management, `ruff` for lint/format, `pyright` (strict mode) for type checking, [Task](https://taskfile.dev) as the command runner.
 - Target deployment: Raspberry Pi 4, remote-managed over Tailscale.
 
@@ -90,10 +90,10 @@ uv run python -m jaapje.test_wake_word record-noise --category tv
 uv run python -m jaapje.test_wake_word_cached              # parity + latency tests for the cached detector
 ```
 
-The standalone NRC binding has its own CLI. It accepts optional credentials
-only through exported `NRC_USERNAME` and `NRC_PASSWORD` environment variables;
-they are not needed by the voice agent. Never commit credentials or
-browser-authentication state. See [`providers/nrc/README.md`](providers/nrc/README.md).
+The NRC reader uses `NRC_USERNAME`/`NRC_PASSWORD` and the existing Gemini key for
+explicit alternative narration. Set `NRC_DATA_DIR` to private SSD storage in
+production. Its JSON/JSONL CLI and seven registered voice tools share one provider.
+Never commit credentials or authentication state. See [`providers/nrc/README.md`](providers/nrc/README.md).
 
 ## Project structure
 
@@ -106,7 +106,7 @@ src/jaapje/
 ├── __main__.py               # Entry point (CLI args, .env, signal handling)
 └── test_*.py                 # Smoke tests / benchmark harnesses (run directly, see above)
 
-providers/nrc/                 # Standalone NRC Provider Binding and pytest tests
+providers/nrc/                 # NRC source/media/player/state modules, seven voice tools, CLI and tests
 wakeword-training/            # Trained ONNX wake word model + pinned mel front-end + eval artifacts
 configs/                      # livekit-wakeword training configs
 scripts/                       # Pi setup, wake word profiling, mel-pinning utility

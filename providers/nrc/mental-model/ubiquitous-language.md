@@ -18,15 +18,15 @@ A Title plus a date uniquely identify an Edition.
 
 An **Edition** is a single dated issue of a Title. Its identity is the pair *(Title, edition date)*. An Edition is the unit the End User thinks of as "today's paper" or "the paper of 22 June 2026."
 
-The edition date is the date printed on the masthead, **not** the moment an article was filed. Articles published during the day land in the *next morning's* Edition (see `rules.md`, Edition rollover).
+The edition date is the date printed on the masthead, **not** the moment an article was filed. An Edition may contain Articles published on different dates, including its own date; publication time does not prove edition membership.
 
 An Edition is divided into an ordered sequence of **Sections** (katernen).
 
-*Evidence: `recon/edition-structure.md` §"Edition concept", §"Edition rollover".*
+*Evidence: `recon/edition-reading-2026-10.md`, dated-edition membership recheck; earlier `recon/edition-structure.md`.*
 
 ## Section (Katern)
 
-A **Section** — in Dutch, **katern** — is a named division of an Edition. The print katernen are the authoritative taxonomy for the mental model:
+A **Section** — in Dutch, **katern** — is a named division of an Edition. Names and ordering belong to that Edition, not a universal fixed list. Examples include the following; Weekend, Opinie & Debat and historical supplements may also occur:
 
 | Katern | Meaning |
 |---|---|
@@ -48,11 +48,19 @@ A Section has a name, a position in the Edition's ordering, and holds an ordered
 
 ## Article
 
-An **Article** is a single piece of journalism. It belongs to exactly one Section (named in its `articleSection` tag) and carries a stable numeric **Article identifier** (the `a<digits>` suffix) that survives corrections and headline changes. The human-readable headline and its derived address are display-only and may drift.
+An **Article** is a single piece of journalism with a stable **Article identifier** (`a` followed by digits) that survives corrections and headline changes. An Article can occur in several Sections or on several paginas, and in more than one Edition. Its subject category is not its placement in the printed paper.
 
-An Article has: a **Headline**, a **Lead** (the standfirst/lead paragraph), a **Body** (the full running text), a **Byline** (one or more **Auteurs**), a **kicker** (optional topic tag above the Headline), a **section** assignment, and timestamps (created, published, modified).
+An Article can have a **Headline**, a **Lead** (the standfirst/lead paragraph), a **Body** (the full running text), a **Byline** (one or more **Auteurs**), a **kicker** (optional topic tag above the Headline), subject categories and publication/revision dates. Unknown details stay unknown. The dated paper's Headline may differ from a subsequently revised Headline.
 
 *Evidence: `recon/edition-structure.md` §"Article identity", §"Byline / author"; `recon/content-delivery.md` §"Article metadata: JSON-LD".*
+
+## Article occurrence
+
+An **Article occurrence** is one Article's placement in a particular Edition, Section and print pagina. An Article can have multiple occurrences without becoming several Articles. A front-page announcement and its continuation can refer to the same complete Article.
+
+## Selection and choice list
+
+A **Selection** is an ordered set of distinct Articles chosen from a stated newspaper scope. A **Choice list** is a bounded group of choices presented from that Selection; “the third one” refers to that particular list, not to a later list or the whole Edition.
 
 ## Article identifier
 
@@ -76,7 +84,7 @@ A **kicker** is a short topic label set above the Headline (e.g. "Oekraïne", "V
 
 ## Body
 
-The **Body** is the full running text of an Article, made up of ordered paragraphs. The Body is what Gemini reads aloud when no pre-recorded audio exists. It is subscriber-gated: only a logged-in subscriber receives the full Body; a logged-out reader receives the Lead alone.
+The **Body** is the complete editorial text of an Article: ordered paragraphs, headings and list items. Captions are distinct from running text; promotions and references to other Articles are not part of this Body. Access may be complete, partial or unavailable. A current reading of an old Edition can retrieve a revised Body; it is not automatically the originally printed wording. Gemini narration is an explicitly chosen reading of authorized text, not an automatic consequence of missing NRC audio.
 
 *Evidence: `recon/content-delivery.md` §"Full body available authenticated", §"Paywall truncation behaviour".*
 
@@ -96,9 +104,9 @@ The website homepage is **not** the Voorpagina: the homepage is a continuous-new
 
 ## Lead story
 
-A **Lead story** is an Article the editor chose for the Voorpagina. The Edition data carries these as the curated lead picks (`paperheadlines`). There may be several Lead stories on a given day.
+A **Lead story** is an Article given editorial prominence on the Voorpagina or within a Section. Being listed first does not by itself establish that designation. If the evidence does not identify the editor's opening Article, that distinction remains unknown.
 
-*Evidence: `recon/api.md` §1 "Edition detail" — `paperheadlines[]`.*
+*Evidence: `recon/edition-reading-2026-10.md`, prominence and ordering limitations.*
 
 ## Correctie
 
@@ -108,11 +116,11 @@ A **Correctie** is a post-publication revision to an Article — a factual fix, 
 
 ## Luister-versie (spoken edition)
 
-The **Luister-versie** is a pre-recorded spoken-word rendering of an Article — a professionally narrated audio file NRC generates for most text-bearing Articles. When a Luister-versie exists, Jaapje can play it directly instead of synthesising the Body through Gemini TTS: lower latency, professional narration, and no text-to-speech artefacts. The Luister-versie is public (not subscriber-gated), even though the written Body is.
+The **Luister-versie** is NRC's spoken rendering of an Article, which may use synthesized speech. Its existence, duration and wording must be checked for the particular Article. A downloadable recording does not establish unrestricted rights, human narration, perfect recitation or equivalence to the originally printed wording.
 
-Not every Article has a Luister-versie: illustrations and cartoons have no text to narrate. When none exists, the fallback is the Body read via Gemini TTS.
+Not every Article has a Luister-versie or readable Body. Explicitly selected Gemini narration is an alternative only when authorized text exists; a cartoon or unavailable Body is not a narration fallback.
 
-*Evidence: `recon/content-delivery.md` §"Pre-recorded TTS audio" — public MP3, seekable, 92% coverage across 12 surveyed Articles.*
+*Evidence: `recon/edition-reading-2026-10.md` and `recon/gemini-tts-2026-10.md`; the earlier small audio sample is not a universal coverage guarantee.*
 
 ## Commerciële Uiting
 
@@ -126,9 +134,9 @@ The **Achterpagina** is the back of the Edition — features, commentary, and cu
 
 ## Vandaag vs. Archief
 
-**Vandaag** ("today") is the most recent published Edition. The **Archief** is every prior Edition, reaching back to 1970. An operation may target either; the distinction matters because "today's articles" (filed today, possibly not yet printed) is a different concept from "today's Edition" (the issue dated today, containing yesterday's filings).
+**Vandaag** means the exact local calendar date; **nieuwste krant** means the most recent available Edition. These are not interchangeable on a non-publication day. The **Archief** contains historical Editions, but a selectable year does not prove complete readable coverage. Article publication dates remain distinct from Edition dates.
 
-*Evidence: `recon/edition-structure.md` §"Edition rollover", §"Archive depth".*
+*Evidence: `recon/edition-reading-2026-10.md`, archive/date selection and coverage limits.*
 
 ---
 

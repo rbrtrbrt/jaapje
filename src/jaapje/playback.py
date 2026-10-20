@@ -159,6 +159,11 @@ class InterruptiblePCMBuffer:
                 queued_bytes=self._queued,
             )
 
+    def release_prebuffer(self) -> None:
+        """Release a bounded local-file chunk without closing its producer turn."""
+        with self._lock:
+            self._prebuffering = False
+
     def finish_turn(self) -> None:
         """Close the producer turn and release any completed short audio."""
         with self._lock:

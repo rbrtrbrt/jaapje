@@ -12,6 +12,11 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google.genai import types
 
+from providers.nrc.module.media import Media
+from providers.nrc.module.player import Player
+from providers.nrc.module.service import NRCProvider
+from providers.nrc.module.source import Source
+
 from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
 from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
@@ -229,6 +234,9 @@ async def _run(args: argparse.Namespace) -> None:
     hal: AudioHAL | None = None
     writer: TranscriptWriter | None = None
     agent: JaapjeAgent | None = None
+    nrc: NRCProvider | None = None
+    source: Source | None = None
+    media: Media | None = None
     health_task: asyncio.Task[None] | None = None
     primary: BaseException | None = None
     cleanup = Cleanup()
@@ -258,7 +266,9 @@ async def _run(args: argparse.Namespace) -> None:
         personality = Path(os.getenv("PERSONALITY_PATH", str(PERSONALITY_PATH))).read_text(
             encoding="utf-8"
         )
-        logger.info("[Jaapje] Gemini model: %s; google-genai: %s", args.model, version("google-genai"))
+        logger.info(
+            "[Jaapje] Gemini model: %s; google-genai: %s", args.model, version("google-genai")
+        )
         hardware_config = HardwareConfig(xvf_host_path=resolve_xvf_host_path(args.xvf_host_path))
         try:
             preflight = preflight_hardware(hardware_config)
@@ -300,9 +310,19 @@ async def _run(args: argparse.Namespace) -> None:
             if gate is not None
             else "disabled",
         )
+        nrc_root = Path(
+            os.getenv("NRC_DATA_DIR", str(Path.home() / ".local/share/jaapje/nrc"))
+        ).expanduser()
+        source = Source(
+            nrc_root,
+            username=os.getenv("NRC_USERNAME"),
+            password=os.getenv("NRC_PASSWORD"),
+        )
+        media = Media(nrc_root, source, api_key=api_key)
+        nrc = NRCProvider(source, media, Player(hal), nrc_root)
         agent = JaapjeAgent(
             hal=hal,
-            registry=create_registry(),
+            registry=create_registry(nrc),
             api_key=api_key,
             personality_prompt=personality,
             model=args.model,
@@ -341,9 +361,17 @@ async def _run(args: argparse.Namespace) -> None:
         logger.error("[Jaapje] Runtime gestopt (%s)", type(exc).__name__)
     finally:
         if agent is not None:
-            await cleanup.run("agent shutdown", agent.shutdown(), timeout=7.0)
-        elif hal is not None:
-            await cleanup.run("startup audio cleanup", blocking(hal.shutdown))
+            await cleanup.run("agent shutdown", agent.shutdown(), timeout=12.0)
+        else:
+            if nrc is not None:
+                await cleanup.run("startup NRC cleanup", nrc.close())
+            else:
+                if media is not None:
+                    await cleanup.run("startup media cleanup", media.close())
+                if source is not None:
+                    await cleanup.run("startup source cleanup", source.close())
+            if hal is not None:
+                await cleanup.run("startup audio cleanup", blocking(hal.shutdown))
         if health_task is not None:
             await cleanup.tasks((health_task,))
         if writer is not None and not await writer.close():

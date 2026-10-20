@@ -1,5 +1,7 @@
 # B1 — Access & Auth Recon
 
+> Historical June evidence. See the [authenticated October follow-up](edition-reading-2026-10.md#login-and-state-persistence): credentials in the main checkout's `.env` worked through the normal browser login and saved-state restoration. The current Python helper's independent direct-credential login failed with those valid credentials; do not infer that its form POST is correct from this older browser recon.
+
 **Provider**: NRC.nl
 **Date**: 2026-06-22
 **Recon session**: `AGENT_BROWSER_SESSION=nrc-recon` (state saved to `auth-state.json`, gitignored)
