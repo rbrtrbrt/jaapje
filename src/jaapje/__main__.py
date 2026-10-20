@@ -12,6 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google.genai import types
 
+from .admin import DEFAULT_INTERFACE, DEFAULT_PORT, AdminPanel
 from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
 from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
@@ -177,6 +178,25 @@ async def main_async() -> None:
         help="mount point (the SSD) that must hold --diagnostic-log-dir; if it is not "
         "mounted, nothing is logged (no SD-card fallback)",
     )
+    admin = parser.add_mutually_exclusive_group()
+    admin.add_argument(
+        "--admin-interface",
+        default=os.getenv("JAAPJE_ADMIN_INTERFACE", DEFAULT_INTERFACE),
+        help="network interface whose IPv4 address the admin panel binds (then "
+        f"JAAPJE_ADMIN_INTERFACE in .env; default: {DEFAULT_INTERFACE}); if it is absent "
+        "the panel does not start (never another address)",
+    )
+    admin.add_argument(
+        "--no-admin-panel",
+        action="store_true",
+        help="do not serve the admin panel",
+    )
+    parser.add_argument(
+        "--admin-port",
+        type=int,
+        default=int(os.getenv("JAAPJE_ADMIN_PORT", str(DEFAULT_PORT))),
+        help=f"admin panel TCP port (then JAAPJE_ADMIN_PORT in .env; default: {DEFAULT_PORT})",
+    )
     args = parser.parse_args()
 
     try:
@@ -275,6 +295,7 @@ async def _run(args: argparse.Namespace) -> None:
     writer: TranscriptWriter | None = None
     memory: MemoryWorker | None = None
     agent: JaapjeAgent | None = None
+    panel: AdminPanel | None = None
     health_task: asyncio.Task[None] | None = None
     primary: BaseException | None = None
     cleanup = Cleanup()
@@ -386,6 +407,11 @@ async def _run(args: argparse.Namespace) -> None:
             "Spreek na de stijgende toon; een dalende toon betekent dat de microfoon dicht is. "
             "Ctrl+C om te stoppen."
         )
+        if args.no_admin_panel:
+            health.admin_panel("disabled")
+        else:
+            panel = AdminPanel(health, agent.health_snapshot, memory, loop=loop)
+            panel.start(args.admin_interface, args.admin_port)
         health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
         await _run_monitored_session(agent, preflight.convergence)
     except asyncio.CancelledError:
@@ -400,6 +426,9 @@ async def _run(args: argparse.Namespace) -> None:
             await cleanup.run("agent shutdown", agent.shutdown(), timeout=7.0)
         elif hal is not None:
             await cleanup.run("startup audio cleanup", blocking(hal.shutdown))
+        # Before memory: an in-flight panel page may still be reading storage.
+        if panel is not None:
+            await cleanup.run("admin panel", panel.close(), timeout=6.0)
         if health_task is not None:
             await cleanup.tasks((health_task,))
         if memory is not None:

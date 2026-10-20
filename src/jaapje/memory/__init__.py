@@ -9,6 +9,7 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 ``provenance.CallContext`` and return a structured ``MemoryResult``.
 """
 
+from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
 from ._people import SetPersonFact
 from ._preferences import PERSONALITY_MODES, PREFERENCE_KEYS, SetPreference
 from ._results import JsonScalar, MemoryContext, MemoryResult, MemoryStatus
@@ -18,6 +19,9 @@ from ._worker import MemoryWorker
 __all__ = [
     "PERSONALITY_MODES",
     "PREFERENCE_KEYS",
+    "ROOT_FILES",
+    "AdminDomain",
+    "AdminRecord",
     "JsonScalar",
     "MemoryCommand",
     "MemoryContext",
@@ -25,6 +29,7 @@ __all__ = [
     "MemoryStatus",
     "MemoryStore",
     "MemoryWorker",
+    "RawRecord",
     "SetPersonFact",
     "SetPreference",
 ]

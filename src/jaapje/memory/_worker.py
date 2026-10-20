@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from ..provenance import CallContext
+from ._admin import AdminDomain, RawRecord
 from ._context import UNAVAILABLE_INSTRUCTION
 from ._results import (
     MemoryContext,
@@ -198,6 +199,26 @@ class MemoryWorker:
             with self._condition:
                 self._failures.pop("lookup", None)
         return result
+
+    async def admin_overview(self) -> tuple[AdminDomain, ...] | None:
+        """The admin panel's listing of every domain, or None when storage
+        cannot be read. Administrator reads are not a voice health channel:
+        the panel shows their failures itself."""
+        try:
+            return await self._submit(lambda store: store.admin_overview(), mutation=False)
+        except Exception as exc:
+            logger.warning("[Geheugen] Beheeroverzicht mislukt (%s)", type(exc).__name__)
+            return None
+
+    async def read_raw(self, path: str) -> RawRecord:
+        """The admin panel's unfiltered read of one record (see ``MemoryStore.read_raw``)."""
+        try:
+            return await self._submit(lambda store: store.read_raw(path), mutation=False)
+        except _RejectedError as exc:
+            return RawRecord("unreadable", path, category=exc.category)
+        except Exception as exc:
+            logger.warning("[Geheugen] Beheerlezen mislukt (%s)", type(exc).__name__)
+            return RawRecord("unreadable", path, category="lookup_unavailable")
 
     def instruction_provider(self, base: str) -> Callable[[], Awaitable[str]]:
         """A per-connection ``SystemInstructionProvider``: base personality plus

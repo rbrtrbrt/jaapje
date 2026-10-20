@@ -15,8 +15,9 @@ This repo is early-stage. What exists today:
 - Structured runtime health, opt-in private JSONL transcripts, and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
 - Preferences that survive restarts (#43): "Trouw wil ik altijd op 80% snelheid" or "praat wat korter" is stored as hand-editable Markdown by `setPreference`/`setPersonality` and seeded into every new Gemini connection. Unpinned memory is listed in a filename index and read on demand with `readMemory` (#44). See "Memory" below.
 - People (#45): "het nummer van Wim is 06 12345678" is stored by `setPersonFact` in one hand-editable file per person, found by full name, nickname or relationship; ambiguous names are asked about, never guessed.
+- A read-only admin panel (#54) over Tailscale: Dashboard (runtime health) and a Memory browser. See "Admin panel" below.
 
-Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, the rest of agent memory (person renames, notes, book/newspaper progress, habits — issue #31), applying a stored playback speed, the admin panel, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
+Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, the rest of agent memory (person renames, notes, book/newspaper progress, habits — issue #31), applying a stored playback speed, the other admin panel screens and memory editing, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
 
 ## Tech stack
 
@@ -76,6 +77,10 @@ People live in `memory/people/`, one file per person named `[_]Full name[_Alias�
 
 Every application write holds `memory/.lock` (`flock`). Take it while editing so a voice change cannot interleave, e.g. `flock memory/.lock nano memory/preferences/_defaults.md`; voice writes then report that the memory is busy. An editor that ignores the lock is detected only if it saves before a write's final revision check.
 
+### Admin panel
+
+Jaapje serves a read-only admin panel on its Tailscale address, `http://<pi-tailscale-ip>:8080/`: a Dashboard with live runtime health and a Memory browser showing every memory file unfiltered. There is no password (PRD R7): it binds only to `--admin-interface` (`JAAPJE_ADMIN_INTERFACE`, default `tailscale0`) on `--admin-port` (`JAAPJE_ADMIN_PORT`, default `8080`) and does not start if that interface is down; voice keeps working. `--no-admin-panel` turns it off. Never expose the port with `tailscale funnel`. See [admin panel](docs/admin-panel.md).
+
 ### Raspberry Pi setup
 
 `scripts/setup-pi.sh` is an idempotent setup script for the actual device: it targets `/dev/sda`, may format it, writes an `/etc/fstab` entry, flashes ReSpeaker XVF3800 firmware if needed, installs system packages, and runs `uv sync`. Verify the device and back up anything on it first.
@@ -117,6 +122,7 @@ src/jaapje/
 ├── audio.py                # AudioHAL: PyAudio wrapper, mono/stereo + resampling helpers
 ├── wake_word.py             # WakeWordDetector implementations (stub, LiveKit, cached LiveKit)
 ├── tools.py                 # ToolRegistry + tool declarations/handlers
+├── admin/                   # Admin panel: Dashboard + read-only Memory browser (stdlib HTTP thread)
 ├── memory/                  # Markdown memory: store, storage worker, atomic writer
 ├── __main__.py               # Entry point (CLI args, .env, signal handling)
 └── test_*.py                 # Smoke tests / benchmark harnesses (run directly, see above)
@@ -138,4 +144,5 @@ personality.txt                # Dutch system prompt loaded at startup
 - **Spike findings**: `docs/spike-*.md` — dated investigation write-ups behind specific decisions (e.g. the wake word engine evaluation in `docs/spike-7-findings.md`).
 - **NRC Provider Binding**: [`providers/nrc/README.md`](providers/nrc/README.md) — its scope, operational model, and CLI.
 - **Runtime operations**: [`docs/issue-34-runtime-operations.md`](docs/issue-34-runtime-operations.md) — transcript privacy/storage, health semantics, resource ownership, and real-device evidence.
+- **Admin panel**: [`docs/admin-panel.md`](docs/admin-panel.md) — Tailscale access, bind configuration, the R7 boundary and device verification; [ADR-0003](docs/adr/0003-admin-panel-stdlib-thread.md) for the threading model.
 - **Issue tracker**: all PRD, spikes, user stories, tasks and bugs live as GitHub issues (`gh issue list`).

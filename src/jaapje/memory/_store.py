@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..provenance import CallContext
+from ._admin import AdminDomain, RawRecord, overview, read_raw
 from ._context import build_context
 from ._habits import NAMESPACE as HABITS
 from ._index import (
@@ -109,6 +110,21 @@ class MemoryStore:
                         return read_unavailable()
         except StorageError:
             return read_unavailable()
+
+    def admin_overview(self) -> tuple[AdminDomain, ...]:
+        """Administrator listing of every domain and the root files (#54);
+        raises ``StorageError`` when the root cannot be opened safely."""
+        with root_directory(self.root, create=False) as root_fd:
+            return overview(root_fd, NAMESPACES)
+
+    def read_raw(self, path: str) -> RawRecord:
+        """Administrator view: one record's unfiltered text via ``_admin.read_raw``
+        (``_index.lookup`` plus the root-file allowlist). Takes no writer lock."""
+        try:
+            with root_directory(self.root, create=False) as root_fd:
+                return read_raw(root_fd, NAMESPACES, path)
+        except StorageError as exc:
+            return RawRecord("unreadable", path, category=exc.category)
 
     def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
         """Validate the complete request, then publish at most one atomic write.
