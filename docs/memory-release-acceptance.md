@@ -24,7 +24,7 @@ Dutch ASR quality or semantic extraction quality.
    Add `--memory-root`/`--memory-state-dir` for a disposable root. Check the startup
    log for the admin panel line `[Beheer] Paneel op http://100.x.y.z:8080/ (tailscale0)`.
 3. Observe with: the memory files (or the panel's **Geheugen**/**Voorkeuren** pages),
-   the `[Health]` lines (`memory`, `transcripts`, `habit_analysis`), and the
+   the `[Health]` lines (`memory`, `transcript`, `habit_analysis`), and the
    diagnostic log's `tool_call`/`tool_result` records
    (`jq 'select(.event=="tool_call" or .event=="tool_result")'`
    over `/mnt/ssd/jaapje/logs/diagnostic-*.jsonl`).
@@ -77,8 +77,9 @@ a live session can measure (see L2).
 
 ### S2 — Storage failures, caregiver edits, interrupted renames
 
-- **Automated:** `tests/test_memory.py` (`test_failure_before_replacement_reports_nothing_changed`,
-  `test_failure_after_replacement_reports_uncertain_outcome` with `EIO`/`ENOSPC`,
+- **Automated:** `tests/test_memory.py` (`test_failure_before_replacement_reports_nothing_changed`
+  with injected `EIO`/`ENOSPC`, `test_failure_after_replacement_reports_uncertain_outcome`
+  with `EIO` on the directory fsync,
   `test_cooperative_advisory_lock_blocks_writes`,
   `test_worker_timeouts_report_truthfully_and_bar_mutations_until_settled`,
   `test_symlinked_records_are_refused`);
@@ -90,19 +91,24 @@ a live session can measure (see L2).
   `test_a_caregiver_edit_during_extraction_invalidates_the_plan`);
   `tests/test_admin_editor.py` (stale-revision and deadline tests).
 - **Not covered by a dedicated test:** a read-only, missing or truly full memory root on
-  the device filesystem (`ENOSPC`/`EIO` are injected in tests; `EACCES`/`EPERM`/`EROFS`
-  map to `storage_denied` in `_storage`).
+  the device filesystem (`ENOSPC`/`EIO` are injected in tests). Health never shows the
+  storage category (`storage_denied` etc.); it reports `failures.initialize: unavailable`
+  and `failures.write: write_unavailable`, while the tool result's Dutch message states
+  the cause.
 - **Remaining (device; steps 1 and 3 need a spoken request):**
   1. Start once on a disposable root so the skeleton exists, stop, `chmod -R a-w` that
-     root, start again and ask Jaapje to store a preference → Jaapje says it could not
-     store it, nothing changes on disk, health shows a memory `write` failure
-     (`storage_denied`), and voice keeps working. Restore permissions; the next
-     successful voice write clears that failure.
+     root and start again → startup cannot open `memory/.lock`, so health shows
+     `memory` degraded with `failures.initialize: unavailable`; voice keeps working. Ask
+     Jaapje to store a preference → it says it could not store it and why, nothing changes
+     on disk, and health adds `failures.write: write_unavailable`. Restore permissions
+     and restart → health is `ready` again (a successful write alone does not clear the
+     startup failure).
   2. Delete the disposable root and start → the skeleton is recreated (missing parent
      directories too; empty domains, starter registry, no fictional records). Then point
      `--memory-root` below a directory the runtime account cannot write (e.g. a
-     root-owned `/opt/jaapje-test/`) → health reports a memory `initialize` failure
-     (`storage_denied`) and voice still works; a voice write is refused truthfully.
+     root-owned `/opt/jaapje-test/`) → health shows `failures.initialize: unavailable`
+     and voice still works; a voice write is refused truthfully
+     (`failures.write: write_unavailable`).
   3. While Jaapje runs, `flock memory/.lock sleep 30` and ask it to store a preference →
      Jaapje says the memory is busy; nothing is written.
 
@@ -136,6 +142,12 @@ a live session can measure (see L2).
   excluded. Later runs with the final #32 mission ended in Gemini `ServerError`, so the
   final mission's behaviour is **not observed**. Details: [runtime operations
   §#52](issue-34-runtime-operations.md#issue-52-habit-extraction-inspection).
+- **#57 rerun (2026-10-20 20:42 CEST, `gemini-3.8-flash`, current `habit-mission.txt`,
+  temporary copy of the synthetic fixture, `--since 2026-10-01 --until 2026-10-20`):**
+  the log read was clean (21 completed user turns, 3 source dates, no skipped lines, gaps
+  or damaged turns), then extraction failed with `extraction_error:ServerError` after
+  about two minutes. No retry; the copied inputs stayed byte-identical. The current
+  mission's semantic behaviour therefore remains **not observed**.
 - **Remaining (network, no speech):** rerun `task test-habit-analysis` with the current
   mission once the provider responds; list every missed paraphrase, new-key duplicate and
   cross-topic contradiction on #57. Semantic protection stays best-effort; report misses,
