@@ -3,8 +3,9 @@
 Call only from the storage worker: it performs blocking filesystem I/O and
 relies on that single thread to serialize application writers. A new domain
 adds a command to ``MemoryCommand``, a ``case`` in ``apply`` (validate, then
-write under ``_locked``), its ``Namespace`` in ``NAMESPACES`` and its
-sections in ``_context``.
+write under ``_locked`` with its domain), its ``Namespace`` in ``NAMESPACES``
+and its sections in ``_context``. Every locked write first recovers an
+interrupted rename (``_renames``).
 """
 
 from collections.abc import Callable
@@ -50,6 +51,15 @@ from ._people import NAMESPACE as PEOPLE
 from ._people import SetPersonFact, validate_person_fact, write_person_fact
 from ._preferences import NAMESPACE as PREFERENCES
 from ._preferences import SetPreference, validate_preference, write_preference
+from ._renames import (
+    RenameInterruptedError,
+    RenameJournal,
+    Unresolved,
+    journal_conflicts,
+    recover,
+    rename_blocked,
+    set_pinned,
+)
 from ._results import (
     MemoryContext,
     MemoryResult,
@@ -95,7 +105,8 @@ class MemoryStore:
         self.state_dir = state_path(root, state_dir)
 
     def initialize(self, now: datetime) -> MemoryResult:
-        """Create the skeleton (see ``_layout.create_skeleton``).
+        """Recover an interrupted rename, then create the skeleton (see
+        ``_layout.create_skeleton``).
 
         ``choices`` of a ``conflict`` lists topics present as both pin
         variants. ``now`` is part of the #31 §2 interface; the skeleton itself
@@ -107,10 +118,14 @@ class MemoryStore:
     def session_context(self, now: datetime) -> MemoryContext:
         """Deterministic memory section for one connection, from a fresh scan;
         raises ``StorageError`` when storage cannot be read safely. Conflicts
-        include operational state that blocks writes (e.g. corrupt note state)."""
+        include operational state that blocks writes (corrupt note state, a
+        pending rename)."""
         with root_directory(self.root, create=False) as root_fd:
             context = build_context(root_fd, scan(root_fd, NAMESPACES), now)
-        state = note_state_conflicts(self.state_dir)
+            renames = (
+                frozenset[str]() if root_fd is None else journal_conflicts(self._journal(root_fd))
+            )
+        state = note_state_conflicts(self.state_dir) | renames
         return replace(context, conflicts=context.conflicts | state) if state else context
 
     def read(self, indexed_path: str) -> MemoryResult:
@@ -179,8 +194,9 @@ class MemoryStore:
             reports.append(publish_plan(root_fd, self.state_dir, plan))
             return MemoryResult(status="ok", message="")
 
-        # Without a report, ``_locked`` failed before the plan ran.
-        failure = self._locked(publish)
+        # Without a report, ``_locked`` failed (or a pending rename blocked
+        # habits/) before the plan ran.
+        failure = self._locked(publish, domain="habits")
         return reports[0] if reports else HabitPublication("failed", reason=failure.status)
 
     def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
@@ -195,42 +211,80 @@ class MemoryStore:
                 request = validate_preference(command)
                 if isinstance(request, MemoryResult):
                     return request
-                return self._locked(lambda root_fd: write_preference(root_fd, request))
+                return self._locked(
+                    lambda root_fd: write_preference(root_fd, request), domain="preferences"
+                )
             case SetPersonFact():
                 fact = validate_person_fact(command)
                 if isinstance(fact, MemoryResult):
                     return fact
-                return self._locked(lambda root_fd: write_person_fact(root_fd, fact, context))
+                return self._locked(
+                    lambda root_fd: write_person_fact(
+                        root_fd, self._journal(root_fd), fact, context
+                    ),
+                    domain="people",
+                )
             case AddNote():
                 note = validate_note(command, context)
                 if isinstance(note, MemoryResult):
                     return note
-                return self._locked(lambda root_fd: add_note(root_fd, self.state_dir, note))
+                return self._locked(
+                    lambda root_fd: add_note(root_fd, self.state_dir, note), domain="notes"
+                )
             case RemoveNote():
                 removal = validate_removal(command)
                 if isinstance(removal, MemoryResult):
                     return removal
-                return self._locked(lambda root_fd: remove_note(root_fd, removal))
+                return self._locked(lambda root_fd: remove_note(root_fd, removal), domain="notes")
             case UpdateBookProgress():
                 book = validate_book_progress(command)
                 if isinstance(book, MemoryResult):
                     return book
                 played = context.input_at
-                return self._locked(lambda root_fd: write_book_progress(root_fd, book, played))
+                return self._locked(
+                    lambda root_fd: write_book_progress(root_fd, book, played), domain="books"
+                )
             case SetNewspaperProgress():
                 today = local_date(context.input_at)
                 paper = validate_newspaper_progress(command, today)
                 if isinstance(paper, MemoryResult):
                     return paper
-                return self._locked(lambda root_fd: write_newspaper_progress(root_fd, paper, today))
+                return self._locked(
+                    lambda root_fd: write_newspaper_progress(root_fd, paper, today),
+                    domain="newspapers.md",
+                )
 
-    def _locked(self, write: Callable[[int], MemoryResult]) -> MemoryResult:
-        """Run ``write`` holding the shared writer lock; map storage failures
-        to truthful results."""
+    def set_pinned(self, record: str, pinned: bool, *, revision: str | None = None) -> MemoryResult:
+        """Pin or unpin one indexed record (administrator only, never a Gemini
+        tool): a no-overwrite rename to or from the leading ``_`` that keeps
+        its bytes. ``revision`` (from a read) turns an intervening edit into
+        ``conflict``; ``data`` holds ``pinned`` and, after a rename,
+        ``previous_record``."""
+        return self._locked(
+            lambda root_fd: set_pinned(
+                root_fd, self._journal(root_fd), NAMESPACES, record, pinned, revision
+            ),
+            domain=record.partition("/")[0],
+        )
+
+    def _journal(self, root_fd: int) -> RenameJournal:
+        """Where pending renames are recorded (operational state)."""
+        return RenameJournal(root_fd)
+
+    def _locked(
+        self, write: Callable[[int], MemoryResult], *, domain: str | None = None
+    ) -> MemoryResult:
+        """Run ``write`` holding the shared writer lock after recovering an
+        interrupted rename; an unresolved one blocks writes to its ``domain``
+        (None: startup, which is never blocked). Maps storage failures to
+        truthful results."""
         try:
             with root_directory(self.root, create=True) as root_fd:
                 assert root_fd is not None
                 with advisory_lock(root_fd):
+                    pending = recover(root_fd, self._journal(root_fd))
+                    if pending is not None and pending.blocks(domain):
+                        return rename_blocked(pending)
                     return write(root_fd)
         except StorageError as exc:
             return unavailable(exc.category)
@@ -238,6 +292,8 @@ class MemoryStore:
             return outcome_uncertain()
         except RecordChangedError:
             return record_changed()
+        except RenameInterruptedError as exc:
+            return rename_blocked(Unresolved(exc.intent))
 
 
 def _skeleton_result(root_fd: int) -> MemoryResult:

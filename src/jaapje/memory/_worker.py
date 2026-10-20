@@ -136,15 +136,23 @@ class MemoryWorker:
         return result
 
     async def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
+        return await self._write(lambda store: store.apply(command, context))
+
+    async def set_pinned(
+        self, record: str, pinned: bool, *, revision: str | None = None
+    ) -> MemoryResult:
+        """Administrator pin/unpin (``MemoryStore.set_pinned``), serialized
+        with every other writer; never exposed to Gemini."""
+        return await self._write(lambda store: store.set_pinned(record, pinned, revision=revision))
+
+    async def _write(self, operation: Callable[[MemoryStore], MemoryResult]) -> MemoryResult:
         with self._condition:
             busy = self._unsettled > 0
         if busy:
             self._failed("write", "busy", "rejected")
             return unavailable("busy")
         try:
-            result: MemoryResult = await self._submit(
-                lambda store: store.apply(command, context), mutation=True
-            )
+            result: MemoryResult = await self._submit(operation, mutation=True)
         except _RejectedError as exc:
             self._failed("write", exc.category, "rejected")
             return unavailable(exc.category)

@@ -8,14 +8,15 @@ final parenthesised field is the relationship or role. Exactly one leading
 separators, NUL, control characters and ``.``/``..`` fields are refused and a
 filename that does not fit is refused, never truncated. Matching uses
 NFC-normalized, case-folded names, aliases and relationships; spelling is
-stored as given. The codec (``PersonName``, ``parse_filename``) and
-``resolve_person`` are the seams for application renames (#46).
+stored as given. Changing a full name or relationship, or adding aliases,
+renames the file (``_renames``) with the body field updated and the pin kept;
+a body whose identity fields disagree with its filename blocks ``setPersonFact``
+for that person (pinning, an administrator action, keeps the bytes).
 """
 
-import os
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from zoneinfo import ZoneInfo
 
@@ -24,12 +25,14 @@ from ._attributes import AmbiguousAlias, Blocked, Invalid, Known, Registry, Unkn
 from ._index import DomainIndex, IndexEntry, Namespace, scan_domain
 from ._layout import ATTRIBUTE_REGISTRY
 from ._markdown import append_field, line_marker, normalize_name, owned_fields, replace_value
-from ._results import MemoryResult, record_changed, unavailable
+from ._renames import RenameJournal, rename
+from ._results import JsonScalar, MemoryResult, record_changed, unavailable
 from ._storage import (
     PublishUncertainError,
     RecordChangedError,
     StorageError,
     directory,
+    name_fits,
     publish,
     read_file,
     revision,
@@ -65,7 +68,6 @@ _NOT_A_FIRST_NAME = frozenset(
     | {"de", "het", "een", "die", "dat", "deze", "dit"}
 )
 MAX_VALUE_LENGTH = 500
-_FALLBACK_NAME_MAX = 255
 _LOCAL = ZoneInfo("Europe/Amsterdam")
 
 
@@ -157,11 +159,7 @@ NAMESPACE = Namespace(DOMAIN, "Personen", "geen personen bekend", label=_label)
 
 def fits(dir_fd: int, filename: str) -> bool:
     """Whether ``filename`` and its pinned variant fit the filesystem's limit."""
-    try:
-        limit = os.fpathconf(dir_fd, "PC_NAME_MAX")
-    except OSError, ValueError:
-        limit = _FALLBACK_NAME_MAX
-    return len((PIN + filename.removeprefix(PIN)).encode()) <= limit
+    return name_fits(dir_fd, PIN + filename.removeprefix(PIN))
 
 
 @dataclass(frozen=True)
@@ -336,11 +334,18 @@ class _Write:
     expected: bytes | None
     full_name: str
     created: bool
+    previous: str | None = None
+    """The current filename when this write renames the record to ``filename``."""
+    stored: str | None = None
+    """The stored value when it differs from the requested one (all aliases)."""
 
 
-def write_person_fact(root_fd: int, fact: PersonFact, context: CallContext) -> MemoryResult:
+def write_person_fact(
+    root_fd: int, journal: RenameJournal, fact: PersonFact, context: CallContext
+) -> MemoryResult:
     """Resolve attribute and person, then publish registry first and person
-    second; call with the writer lock held."""
+    second (an identity change renames the person through ``journal``); call
+    with the writer lock held."""
     try:
         registry = parse_registry(read_file(root_fd, ATTRIBUTE_REGISTRY))
     except UnicodeDecodeError:
@@ -374,21 +379,42 @@ def write_person_fact(root_fd: int, fact: PersonFact, context: CallContext) -> M
             return plan
         if plan.data == plan.expected:
             return _ok(plan, _Attribute(attribute.name, None), value)
+        variants = (plan.filename.removeprefix(PIN), PIN + plan.filename.removeprefix(PIN))
+        if plan.previous is not None and any(map(listing.find, variants)):
+            return MemoryResult(
+                status="conflict",
+                message=f"Er bestaat al een bestand {DOMAIN}/{plan.filename} (of de (niet) "
+                "vastgezette variant); het wordt niet overschreven en er is niets veranderd. Is "
+                "het dezelfde persoon, dan moet de beheerder de bestanden samenvoegen.",
+                record=f"{DOMAIN}/{plan.previous}",
+                choices=(f"{DOMAIN}/{plan.previous}", f"{DOMAIN}/{plan.filename}"),
+            )
         if attribute.registry is not None:
             try:
                 _publish_registry(root_fd, registry.data, attribute.registry.encode())
             except PublishUncertainError:
                 return _partial(attribute.name, plan.full_name)
         try:
-            publish(
-                root_fd,
-                DOMAIN,
-                dir_fd,
-                plan.filename,
-                plan.data,
-                expected=plan.expected,
-                absent=(plan.filename, PIN + plan.filename) if plan.created else (),
-            )
+            if plan.previous is not None and plan.expected is not None:
+                rename(
+                    root_fd,
+                    journal,
+                    DOMAIN,
+                    dir_fd,
+                    (plan.previous, plan.expected),
+                    (plan.filename, plan.data),
+                    absent=variants,
+                )
+            else:
+                publish(
+                    root_fd,
+                    DOMAIN,
+                    dir_fd,
+                    plan.filename,
+                    plan.data,
+                    expected=plan.expected,
+                    absent=variants if plan.created else (),
+                )
         except StorageError, RecordChangedError:
             if attribute.registry is None:
                 raise
@@ -472,7 +498,8 @@ def _create(
 
 
 def _update(dir_fd: int, person: Person, attribute: str, value: str) -> _Write | MemoryResult:
-    """Set (``note``: add) one field of an existing person, keeping the pin."""
+    """Set (``note``: add) one field of an existing person, keeping the pin; an
+    identity field also renames the file to match."""
     data = read_file(dir_fd, person.entry.name)
     if data is None:
         return record_changed()
@@ -480,18 +507,124 @@ def _update(dir_fd: int, person: Person, attribute: str, value: str) -> _Write |
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return _conflict(f"{person.record} is onleesbaar")
-    full_name = person.name.full_name
-    unchanged = _Write(person.entry.name, data, data, full_name, created=False)
+    mismatch = _identity_mismatch(person, text)
+    if mismatch is not None:
+        return mismatch
     if attribute in IDENTITY:
-        return (
-            unchanged if _same_identity(person.name, attribute, value) else _rename_needed(person)
-        )
+        return _identity_change(dir_fd, person, data, text, attribute, value)
+    fields = owned_fields(text, {attribute})
+    if any(
+        f.marker != "rejected" and unicodedata.normalize("NFC", f.value) == value for f in fields
+    ):
+        return _Write(person.entry.name, data, data, person.name.full_name, created=False)
+    new = _set_field(person, text, attribute, value, frozenset({identity_key(value)}))
+    if isinstance(new, MemoryResult):
+        return new
+    return _Write(person.entry.name, new.encode(), data, person.name.full_name, created=False)
+
+
+def _identity_keys(attribute: str, value: str) -> frozenset[str]:
+    items = value.split(",") if attribute == ALIASES else [value]
+    return frozenset(map(identity_key, items)) - {""}
+
+
+def _identity_mismatch(person: Person, text: str) -> MemoryResult | None:
+    """A conflict when the body's identity fields disagree with the filename
+    (e.g. after an external rename): repaired by the administrator, never
+    silently renamed back. A body without identity fields agrees."""
+    body: dict[str, str] = {}
+    for field in owned_fields(text, IDENTITY):
+        if field.marker == "rejected":
+            continue
+        if field.key in body:
+            return _conflict(f"{field.key} staat meer dan eens in {person.record}")
+        body[field.key] = field.value
+    name = person.name
+    filename = {
+        FULL_NAME: name.full_name,
+        ALIASES: ",".join(name.aliases),
+        RELATIONSHIP: name.relationship or "",
+    }
+    differs = sorted(
+        key
+        for key, value in body.items()
+        if _identity_keys(key, value) != _identity_keys(key, filename[key])
+    )
+    if not differs:
+        return None
+    return MemoryResult(
+        status="conflict",
+        message=f"De bestandsnaam {person.record} en de inhoud ({', '.join(differs)}) noemen een "
+        "andere naam, bijnaam of relatie; de beheerder moet ze gelijk maken. Er is niets "
+        "veranderd.",
+        record=person.record,
+    )
+
+
+def _identity_change(
+    dir_fd: int, person: Person, data: bytes, text: str, attribute: str, value: str
+) -> _Write | MemoryResult:
+    """A full name or relationship replaced, or aliases added: the filename
+    fields and the body field change together and the pin is kept."""
+    name = person.name
+    unchanged = _Write(person.entry.name, data, data, name.full_name, created=False)
+    if attribute == ALIASES:
+        parsed = [clean_field(alias) for alias in value.split(",") if alias.strip()]
+        if not parsed or any(alias is None for alias in parsed):
+            return _invalid("Een bijnaam mag geen schuine streep of stuurteken bevatten.")
+        known = {identity_key(name.full_name), *map(identity_key, name.aliases)}
+        added = {
+            identity_key(a): a for a in parsed if a is not None and identity_key(a) not in known
+        }
+        if not added:
+            return unchanged
+        renamed = replace(name, aliases=(*name.aliases, *added.values()))
+        stored, offered = ", ".join(renamed.aliases), frozenset(added)
+    else:
+        field = clean_field(value)
+        if field is None or (attribute == FULL_NAME and line_marker(field) is not None):
+            return _invalid(
+                "Een naam of relatie mag geen schuine streep, stuurteken of !!!/xxx bevatten."
+            )
+        current = name.full_name if attribute == FULL_NAME else name.relationship
+        if current is not None and identity_key(field) == identity_key(current):
+            return unchanged
+        if attribute == FULL_NAME:
+            renamed = replace(name, full_name=field)
+        else:
+            renamed = replace(name, relationship=field)
+        stored, offered = field, frozenset({identity_key(field)})
+    new = _set_field(person, text, attribute, stored, offered)
+    if isinstance(new, MemoryResult):
+        return new
+    if attribute == FULL_NAME:
+        new = _retitle(new, name.full_name, renamed.full_name)
+    filename = renamed.filename(pinned=person.entry.pinned)
+    if not fits(dir_fd, filename):
+        return _invalid("Deze naam is te lang voor een bestandsnaam; gebruik een kortere vorm.")
+    return _Write(
+        filename,
+        new.encode(),
+        data,
+        renamed.full_name,
+        created=False,
+        previous=None if filename == person.entry.name else person.entry.name,
+        stored=stored,
+    )
+
+
+def _set_field(
+    person: Person, text: str, attribute: str, value: str, offered: frozenset[str]
+) -> str | MemoryResult:
+    """``text`` with ``attribute`` set to ``value`` (``note``: added), unless
+    the administrator rejected an ``offered`` value or fixed the field."""
     fields = owned_fields(text, {attribute})
     active = [field for field in fields if field.marker != "rejected"]
-    if any(unicodedata.normalize("NFC", field.value) == value for field in active):
-        return unchanged
-    same = identity_key(value)
-    if any(field.marker == "rejected" and identity_key(field.value) == same for field in fields):
+    full_name = person.name.full_name
+    if any(
+        field.marker == "rejected" and _identity_keys(attribute, field.value) & offered
+        for field in fields
+    ):
         return MemoryResult(
             status="protected",
             message=f"De beheerder heeft {attribute} = {value} voor {full_name} afgewezen; dat "
@@ -499,41 +632,26 @@ def _update(dir_fd: int, person: Person, attribute: str, value: str) -> _Write |
             record=person.record,
         )
     if attribute == NOTE:
-        new = append_field(text, attribute, value)
-    elif len(active) > 1:
+        return append_field(text, attribute, value)
+    if len(active) > 1:
         return _conflict(f"{attribute} staat meer dan eens in {person.record}")
-    elif active and active[0].marker == "authoritative":
+    if active and active[0].marker == "authoritative":
         return MemoryResult(
             status="protected",
             message=f"De beheerder heeft {attribute} van {full_name} vastgelegd "
             f"({active[0].value}); dat kan alleen de beheerder wijzigen. Er is niets veranderd.",
             record=person.record,
         )
-    elif active:
-        new = replace_value(text, active[0], value)
-    else:
-        new = append_field(text, attribute, value)
-    return _Write(person.entry.name, new.encode(), data, full_name, created=False)
+    if active:
+        return replace_value(text, active[0], value)
+    return append_field(text, attribute, value)
 
 
-def _same_identity(name: PersonName, attribute: str, value: str) -> bool:
-    if attribute == FULL_NAME:
-        return identity_key(value) == identity_key(name.full_name)
-    if attribute == RELATIONSHIP:
-        return name.relationship is not None and identity_key(value) == identity_key(
-            name.relationship
-        )
-    return {identity_key(alias) for alias in value.split(",")} - {""} <= name.keys
-
-
-def _rename_needed(person: Person) -> MemoryResult:
-    return MemoryResult(
-        status="invalid_input",
-        message=f"De naam, bijnamen en relatie van {person.name.full_name} staan in de "
-        f"bestandsnaam {person.record}; die kan nu alleen de beheerder veranderen. Er is niets "
-        "veranderd.",
-        record=person.record,
-    )
+def _retitle(text: str, old: str, new: str) -> str:
+    """Rename a leading ``# <old full name>`` heading; other prose stays."""
+    heading = f"# {old}"
+    first = text.partition("\n")[0].removesuffix("\r")
+    return f"# {new}{text[len(heading) :]}" if first == heading else text
 
 
 def _publish_registry(root_fd: int, expected: bytes | None, data: bytes) -> None:
@@ -545,6 +663,12 @@ def _publish_registry(root_fd: int, expected: bytes | None, data: bytes) -> None
 
 def _ok(plan: _Write, attribute: _Attribute, value: str) -> MemoryResult:
     record = f"{DOMAIN}/{plan.filename}"
+    value = plan.stored or value
+    data: dict[str, JsonScalar] = {
+        "person": plan.full_name,
+        "attribute": attribute.name,
+        "value": value,
+    }
     if plan.created:
         message = (
             f"Nieuwe persoon {plan.full_name} opgeslagen ({record}): {attribute.name} is {value}."
@@ -555,6 +679,10 @@ def _ok(plan: _Write, attribute: _Attribute, value: str) -> MemoryResult:
         )
     else:
         message = f"Opgeslagen bij {plan.full_name}: {attribute.name} is nu {value}."
+    if plan.previous is not None:
+        previous = f"{DOMAIN}/{plan.previous}"
+        message += f" Het bestand {previous} heet nu {record}; gebruik voortaan dat pad."
+        data["previous_record"] = previous
     if attribute.registry is not None:
         message += f" Het soort gegeven {attribute.name} staat nu in {ATTRIBUTE_REGISTRY}."
     return MemoryResult(
@@ -562,7 +690,7 @@ def _ok(plan: _Write, attribute: _Attribute, value: str) -> MemoryResult:
         message=message,
         record=record,
         revision=revision(plan.data),
-        data={"person": plan.full_name, "attribute": attribute.name, "value": value},
+        data=data,
     )
 
 

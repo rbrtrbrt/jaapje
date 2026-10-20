@@ -190,8 +190,10 @@ def declarations() -> list[types.Tool]:
                         "iets anders ('note'). Een nieuw soort gegeven wordt gewoon geaccepteerd. "
                         "De persoon wordt gezocht op volledige naam, bijnaam of relatie uit het "
                         "geheugenoverzicht; een nieuwe persoon alleen met voor- en achternaam. "
-                        "Bij 'ambiguous' vraag je wie bedoeld wordt; kies nooit zelf. Meld een "
-                        "mislukking eerlijk."
+                        "Bij 'ambiguous' vraag je wie bedoeld wordt; kies nooit zelf. Een nieuwe "
+                        "volledige naam (full_name) of relatie vervangt de oude, een bijnaam "
+                        "(aliases) komt erbij; het bestand krijgt dan een nieuwe naam (zie "
+                        "'record'). Meld een mislukking eerlijk."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,

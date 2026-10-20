@@ -129,25 +129,17 @@ def test_only_an_unambiguous_new_full_name_creates_an_unpinned_person(
     )
 
 
-def test_identity_changes_of_existing_people_are_refused_without_mutation(
-    store: MemoryStore, root: Path
-) -> None:
+def test_restating_an_existing_identity_changes_nothing(store: MemoryStore, root: Path) -> None:
     write(root / WILLEM, WILLEM_TEXT)
     before = tree(root)
 
-    for attribute, value in (
-        ("relationship", "neef"),
-        ("aliases", "Willy"),
-        ("naam", "W. Janssen"),
-    ):
-        result = fact(store, "Wim", attribute, value)
-        assert (result.status, result.record) == ("invalid_input", WILLEM), attribute
     for attribute, value in (
         ("relatie", "Zoon"),
         ("bijnaam", "wim"),
         ("full_name", "Willem Janssen"),
     ):
-        assert fact(store, "Wim", attribute, value).status == "ok", attribute
+        result = fact(store, "Wim", attribute, value)
+        assert (result.status, result.record) == ("ok", WILLEM), attribute
 
     assert tree(root) == before
 

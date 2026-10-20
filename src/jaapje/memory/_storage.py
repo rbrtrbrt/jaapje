@@ -16,6 +16,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 MAX_RECORD_BYTES = 1024 * 1024
+_FALLBACK_NAME_MAX = 255
 LOCK_NAME = ".lock"
 """Advisory lock in the memory root: every application writer holds it while
 publishing, and administrators can take it for cooperative maintenance
@@ -117,33 +118,41 @@ def publish(
 
 
 def withdraw(root_fd: int, domain: str, dir_fd: int, name: str, *, expected: bytes) -> None:
-    """Revalidate like ``publish``, then durably delete ``name``.
+    """Revalidate like ``publish``, then durably delete ``name`` (``remove``).
 
     Raises ``StorageError`` when the record is unchanged and
     ``PublishUncertainError`` when only the directory fsync after deletion failed.
     """
     _revalidate(root_fd, domain, dir_fd, name, expected)
-    try:
-        os.unlink(name, dir_fd=dir_fd)
-    except OSError as exc:
-        raise StorageError(_category(exc)) from exc
-    try:
-        os.fsync(dir_fd)
-    except OSError as exc:
-        raise PublishUncertainError from exc
+    remove(dir_fd, name)
 
 
 def _revalidate(root_fd: int, domain: str, dir_fd: int, name: str, expected: bytes | None) -> None:
     """The domain directory is still the one planned against and ``name``
     still holds ``expected`` (None: absent); otherwise ``RecordChangedError``."""
+    check_directory(root_fd, domain, dir_fd)
+    if read_file(dir_fd, name) != expected:
+        raise RecordChangedError
+
+
+def check_directory(root_fd: int, domain: str, dir_fd: int) -> None:
+    """``RecordChangedError`` unless ``domain`` is still the directory ``dir_fd``
+    was opened as (not deleted, replaced or moved since planning)."""
     with directory(root_fd, domain, create=False) as current:
         if current is None:
             raise RecordChangedError
         first, second = os.fstat(current), os.fstat(dir_fd)
         if (first.st_dev, first.st_ino) != (second.st_dev, second.st_ino):
             raise RecordChangedError
-    if read_file(dir_fd, name) != expected:
-        raise RecordChangedError
+
+
+def name_fits(dir_fd: int, name: str) -> bool:
+    """Whether ``name`` fits the filesystem's filename limit (never truncate)."""
+    try:
+        limit = os.fpathconf(dir_fd, "PC_NAME_MAX")
+    except OSError, ValueError:
+        limit = _FALLBACK_NAME_MAX
+    return len(name.encode()) <= limit
 
 
 def read_file(dir_fd: int, name: str) -> bytes | None:
@@ -180,6 +189,63 @@ def write_atomic(dir_fd: int, name: str, data: bytes) -> None:
     Raises ``StorageError`` when the record is unchanged and
     ``PublishUncertainError`` when only the directory fsync after replacement failed.
     """
+    temp = _temp_file(dir_fd, data)
+    try:
+        os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except OSError as exc:
+        with suppress(OSError):
+            os.unlink(temp, dir_fd=dir_fd)
+        raise StorageError(_category(exc)) from exc
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        raise PublishUncertainError from exc
+
+
+def create_exclusive(dir_fd: int, name: str, data: bytes) -> None:
+    """Publish ``data`` as a new ``name``, never replacing an existing file:
+    private temp, fsync, hard link to ``name``, temp removal, directory fsync.
+
+    Raises ``RecordChangedError`` when ``name`` exists, ``StorageError`` when
+    nothing was created (including filesystems without hard links) and
+    ``PublishUncertainError`` when only the directory fsync after linking failed.
+    """
+    temp = _temp_file(dir_fd, data)
+    try:
+        os.link(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+    except FileExistsError:
+        raise RecordChangedError from None
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+    finally:
+        with suppress(OSError):
+            os.unlink(temp, dir_fd=dir_fd)
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        raise PublishUncertainError from exc
+
+
+def remove(dir_fd: int, name: str) -> None:
+    """Unlink ``name``, then fsync the directory.
+
+    Raises ``RecordChangedError`` when it is already gone, ``StorageError``
+    when it is unchanged and ``PublishUncertainError`` when only the fsync failed.
+    """
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise RecordChangedError from None
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        raise PublishUncertainError from exc
+
+
+def _temp_file(dir_fd: int, data: bytes) -> str:
+    """A private, fsynced same-directory temp holding ``data`` (outside discovery)."""
     temp = f".jaapje-{uuid.uuid4().hex}.tmp"
     try:
         descriptor = os.open(
@@ -198,15 +264,11 @@ def write_atomic(dir_fd: int, name: str, data: bytes) -> None:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
-        os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except OSError as exc:
         with suppress(OSError):
             os.unlink(temp, dir_fd=dir_fd)
         raise StorageError(_category(exc)) from exc
-    try:
-        os.fsync(dir_fd)
-    except OSError as exc:
-        raise PublishUncertainError from exc
+    return temp
 
 
 @contextmanager
