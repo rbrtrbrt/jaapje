@@ -1,5 +1,7 @@
 # NRC — Framing
 
+> Historical spike framing. The text-only/no-media assumptions below are superseded by the [October 2026 edition-reading recon](recon/edition-reading-2026-10.md). The current target includes dated editions, downloaded NRC MP3 playback, and an explicit Gemini 3.8 text-to-speech alternative; see the [provider index](README.md).
+
 ## Print-edition mental-model anchor
 
 The End User's mental model of NRC is the printed edition: an Edition of a given date is divided into Sections (rubrieken) such as Binnenland and Buitenland, each holding a lead story and further Articles, with the Voorpagina naming the day's chosen articles.

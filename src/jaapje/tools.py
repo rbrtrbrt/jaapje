@@ -1,16 +1,61 @@
 """Tool declarations and handlers for Gemini Live."""
 
+from __future__ import annotations
+
+import json
 import re
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any
+from functools import cache
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from google.genai import types
 
+if TYPE_CHECKING:
+    from providers.nrc.module.service import NRCProvider
+
+NRC_TOOL_DESCRIPTIONS = {
+    "nrc_browse": (
+        "Zoek of open gedateerde NRC-kranten, katernen, pagina's en artikellijsten. "
+        "Combineer filters binnen de gekozen editie. show verandert de bladerplek niet; "
+        "open wel. Niet voor actueel RSS-nieuws."
+    ),
+    "nrc_inspect": (
+        "Haal brongegevens en toegankelijke artikeltekst met citeerbare blokken op. "
+        "Vraag body voor een hele-artikelsamenvatting; evidence voor gerichte passages. "
+        "Geeft geen eigen samenvatting en verandert afspelen of bladeren niet."
+    ),
+    "nrc_listen": (
+        "Lees een NRC-artikel of selectie voor, voeg achteraan toe of speel als volgende. "
+        "Bereidt lokale audio voor. NRC-audio is standaard; Gemini of terugval alleen "
+        "na expliciete keuze. Een geaccepteerde opdracht is nog niet afgespeeld."
+    ),
+    "nrc_control": (
+        "Bedien onmiddellijk de lokale NRC-lezer: pauze, hervatten, stoppen, zoeken, "
+        "snelheid/volume, wachtrij, timer of opdracht annuleren. Geen netwerkwerk. "
+        "Geef alleen velden die bij het gekozen command horen."
+    ),
+    "nrc_library": (
+        "Beheer lokale NRC-kopieën zonder afspelen te starten: voorbereiden, actualiseren, "
+        "Gemini-kosten schatten, verwijderen, gelabelde stemvergelijking of trouwcontrole."
+    ),
+    "nrc_history": (
+        "Toon of markeer lokale luistergeschiedenis, bewaar een bladwijzer of vergeet "
+        "expliciet gekozen lokale geschiedenis. Verandert geen NRC-accountgegevens."
+    ),
+    "nrc_status": (
+        "Lees een begrensd lokaal overzicht van bladeren, speler, wachtrij, opdrachten, "
+        "kopieën, geschiedenis, mogelijkheden en toegang zonder werk te starten."
+    ),
+}
+NRC_TOOL_NAMES = frozenset(NRC_TOOL_DESCRIPTIONS)
+
 
 class ToolRegistry:
-    def __init__(self) -> None:
+    def __init__(self, nrc: NRCProvider | None = None) -> None:
+        self.nrc = nrc
         self._handlers: dict[str, Callable[..., object]] = {}
 
     def register(self, name: str, handler: Callable[..., object]) -> None:
@@ -20,12 +65,75 @@ class ToolRegistry:
         return self._handlers.get(name)
 
 
-def create_registry() -> ToolRegistry:
-    registry = ToolRegistry()
+def create_registry(nrc: NRCProvider | None = None) -> ToolRegistry:
+    registry = ToolRegistry(nrc)
     registry.register("get_news", get_news)
     registry.register("get_time", get_time)
     registry.register("get_weather", get_weather)
+    for name in NRC_TOOL_DESCRIPTIONS:
+
+        async def invoke(args: dict[str, Any], tool: str = name) -> dict[str, Any]:
+            if nrc is None:
+                return {
+                    "status": "unavailable",
+                    "reason": "provider_unconfigured",
+                    "message": "De NRC-lezer is niet aangesloten.",
+                }
+            return await nrc.call(tool, args)
+
+        registry.register(name, invoke)
     return registry
+
+
+def _live_schema(schema: dict[str, Any], definitions: dict[str, Any]) -> types.Schema:
+    """Expand canonical refs and retain Live's structural schema vocabulary.
+
+    Conditional/action rules stay in the provider's full canonical validator.
+    The serving declaration is guidance, never the authorization boundary.
+    """
+    if "$ref" in schema:
+        return _live_schema(definitions[schema["$ref"].rsplit("/", 1)[1]], definitions)
+    supported = {
+        "type",
+        "description",
+        "enum",
+        "format",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "required",
+    }
+    projected = {key: value for key, value in schema.items() if key in supported}
+    if "type" in projected:
+        projected["type"] = projected["type"].upper()
+    if "properties" in schema:
+        projected["properties"] = {
+            name: _live_schema(value, definitions) for name, value in schema["properties"].items()
+        }
+    if "items" in schema:
+        projected["items"] = _live_schema(schema["items"], definitions)
+    if "anyOf" in schema:
+        projected["anyOf"] = [_live_schema(value, definitions) for value in schema["anyOf"]]
+    return types.Schema.model_validate(projected)
+
+
+@cache
+def _nrc_declarations() -> tuple[types.FunctionDeclaration, ...]:
+    path = Path(__file__).resolve().parents[2] / "providers/nrc/spec/tool-calling-schema.json"
+    definitions = json.loads(path.read_text(encoding="utf-8"))["$defs"]
+    return tuple(
+        types.FunctionDeclaration(
+            name=name,
+            behavior=types.Behavior.BLOCKING,
+            description=description,
+            parameters=_live_schema(definitions[name], definitions),
+        )
+        for name, description in NRC_TOOL_DESCRIPTIONS.items()
+    )
 
 
 def declarations() -> list[types.Tool]:
@@ -36,9 +144,9 @@ def declarations() -> list[types.Tool]:
                     name="get_news",
                     behavior=types.Behavior.BLOCKING,
                     description=(
-                        "Haalt de laatste nieuwskoppen op van een nieuwsbron. "
-                        "Gebruik deze functie wanneer de gebruiker vraagt naar het nieuws, "
-                        "wat er in de krant staat, of wat de laatste headlines zijn."
+                        "Haalt actuele openbare RSS-nieuwskoppen op van NOS, NRC of Trouw. "
+                        "Alleen voor laatste headlines, niet voor wat er in een gedateerde "
+                        "kranteneditie of katern staat. Gebruik daarvoor nrc_browse."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
@@ -80,6 +188,7 @@ def declarations() -> list[types.Tool]:
                         },
                     ),
                 ),
+                *_nrc_declarations(),
             ],
         ),
     ]

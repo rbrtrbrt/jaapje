@@ -2,7 +2,7 @@
 
 Adapted (not copied) from aec-jaapje's ``GeminiEventDecoder`` pattern
 (``aec_poc/gemini.py``) and trimmed to what jaapje needs: model audio,
-transcripts, turn-complete, interrupted, tool-calls, go-away. Field shapes
+transcripts, turn-complete, interrupted, tool-calls/cancellations, go-away. Field shapes
 were re-verified against the installed google-genai 2.17.0 SDK (see
 docs/spike-22-aec-transplant-plan.md's SDK compat research) rather than
 copied blind. Unlike the source, this drops unknown-field diagnostics and
@@ -67,6 +67,11 @@ class ToolCall:
     function_calls: tuple[FunctionCallRequest, ...]
 
 
+@dataclass(frozen=True)
+class ToolCancellation:
+    ids: tuple[str, ...]
+
+
 GeminiEvent = (
     ModelAudio
     | InputTranscriptDelta
@@ -75,6 +80,7 @@ GeminiEvent = (
     | Interrupted
     | GoAway
     | ToolCall
+    | ToolCancellation
 )
 
 
@@ -103,6 +109,10 @@ def decode(response: Any) -> tuple[GeminiEvent, ...]:
 
     if response.go_away:
         events.append(GoAway(time_left=response.go_away.time_left))
+
+    cancellation = getattr(response, "tool_call_cancellation", None)
+    if cancellation is not None:
+        events.append(ToolCancellation(ids=tuple(cancellation.ids or ())))
 
     content = response.server_content
     if content is not None:

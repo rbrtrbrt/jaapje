@@ -1,5 +1,7 @@
 # D1 — Canonical CLI Contract
 
+> Historical contract for the removed verb-based binding. The rebuilt provider's CLI invokes the [seven-tool interface](tool-calling-api.md); see [current commands and configuration](../README.md).
+
 This is the technical control file that maps the **print mental model** (Section C) to a concrete verb set and JSON output shapes. Unlike the mental-model files, this spec uses technical vocabulary freely — website mechanics live here, by design.
 
 The **canonical verb set** is provider-agnostic: a provider exposes a *subset*. This file (a) defines the full canonical set, (b) records which subset NRC exposes and why, and (c) sketches the JSON output shape per verb — these shapes are the contract that the Provider Module (F) emits and the Provider Skill (G) examples must match byte-identical (modulo pattern-asserted fields).

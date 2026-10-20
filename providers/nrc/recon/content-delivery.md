@@ -1,5 +1,7 @@
 # B4 — Content Delivery Recon (text only)
 
+> Historical June evidence. The [authenticated October re-recon](edition-reading-2026-10.md#authenticated-completion-using-the-main-checkout-credentials) supersedes claims below that paragraph extraction is immediately speech-ready or that NRC audio is professionally human-narrated: it found caption/promotion contamination, missing headings/lists and inline-spacing loss. Downloadable MP3 delivery was rechecked, and [actual Gemini 3.8 synthesis](gemini-tts-2026-10.md) now has measured results.
+
 **Provider**: NRC.nl
 **Date**: 2026-06-22
 **Recon session**: `nrc-recon` (authenticated, `abonnee_digitaal_papier_deeltijd`)

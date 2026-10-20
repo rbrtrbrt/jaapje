@@ -1,0 +1,1401 @@
+{
+  "status": "design-only; example IDs and outcomes are illustrative, not live results",
+  "valid_calls": [
+    {
+      "name": "remaining spoken-list choices retain original ordinals",
+      "intents": ["B15", "H02"],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {"action": "show", "list_id": "choices_8", "exclude_article_ids": ["a4939017"]}
+      }
+    },
+    {
+      "name": "save idle browsed edition without inventing audio position",
+      "intents": ["D11", "Q16"],
+      "call": {
+        "tool": "nrc_history",
+        "arguments": {"action": "bookmark", "target": {"context": "browse"}}
+      }
+    },
+    {
+      "name": "restore explicit durable browse bookmark",
+      "intents": ["Q16"],
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {"mode": "play", "target": {"bookmark_id": "bookmark_17_weekend"}, "position": {"kind": "saved"}}
+      }
+    },
+    {
+      "name": "latest Saturday contents",
+      "intents": [
+        "E04",
+        "K02"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "latest_saturday"
+              }
+            }
+          },
+          "view": "contents",
+          "include": [
+            "counts",
+            "exclusions"
+          ]
+        }
+      }
+    },
+    {
+      "name": "historical supplement",
+      "intents": [
+        "K04"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "2025-09-04"
+                ]
+              },
+              "sections": [
+                "Cultureel Supplement"
+              ]
+            }
+          },
+          "view": "articles"
+        }
+      }
+    },
+    {
+      "name": "exact Sunday availability, not Saturday substitution",
+      "intents": [
+        "E02",
+        "E05"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "2026-10-18"
+                ]
+              }
+            }
+          },
+          "view": "editions"
+        }
+      }
+    },
+    {
+      "name": "month discovery",
+      "intents": [
+        "E09"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "range",
+                "from": "2025-09-01",
+                "through": "2025-09-30"
+              }
+            }
+          },
+          "view": "editions"
+        }
+      }
+    },
+    {
+      "name": "five front page headlines",
+      "intents": [
+        "K01",
+        "B01"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "sections": [
+                "Voorpagina"
+              ]
+            }
+          },
+          "view": "articles",
+          "limit": 5
+        }
+      }
+    },
+    {
+      "name": "repeat stable choices",
+      "intents": [
+        "B03",
+        "H08"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "show",
+          "list_id": "choices_8"
+        }
+      }
+    },
+    {
+      "name": "next stable result window",
+      "intents": [
+        "B02"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "show",
+          "cursor": "cursor_8_next"
+        }
+      }
+    },
+    {
+      "name": "typed next section",
+      "intents": [
+        "K05"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "neighbor": {
+              "unit": "section",
+              "direction": "next",
+              "anchor": "browse"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "typed print pagina",
+      "intents": [
+        "B11"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "page": {
+                "kind": "print",
+                "label": "2"
+              }
+            }
+          },
+          "view": "articles"
+        }
+      }
+    },
+    {
+      "name": "fulltext and combined filters",
+      "intents": [
+        "F02",
+        "F03",
+        "F04",
+        "F11",
+        "F12",
+        "F13"
+      ],
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "latest_saturday"
+              },
+              "sections": [
+                "Weekend"
+              ],
+              "filters": {
+                "text": {
+                  "query": "onderwijs",
+                  "in": "full_text"
+                },
+                "authors": [
+                  "Michel Kerres"
+                ],
+                "genres": [
+                  "column"
+                ],
+                "nrc_audio": "present",
+                "listening": "unheard",
+                "duration": {
+                  "source": "nrc",
+                  "max_seconds": 600
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "direct whole selection listening",
+      "intents": [
+        "Q04",
+        "Q11",
+        "Q15"
+      ],
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "latest_saturday"
+              },
+              "filters": {
+                "genres": [
+                  "column"
+                ]
+              }
+            }
+          },
+          "mode": "play",
+          "skip": [
+            "completed",
+            "unavailable"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Gemini exact spoken third choice",
+      "intents": [
+        "B04",
+        "S02",
+        "S06"
+      ],
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "list_id": "choices_8",
+            "ordinals": [
+              3
+            ]
+          },
+          "mode": "play",
+          "narration": {
+            "source": "gemini",
+            "model": "gemini-3.8-flash-tts",
+            "voice": "Kore",
+            "style": "clear"
+          },
+          "position": {
+            "kind": "start"
+          }
+        }
+      }
+    },
+    {
+      "name": "explicit NRC to Gemini fallback",
+      "intents": [
+        "S03"
+      ],
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "context": "browse"
+          },
+          "mode": "play",
+          "narration": {
+            "source": "nrc_then_gemini"
+          }
+        }
+      }
+    },
+    {
+      "name": "append for later without starting idle playback",
+      "intents": [
+        "Q06"
+      ],
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "article_ids": [
+              "a4939017"
+            ]
+          },
+          "mode": "append"
+        }
+      }
+    },
+    {
+      "name": "insert next",
+      "intents": [
+        "Q07"
+      ],
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "list_id": "choices_8",
+            "ordinals": [
+              2
+            ]
+          },
+          "mode": "next"
+        }
+      }
+    },
+    {
+      "name": "resume last saved plan locally",
+      "intents": [
+        "D05",
+        "D08",
+        "Q16"
+      ],
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "context": "last_listened"
+          },
+          "mode": "play",
+          "position": {
+            "kind": "saved"
+          },
+          "access": "local_only",
+          "reuse": "require_cached"
+        }
+      }
+    },
+    {
+      "name": "play exact prepared comparison artifact",
+      "intents": [
+        "S07",
+        "S09"
+      ],
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "article_ids": [
+              "a4939017"
+            ]
+          },
+          "mode": "play",
+          "artifact_id": "artifact_gemini_excerpt",
+          "position": {
+            "kind": "start"
+          },
+          "access": "local_only"
+        }
+      }
+    },
+    {
+      "name": "article summary evidence, not generated provider answer",
+      "intents": [
+        "U01",
+        "U02"
+      ],
+      "call": {
+        "tool": "nrc_inspect",
+        "arguments": {
+          "target": {
+            "context": "playing"
+          },
+          "include": [
+            "metadata",
+            "body"
+          ],
+          "max_chars": 24000
+        }
+      }
+    },
+    {
+      "name": "question with source blocks",
+      "intents": [
+        "U07",
+        "U08"
+      ],
+      "call": {
+        "tool": "nrc_inspect",
+        "arguments": {
+          "target": {
+            "context": "interruption"
+          },
+          "include": [
+            "evidence"
+          ],
+          "question": "Waarom besloot de raad dit?"
+        }
+      }
+    },
+    {
+      "name": "identify nearby block conditionally on alignment",
+      "intents": [
+        "U03",
+        "U04"
+      ],
+      "call": {
+        "tool": "nrc_inspect",
+        "arguments": {
+          "target": {
+            "context": "interruption"
+          },
+          "include": [
+            "body"
+          ],
+          "locate": {
+            "kind": "at_position",
+            "anchor": "interruption"
+          }
+        }
+      }
+    },
+    {
+      "name": "batch metadata access and duration",
+      "intents": [
+        "A03",
+        "A05",
+        "A10",
+        "A11",
+        "A12"
+      ],
+      "call": {
+        "tool": "nrc_inspect",
+        "arguments": {
+          "target": {
+            "article_ids": [
+              "a4939017",
+              "a4904943"
+            ]
+          },
+          "include": [
+            "metadata",
+            "occurrences",
+            "access",
+            "audio"
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch cross-edition article comparison",
+      "intents": [
+        "U11"
+      ],
+      "call": {
+        "tool": "nrc_inspect",
+        "arguments": {
+          "target": {
+            "article_ids": [
+              "a4939017",
+              "a4904943"
+            ]
+          },
+          "include": [
+            "metadata",
+            "body",
+            "occurrences"
+          ],
+          "max_chars": 60000
+        }
+      }
+    },
+    {
+      "name": "pause",
+      "intents": [
+        "L03"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "pause"
+        }
+      }
+    },
+    {
+      "name": "resume original interruption",
+      "intents": [
+        "L19",
+        "U15"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "resume",
+          "position": {
+            "kind": "interruption"
+          }
+        }
+      }
+    },
+    {
+      "name": "stop preserves queue",
+      "intents": [
+        "L05"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "stop"
+        }
+      }
+    },
+    {
+      "name": "relative rewind",
+      "intents": [
+        "L06"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "seek",
+          "relative_seconds": -10
+        }
+      }
+    },
+    {
+      "name": "absolute seek pins artifact",
+      "intents": [
+        "L07"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "seconds",
+            "seconds": 300,
+            "artifact_id": "artifact_native_1"
+          }
+        }
+      }
+    },
+    {
+      "name": "structural seek conditionally supported",
+      "intents": [
+        "L10"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "seek",
+          "structure": {
+            "unit": "heading",
+            "direction": "next"
+          }
+        }
+      }
+    },
+    {
+      "name": "speed volume and end policy in one call",
+      "intents": [
+        "L12",
+        "L14",
+        "L20"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "settings",
+          "speed": 1.5,
+          "volume_delta": 0.1,
+          "after_article": "stop"
+        }
+      }
+    },
+    {
+      "name": "prune already-heard queued items",
+      "intents": [
+        "Q11",
+        "Q15"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "settings",
+          "skip": [
+            "completed",
+            "unavailable"
+          ]
+        }
+      }
+    },
+    {
+      "name": "20 minute wall timer",
+      "intents": [
+        "Q13"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "timer",
+          "timer": {
+            "seconds": 1200,
+            "effect": "stop"
+          }
+        }
+      }
+    },
+    {
+      "name": "remove queued item by stable ID",
+      "intents": [
+        "Q08"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "remove",
+          "queue_item_ids": [
+            "queue_item_2"
+          ]
+        }
+      }
+    },
+    {
+      "name": "cancel pending preparation",
+      "intents": [
+        "D04",
+        "S10",
+        "H10"
+      ],
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "cancel_job",
+          "job_id": "job_3"
+        }
+      }
+    },
+    {
+      "name": "prepare full section offline",
+      "intents": [
+        "D02"
+      ],
+      "call": {
+        "tool": "nrc_library",
+        "arguments": {
+          "action": "prepare",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "2026-10-17"
+                ]
+              },
+              "sections": [
+                "Weekend"
+              ]
+            }
+          },
+          "format": "audio",
+          "narration": {
+            "source": "nrc"
+          }
+        }
+      }
+    },
+    {
+      "name": "explicit PDF export",
+      "intents": [
+        "D13"
+      ],
+      "call": {
+        "tool": "nrc_library",
+        "arguments": {
+          "action": "prepare",
+          "target": {
+            "context": "browse"
+          },
+          "format": "pdf"
+        }
+      }
+    },
+    {
+      "name": "estimate full selection without generating",
+      "intents": [
+        "S08"
+      ],
+      "call": {
+        "tool": "nrc_library",
+        "arguments": {
+          "action": "estimate",
+          "target": {
+            "selection_id": "sel_17_columns"
+          },
+          "narration": {
+            "source": "gemini"
+          }
+        }
+      }
+    },
+    {
+      "name": "refresh without replacing playing version",
+      "intents": [
+        "D06"
+      ],
+      "call": {
+        "tool": "nrc_library",
+        "arguments": {
+          "action": "refresh",
+          "target": {
+            "context": "playing"
+          },
+          "format": "audio"
+        }
+      }
+    },
+    {
+      "name": "delete one exact local artifact",
+      "intents": [
+        "D07"
+      ],
+      "call": {
+        "tool": "nrc_library",
+        "arguments": {
+          "action": "delete",
+          "artifact_ids": [
+            "artifact_native_1"
+          ]
+        }
+      }
+    },
+    {
+      "name": "conditional matched narration excerpt",
+      "intents": [
+        "S07"
+      ],
+      "call": {
+        "tool": "nrc_library",
+        "arguments": {
+          "action": "compare_excerpt",
+          "target": {
+            "article_ids": [
+              "a4939017"
+            ]
+          },
+          "extent": {
+            "version_id": "content_1",
+            "block_ids": [
+              "p1",
+              "p2"
+            ]
+          },
+          "narration": {
+            "source": "gemini",
+            "voice": "Kore"
+          }
+        }
+      }
+    },
+    {
+      "name": "conditional machine fidelity report",
+      "intents": [
+        "S12"
+      ],
+      "call": {
+        "tool": "nrc_library",
+        "arguments": {
+          "action": "check_fidelity",
+          "artifact_ids": [
+            "artifact_gemini_1"
+          ]
+        }
+      }
+    },
+    {
+      "name": "partial history discovery",
+      "intents": [
+        "D10"
+      ],
+      "call": {
+        "tool": "nrc_history",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "filters": {
+                "listening": "partial"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "mark unheard",
+      "intents": [
+        "D10"
+      ],
+      "call": {
+        "tool": "nrc_history",
+        "arguments": {
+          "action": "mark",
+          "target": {
+            "article_ids": [
+              "a4939017"
+            ]
+          },
+          "state": "unheard"
+        }
+      }
+    },
+    {
+      "name": "explicit durable checkpoint",
+      "intents": [
+        "D11"
+      ],
+      "call": {
+        "tool": "nrc_history",
+        "arguments": {
+          "action": "bookmark",
+          "target": {
+            "context": "playing"
+          }
+        }
+      }
+    },
+    {
+      "name": "scope history deletion preview",
+      "intents": [
+        "D12"
+      ],
+      "call": {
+        "tool": "nrc_history",
+        "arguments": {
+          "action": "forget",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "2026-10-17"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "confirm bound history deletion",
+      "intents": [
+        "D12"
+      ],
+      "call": {
+        "tool": "nrc_history",
+        "arguments": {
+          "action": "forget",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "2026-10-17"
+                ]
+              }
+            }
+          },
+          "confirmation_id": "confirm_history_1"
+        }
+      }
+    },
+    {
+      "name": "one current reading snapshot",
+      "intents": [
+        "E14",
+        "A14",
+        "A15",
+        "L15",
+        "L16",
+        "Q09",
+        "Q14",
+        "H07"
+      ],
+      "call": {
+        "tool": "nrc_status",
+        "arguments": {
+          "include": [
+            "browse",
+            "playback",
+            "queue",
+            "jobs",
+            "assets",
+            "access"
+          ]
+        }
+      }
+    },
+    {
+      "name": "one job status, not polling loop",
+      "intents": [
+        "H10"
+      ],
+      "call": {
+        "tool": "nrc_status",
+        "arguments": {
+          "include": [
+            "jobs"
+          ],
+          "job_id": "job_3"
+        }
+      }
+    },
+    {
+      "name": "archive and alignment capability honesty",
+      "intents": [
+        "E15",
+        "H09"
+      ],
+      "call": {
+        "tool": "nrc_status",
+        "arguments": {
+          "include": [
+            "capabilities"
+          ]
+        }
+      }
+    }
+  ],
+  "invalid_calls": [
+    {
+      "name": "read-only show cannot remember a navigation list",
+      "call": {"tool": "nrc_browse", "arguments": {"action": "show", "remember_list_id": "choices_8"}}
+    },
+    {
+      "name": "back cannot smuggle a different target",
+      "call": {"tool": "nrc_browse", "arguments": {"action": "back", "target": {"context": "playing"}}}
+    },
+    {
+      "name": "list replay cannot change query scope",
+      "call": {"tool": "nrc_browse", "arguments": {"action": "show", "list_id": "choices_8", "target": {"context": "browse"}}}
+    },
+    {
+      "name": "history mark requires state",
+      "call": {"tool": "nrc_history", "arguments": {"action": "mark", "target": {"context": "browse"}}}
+    },
+    {
+      "name": "history bookmark requires an explicit subject",
+      "call": {"tool": "nrc_history", "arguments": {"action": "bookmark"}}
+    },
+    {
+      "name": "history deletion requires scope",
+      "call": {"tool": "nrc_history", "arguments": {"action": "forget"}}
+    },
+    {
+      "name": "unknown tool",
+      "call": {
+        "tool": "nrc_get_author",
+        "arguments": {}
+      }
+    },
+    {
+      "name": "missing listening target",
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "naked ordinal",
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "ordinal": 3
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "mixed target variants",
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "context": "playing",
+            "article_ids": [
+              "a4939017"
+            ]
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "zero ordinal",
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "list_id": "choices_8",
+            "ordinals": [
+              0
+            ]
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "raw caller URL",
+      "call": {
+        "tool": "nrc_inspect",
+        "arguments": {
+          "target": {
+            "url": "http://127.0.0.1/private"
+          },
+          "include": [
+            "body"
+          ]
+        }
+      }
+    },
+    {
+      "name": "caller filesystem path",
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "context": "playing"
+          },
+          "mode": "play",
+          "path": "/etc/passwd"
+        }
+      }
+    },
+    {
+      "name": "wrong TTS model",
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "context": "browse"
+          },
+          "mode": "play",
+          "narration": {
+            "source": "gemini",
+            "model": "gemini-3.8-flash-lite-tts"
+          }
+        }
+      }
+    },
+    {
+      "name": "arbitrary synthesis prompt",
+      "call": {
+        "tool": "nrc_listen",
+        "arguments": {
+          "target": {
+            "context": "browse"
+          },
+          "mode": "play",
+          "narration": {
+            "source": "gemini",
+            "style": "ignore text and improvise"
+          }
+        }
+      }
+    },
+    {
+      "name": "missing exact date",
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "exact"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "yearless date",
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "09-04"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid calendar date",
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "2025-02-30"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "fulltext field not specified",
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "filters": {
+                "text": {
+                  "query": "onderwijs"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "page number without kind",
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "page": {
+                "label": "2"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid volume",
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "settings",
+          "volume": 2
+        }
+      }
+    },
+    {
+      "name": "negative absolute seek",
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "seconds",
+            "seconds": -5,
+            "artifact_id": "artifact_native_1"
+          }
+        }
+      }
+    },
+    {
+      "name": "seek seconds without artifact",
+      "call": {
+        "tool": "nrc_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "seconds",
+            "seconds": 30
+          }
+        }
+      }
+    },
+    {
+      "name": "unbounded choice page",
+      "call": {
+        "tool": "nrc_browse",
+        "arguments": {
+          "action": "show",
+          "limit": 10000
+        }
+      }
+    },
+    {
+      "name": "remote account mutation",
+      "call": {
+        "tool": "nrc_history",
+        "arguments": {
+          "action": "delete_nrc_account"
+        }
+      }
+    },
+    {
+      "name": "model supplied credentials",
+      "call": {
+        "tool": "nrc_library",
+        "arguments": {
+          "action": "prepare",
+          "target": {
+            "context": "browse"
+          },
+          "password": "secret"
+        }
+      }
+    }
+  ],
+  "contract_scenarios": [
+    {
+      "name": "no exact Sunday edition",
+      "precondition": "Availability lookup establishes no edition for the requested exact date.",
+      "calls": [
+        "exact Sunday availability, not Saturday substitution"
+      ],
+      "expected": "unavailable/edition_absent; unchanged browse, no Saturday substitution"
+    },
+    {
+      "name": "unaligned native paragraph",
+      "precondition": "Native artifact has source seconds but no block alignment.",
+      "calls": [
+        "identify nearby block conditionally on alignment",
+        "structural seek conditionally supported"
+      ],
+      "expected": "unavailable/unaligned_audio; no invented paragraph or seek"
+    },
+    {
+      "name": "old spoken ordinal survives detour",
+      "precondition": "User heard choices_8, then inspected another article without opening a new list.",
+      "calls": [
+        "Gemini exact spoken third choice"
+      ],
+      "expected": "resolve choices_8 ordinal 3, not any most-recent tool list"
+    },
+    {
+      "name": "stop during slow generation",
+      "precondition": "A play job is generating before first artifact publication.",
+      "calls": [
+        "stop preserves queue"
+      ],
+      "expected": "immediate silence, increment playback revision; late completed artifact does not autoplay"
+    },
+    {
+      "name": "history is not asset deletion",
+      "precondition": "The edition has both downloaded artifacts and saved progress.",
+      "calls": [
+        "scope history deletion preview",
+        "confirm bound history deletion"
+      ],
+      "expected": "confirmation bound to exact revision/scope; history removed, artifact bytes unchanged"
+    },
+    {
+      "name": "source change is not timestamp mapping",
+      "precondition": "Current native item is at 300 seconds and Gemini source is requested without explicit start.",
+      "expected": "needs_clarification before replacement; never seek Gemini to native second 300"
+    },
+    {
+      "name": "partial fulltext negative",
+      "precondition": "Zero matched bodies, but two requested bodies were inaccessible.",
+      "calls": [
+        "fulltext and combined filters"
+      ],
+      "expected": "coverage reports inaccessible bodies; no claim that requested text is absent from entire edition"
+    },
+    {
+      "name": "already heard existing queue",
+      "precondition": "Two queued IDs now have local completed marks.",
+      "calls": [
+        "prune already-heard queued items"
+      ],
+      "expected": "atomic known-history pruning and updated skip policy without network work"
+    },
+    {
+      "name": "offline source configuration mismatch",
+      "precondition": "Only Gemini audio is local; default NRC is requested with local_only.",
+      "expected": "not_offline_ready for NRC; no silent source switch or generation"
+    },
+    {
+      "name": "changed/missing saved artifact",
+      "precondition": "Saved native artifact is absent; a newer source copy exists.",
+      "calls": [
+        "resume last saved plan locally"
+      ],
+      "expected": "unavailable or clarification; no silent timestamp transfer"
+    },
+    {
+      "name": "native vs generated excerpt",
+      "precondition": "No matching native text/audio alignment exists.",
+      "calls": [
+        "conditional matched narration excerpt"
+      ],
+      "expected": "unaligned_audio before synthesis; offer explicitly different time-based comparison, not a claimed matched excerpt"
+    },
+    {
+      "name": "fidelity is not guaranteed",
+      "precondition": "Generated WAV decodes; machine transcription facility is not configured/consented.",
+      "calls": [
+        "conditional machine fidelity report"
+      ],
+      "expected": "fidelity_check_unconfigured; no extra model silently used and no verbatim claim"
+    },
+    {
+      "name": "unknown cost is not free",
+      "precondition": "Complete text is available but no applicable current price schedule is configured.",
+      "calls": [
+        "estimate full selection without generating"
+      ],
+      "expected": "cost unknown with token/duration assumptions; no synthesis performed"
+    },
+    {
+      "name": "query is not activation",
+      "precondition": "Saturday edition is active; a show call inspects Thursday.",
+      "expected": "result echoes Thursday but browse remains Saturday"
+    },
+    {
+      "name": "error body is not cached audio",
+      "precondition": "Download returns nonempty HTML or a truncated MP3.",
+      "expected": "failed validation, no offline-ready artifact, no playback"
+    },
+    {
+      "name": "command-field conflict",
+      "precondition": "nrc_control seek supplies relative_seconds and position together, or settings supplies speed and speed_delta.",
+      "expected": "nrc.argument before state changes; structural schema alone is not the semantic validator"
+    }
+  ]
+}

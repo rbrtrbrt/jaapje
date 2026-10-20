@@ -11,6 +11,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "curl-cffi>=0.15.0",
     "selectolax>=0.4.10",
+    "jsonschema>=4.26,<5",
 ]
 
 [project.scripts]

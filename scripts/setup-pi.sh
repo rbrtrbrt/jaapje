@@ -259,6 +259,8 @@ SYSTEM_PACKAGES=(
     python3-dev
     libasound2-dev
     dfu-util
+    ffmpeg
+    poppler-utils
 )
 
 PACKAGES_TO_INSTALL=()

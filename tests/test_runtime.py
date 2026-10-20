@@ -38,6 +38,7 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
             self.sent = asyncio.Event()
             self.capture = []
             self.responses = []
+            self.tool_done = asyncio.Event()
 
         async def send_realtime_input(self, *, audio):
             self.capture.append(audio.data)
@@ -45,6 +46,7 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
 
         async def send_tool_response(self, *, function_responses):
             self.responses.extend(function_responses)
+            self.tool_done.set()
 
         async def receive(self):
             # Drive the real full-duplex callback and sender on every new session.
@@ -67,6 +69,8 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
                         function_calls=[types.FunctionCall(name="get_time", id="clock", args={})]
                     )
                 )
+                # BLOCKING Live tools resume model output after the response.
+                await self.tool_done.wait()
                 yield types.LiveServerMessage(
                     server_content=types.LiveServerContent(
                         input_transcription=types.Transcription(text="Nog een vraag"),
@@ -271,7 +275,7 @@ def test_startup_failure_releases_audio_and_reports_final_health(monkeypatch):
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_operator_signals_exit_cleanly_without_hardware(signum):
+def test_operator_signals_exit_cleanly_without_hardware(signum, tmp_path):
     # Real process signals exercise main's installed handlers and final ownership,
     # not a direct invocation of a signal callback.
     script = """
@@ -298,7 +302,11 @@ m.main()
         text=True,
         capture_output=True,
         timeout=10,
-        env={**os.environ, "PERSONALITY_PATH": str(Path(__file__).parents[1] / "personality.txt")},
+        env={
+            **os.environ,
+            "PERSONALITY_PATH": str(Path(__file__).parents[1] / "personality.txt"),
+            "NRC_DATA_DIR": str(tmp_path / "nrc"),
+        },
     )
     assert result.returncode == 0, result.stderr
     finals = [
