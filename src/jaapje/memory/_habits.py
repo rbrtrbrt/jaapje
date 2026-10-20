@@ -18,6 +18,7 @@ changed here. Only the nightly job writes habits; no live tool does.
 """
 
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -34,7 +35,8 @@ _COMMENT_CLOSE = "-->"
 _SUFFIX = re.compile(
     r"_\([ \t]*(?P<count>[0-9]+)x,[ \t]*laatst[ \t]+(?P<last>[0-9-]+)[ \t]*\)_[ \t]*$"
 )
-_TOKEN = re.compile(r"[a-z0-9][a-z0-9_.\-]*")
+TOKEN = re.compile(r"[a-z0-9][a-z0-9_.\-]*")
+"""Habit ids, pattern keys and source event ids."""
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _NAME = re.compile(r"[a-z][a-z0-9_]*")
 _RESERVED = ("id", "key", "dates", "state")
@@ -105,6 +107,22 @@ class HabitLine:
             return self.marker == "authoritative"
         return not self.has_comment or self.state == "active"
 
+    @property
+    def prose(self) -> str:
+        """The line's own words: no structure, markers, suffix or comment."""
+        return self.raw[self.prefix.text : self.text_end - self.start]
+
+    @property
+    def normalized(self) -> str:
+        """``prose`` for exact-duplicate detection (see ``normalize_text``)."""
+        return normalize_text(self.prose)
+
+
+def normalize_text(text: str) -> str:
+    """Unicode-compatibility-folded, case-folded text with whitespace runs
+    collapsed: equal spellings match, synonyms and paraphrases do not."""
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
 
 def parse_topic(text: str) -> tuple[HabitLine, ...]:
     """Every line of ``text`` (blank lines and headings included), in order."""
@@ -147,11 +165,11 @@ def _parse_line(offset: int, line: str) -> HabitLine:
 
 
 def _evidence(match: re.Match[str]) -> Evidence | None:
-    count, last = int(match["count"]), _iso_date(match["last"])
+    count, last = int(match["count"]), iso_date(match["last"])
     return Evidence(count, last) if count >= 1 and last is not None else None
 
 
-def _iso_date(text: str) -> date | None:
+def iso_date(text: str) -> date | None:
     """A calendar-valid ``YYYY-MM-DD`` (not ISO's other spellings)."""
     if not _DATE.fullmatch(text):
         return None
@@ -194,9 +212,9 @@ def _metadata(pairs: list[tuple[str, str]]) -> HabitMetadata | None:
     if any(name not in values for name in _RESERVED):
         return None
     habit_id, key = values["id"], values["key"]
-    if not _TOKEN.fullmatch(habit_id) or not _TOKEN.fullmatch(key):
+    if not TOKEN.fullmatch(habit_id) or not TOKEN.fullmatch(key):
         return None
-    dates = [_iso_date(item.strip()) for item in values["dates"].split(",")]
+    dates = [iso_date(item.strip()) for item in values["dates"].split(",")]
     valid = [item for item in dates if item is not None]
     if len(valid) != len(dates) or len(set(valid)) != len(valid):
         return None

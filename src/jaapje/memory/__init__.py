@@ -11,6 +11,24 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 
 from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
 from ._books import UpdateBookProgress
+from ._habit_merge import (
+    HabitObservation,
+    HabitPlan,
+    HabitSnapshot,
+    ProtectedLine,
+    Rejection,
+    SourceEvent,
+    merge_habits,
+    protected_habit_lines,
+)
+from ._habit_publish import (
+    HabitLearning,
+    HabitPublication,
+    learn_habits,
+    load_observations,
+    publish_habits,
+    read_habits,
+)
 from ._newspapers import SUPPORTED_NEWSPAPERS, SetNewspaperProgress
 from ._notes import AddNote, RemoveNote
 from ._people import SetPersonFact
@@ -27,6 +45,11 @@ __all__ = [
     "AdminRecord",
     "AddNote",
     "SUPPORTED_NEWSPAPERS",
+    "HabitLearning",
+    "HabitObservation",
+    "HabitPlan",
+    "HabitPublication",
+    "HabitSnapshot",
     "JsonScalar",
     "MemoryCommand",
     "MemoryContext",
@@ -40,4 +63,13 @@ __all__ = [
     "SetNewspaperProgress",
     "SetPreference",
     "UpdateBookProgress",
+    "ProtectedLine",
+    "Rejection",
+    "SourceEvent",
+    "learn_habits",
+    "load_observations",
+    "merge_habits",
+    "protected_habit_lines",
+    "publish_habits",
+    "read_habits",
 ]

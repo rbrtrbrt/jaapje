@@ -1,0 +1,509 @@
+import fcntl
+import json
+import os
+import random
+from collections.abc import Callable
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import pytest
+
+from jaapje.memory import (
+    HabitObservation,
+    MemoryStore,
+    SourceEvent,
+    _habit_publish,
+    learn_habits,
+    load_observations,
+    merge_habits,
+    protected_habit_lines,
+    publish_habits,
+    read_habits,
+)
+from jaapje.memory._habits import parse_topic, usable
+from jaapje.memory._storage import StorageError
+
+NOW = datetime(2026, 10, 20, 3, 0, tzinfo=UTC)
+CUTOFF = date(2026, 10, 20)
+D1, D2, D3, D4 = (date(2026, 10, day) for day in (11, 12, 13, 14))
+TROUW = (
+    "- Leest 's ochtends Trouw. _(1x, laatst 2026-10-01)_ "
+    "<!-- habit:id=h1; key=newspaper.morning; dates=2026-10-01; state=active -->"
+)
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    root = tmp_path / "memory"
+    assert MemoryStore(root).initialize(NOW).status == "ok"
+    return root
+
+
+def write_topic(root: Path, name: str, body: str, *, crlf: bool = False) -> bytes:
+    path = root / "habits" / name
+    heading = path.read_text(encoding="utf-8").splitlines()[0]
+    text = f"{heading}\n{body}\n"
+    data = (text.replace("\n", "\r\n") if crlf else text).encode("utf-8")
+    path.write_bytes(data)
+    return data
+
+
+def topic(root: Path, name: str) -> str:
+    return (root / "habits" / name).read_text(encoding="utf-8")
+
+
+def habit_lines(root: Path, name: str):
+    return [line for line in parse_topic(topic(root, name)) if line.metadata]
+
+
+def observe(
+    root: Path,
+    key: str,
+    text: str,
+    operation: str,
+    days: list[date],
+    *,
+    topic_name: str = "kranten",
+    target: str | None = None,
+    new_id: str | None = None,
+    events: list[str] | None = None,
+    relations: dict[str, str] | None = None,
+) -> HabitObservation:
+    """A validated observation assessing every protected line as unrelated."""
+    ids = events or [f"{key}-{day.isoformat()}" for day in days]
+    if relations is None:
+        snapshot = read_habits(root)
+        relations = {line.line_id: "unrelated" for line in protected_habit_lines(snapshot)}
+    return HabitObservation(
+        pattern_key=key,
+        topic=topic_name,
+        text=text,
+        operation=operation,  # type: ignore[arg-type]
+        evidence=tuple(SourceEvent(event, day) for event, day in zip(ids, days, strict=True)),
+        relations=relations,
+        target=target,
+        new_id=new_id,
+    )
+
+
+def challenge(root: Path, key: str, text: str, day: date, new_id: str) -> HabitObservation:
+    return observe(root, key, text, "CONFLICT", [day], target="h1", new_id=new_id)
+
+
+# --- evidence and replay ---------------------------------------------------
+
+
+def test_a_replayed_day_or_overlapping_window_does_not_double_count(root: Path) -> None:
+    add = observe(root, "radio.evening", "Luistert 's avonds naar Radio 1.", "ADD", [D1, D1],
+                  topic_name="radio", new_id="h7", events=["e1", "e2"])  # fmt: skip
+
+    first = learn_habits(root, [add], CUTOFF)
+    replay = learn_habits(root, [add], CUTOFF)
+    overlap = learn_habits(root, [observe(root, "radio.evening", "Luistert naar Radio 1.", "ADD",
+                                          [D1, D2], topic_name="radio", new_id="h8",
+                                          events=["e2", "e3"])], CUTOFF)  # fmt: skip
+
+    assert first.publication.outcome == "published"
+    assert replay.publication.outcome == "unchanged"
+    assert overlap.publication.published == ("habits/radio",)
+    (line,) = habit_lines(root, "radio.md")
+    assert line.prose == "Luistert 's avonds naar Radio 1."
+    assert line.suffix is not None and line.suffix.count == 2 and line.suffix.last == D2
+    assert line.metadata is not None
+    assert (line.metadata.habit_id, line.metadata.dates) == ("h7", (D1, D2))
+    assert dict(line.metadata.extra)["events"] == "e1,e2,e3"
+
+
+def test_none_adds_only_unseen_dates_and_update_rewords_without_corroborating(
+    root: Path,
+) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    reinforce = observe(root, "newspaper.morning", "Leest Trouw.", "NONE", [D1, D2], target="h1")
+    reword = observe(root, "newspaper.morning", "Leest 's ochtends eerst Trouw.", "UPDATE", [D3],
+                     target="h1", events=["u1"])  # fmt: skip
+
+    learn_habits(root, [reinforce, reword], CUTOFF)
+    replayed = learn_habits(
+        root,
+        [
+            observe(
+                root,
+                "newspaper.morning",
+                "Leest Trouw anders.",
+                "UPDATE",
+                [D3],
+                target="h1",
+                events=["u1"],
+            )
+        ],  # fmt: skip
+        CUTOFF,
+    )
+
+    (line,) = habit_lines(root, "kranten.md")
+    assert line.prose == "Leest 's ochtends eerst Trouw."
+    assert line.metadata is not None and line.metadata.habit_id == "h1"
+    assert line.metadata.dates == (date(2026, 10, 1), D1, D2)
+    assert line.suffix is not None and (line.suffix.count, line.suffix.last) == (3, D2)
+    assert replayed.publication.outcome == "unchanged"
+
+
+def test_evidence_after_the_frozen_cutoff_is_refused(root: Path) -> None:
+    future = observe(root, "radio.night", "Luistert 's nachts.", "ADD", [CUTOFF],
+                     topic_name="radio", new_id="h2")  # fmt: skip
+
+    plan = merge_habits(read_habits(root), [future], CUTOFF)
+
+    assert not plan.texts
+    assert plan.rejection_counts() == {"future_evidence": 1}
+
+
+# --- challengers -------------------------------------------------------------
+
+
+def test_three_dates_corroborate_one_challenger_without_deleting_either_line(
+    root: Path,
+) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    nrc = "Leest 's ochtends NRC."
+
+    learn_habits(root, [challenge(root, "newspaper.nrc", nrc, D1, "h2")], CUTOFF)
+    learn_habits(root, [challenge(root, "newspaper.nrc", nrc, D2, "h3")], CUTOFF)
+    pending = topic(root, "kranten.md")
+    learn_habits(root, [challenge(root, "newspaper.nrc", nrc, D3, "h4")], CUTOFF)
+
+    trouw = "- Leest 's ochtends Trouw. _(1x, laatst 2026-10-01)_"
+    assert usable(pending) == f"# Kranten\n{trouw}\n"
+    old, new = habit_lines(root, "kranten.md")
+    assert (old.prose, old.state, new.prose, new.state) == (
+        "Leest 's ochtends Trouw.", "superseded", nrc, "active"
+    )  # fmt: skip
+    assert new.metadata is not None and new.metadata.habit_id == "h2"
+    assert usable(topic(root, "kranten.md")) == f"# Kranten\n- {nrc} _(3x, laatst 2026-10-13)_\n"
+
+
+def test_three_same_day_events_or_different_alternatives_do_not_supersede(
+    root: Path,
+) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    same_day = observe(root, "newspaper.nrc", "Leest NRC.", "CONFLICT", [D1, D1, D1],
+                       target="h1", new_id="h2", events=["e1", "e2", "e3"])  # fmt: skip
+    alternatives = [
+        challenge(root, f"newspaper.{name}", f"Leest {name}.", day, f"h{index}")
+        for index, (name, day) in enumerate(
+            [("volkskrant", D2), ("parool", D3), ("telegraaf", D4)], start=3
+        )
+    ]
+
+    learn_habits(root, [same_day, *alternatives], CUTOFF)
+
+    lines = habit_lines(root, "kranten.md")
+    assert [line.state for line in lines] == ["active", "pending", "pending", "pending", "pending"]
+    assert all(line.suffix and line.suffix.count == 1 for line in lines[1:])
+    assert usable(topic(root, "kranten.md")) == (
+        "# Kranten\n- Leest 's ochtends Trouw. _(1x, laatst 2026-10-01)_\n"
+    )
+
+
+def test_corroboration_never_supersedes_a_protected_predecessor(root: Path) -> None:
+    write_topic(root, "kranten.md", TROUW.replace("- ", "- !!! ", 1))
+
+    plan = merge_habits(
+        read_habits(root),
+        [challenge(root, "newspaper.nrc", "Leest NRC.", day, "h2") for day in (D1, D2, D3)],
+        CUTOFF,
+    )
+
+    assert not plan.texts
+    assert plan.rejection_counts() == {"protected_target": 3}
+
+
+# --- protection ----------------------------------------------------------------
+
+
+def test_nested_marked_lines_keep_every_byte(root: Path) -> None:
+    marked = [
+        "> - !!! Leest  zondags de Volkskrant.   _(9x, laatst 2026-01-02)_ "
+        "<!-- habit:id=h5; key=newspaper.sunday; dates=2026-01-02; state=pending -->",
+        "  * XXX Leest het AD. <!-- habit:id=h6; key=newspaper.ad; dates=; state=bezig -->",
+        "1. > !!!xxx Café-krant\t ",
+    ]
+    original = write_topic(root, "kranten.md", "\n".join([TROUW, *marked]), crlf=True)
+    add = observe(root, "newspaper.evening", "Leest 's avonds de krant na.", "ADD", [D1],
+                  new_id="h9")  # fmt: skip
+
+    result = learn_habits(root, [add, observe(root, "newspaper.morning", "x", "NONE", [D1],
+                                              target="h1")], CUTOFF)  # fmt: skip
+
+    data = (root / "habits" / "kranten.md").read_bytes()
+    assert result.publication.published == ("habits/kranten",)
+    for line in marked:
+        assert f"\r\n{line}\r\n".encode() in data
+    assert data.startswith(original[: original.index(b"\r\n") + 2])
+    assert data.endswith(b"state=active -->\r\n")
+    assert (root / "habits" / "kranten.md.bak").read_bytes() == original
+
+
+def test_known_rejected_identities_and_text_are_blocked_across_topics(root: Path) -> None:
+    write_topic(
+        root,
+        "kranten.md",
+        "- xxx Leest  de  Telegraaf. "
+        "<!-- habit:id=h4; key=newspaper.telegraaf; dates=2026-10-01; state=active -->",
+    )
+    candidates = [
+        observe(root, "newspaper.telegraaf", "Leest graag kranten.", "ADD", [D1],
+                topic_name="boeken", new_id="h10"),
+        observe(root, "boeken.telegraaf", "LEEST de Telegraaf.", "ADD", [D1],
+                topic_name="boeken", new_id="h11"),
+        observe(root, "boeken.new", "Leest detectives.", "ADD", [D1], topic_name="boeken",
+                new_id="h4"),
+        observe(root, "boeken.thrillers", "Leest thrillers.", "ADD", [D1], topic_name="boeken",
+                new_id="h12"),
+    ]  # fmt: skip
+
+    result = learn_habits(root, candidates, CUTOFF)
+
+    assert result.plan.rejection_counts() == {
+        "protected_identity": 2,
+        "protected_text": 1,
+    }
+    assert result.plan.accepted == ("boeken.thrillers",)
+    assert [line.prose for line in habit_lines(root, "boeken.md")] == ["Leest thrillers."]
+
+
+@pytest.mark.parametrize(
+    ("relation", "reason"),
+    [
+        ("uncertain", "uncertain_assessment"),
+        (None, "missing_assessment"),
+        ("same", "protected_conflict"),
+        ("contradicts", "protected_conflict"),
+        ("misschien", "inconsistent_assessment"),
+    ],
+)
+def test_a_doubtful_candidate_is_excluded_while_an_unrelated_one_publishes(
+    root: Path, relation: str | None, reason: str
+) -> None:
+    write_topic(root, "_dagritme.md", "- !!! Doet om 14:00 een middagdutje.")
+    (line_id,) = [line.line_id for line in protected_habit_lines(read_habits(root))]
+    relations = {} if relation is None else {line_id: relation}
+    doubtful = observe(root, "nap.late", "Slaapt 's middags lang.", "ADD", [D1],
+                       topic_name="dagritme", new_id="h2", relations=relations)  # fmt: skip
+    unrelated = observe(root, "phone.sunday", "Belt zondags met Wim.", "ADD", [D1],
+                        topic_name="telefoon", new_id="h3")  # fmt: skip
+
+    result = learn_habits(root, [doubtful, unrelated], CUTOFF)
+
+    assert result.plan.rejection_counts() == {reason: 1}
+    assert result.publication.published == ("habits/telefoon",)
+    assert "Slaapt" not in topic(root, "_dagritme.md")
+
+
+def test_same_against_a_rejected_line_is_refused_but_contradicting_it_is_allowed(
+    root: Path,
+) -> None:
+    write_topic(root, "radio.md", "- xxx Luistert naar Radio 538.")
+    (line_id,) = [line.line_id for line in protected_habit_lines(read_habits(root))]
+    same = observe(root, "radio.pop", "Luistert naar popmuziek.", "ADD", [D1],
+                   topic_name="radio", new_id="h2", relations={line_id: "same"})  # fmt: skip
+    opposite = observe(root, "radio.classic", "Luistert naar Radio 4.", "ADD", [D1],
+                       topic_name="radio", new_id="h3", relations={line_id: "contradicts"})  # fmt: skip
+
+    plan = merge_habits(read_habits(root), [same, opposite], CUTOFF)
+
+    assert plan.rejection_counts() == {"rejected_match": 1}
+    assert plan.accepted == ("radio.classic",)
+
+
+@pytest.mark.parametrize("second", ["conflict", "rival"])
+def test_incompatible_operations_on_one_target_are_all_refused(root: Path, second: str) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    reword = observe(root, "newspaper.morning", "Leest Trouw bij het ontbijt.", "UPDATE", [D1],
+                     target="h1")  # fmt: skip
+    others = {
+        "conflict": challenge(root, "newspaper.nrc", "Leest NRC.", D2, "h2"),
+        "rival": observe(root, "newspaper.morning", "Leest Trouw aan tafel.", "UPDATE", [D3],
+                         target="h1"),
+    }  # fmt: skip
+
+    plan = merge_habits(read_habits(root), [reword, others[second]], CUTOFF)
+
+    assert not plan.texts
+    assert plan.rejection_counts() == {"incompatible_operations": 2}
+
+
+def test_merge_is_independent_of_observation_order(root: Path) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    observations = [
+        challenge(root, "newspaper.nrc", "Leest NRC.", D1, "h2"),
+        observe(root, "newspaper.morning", "Leest Trouw.", "NONE", [D2], target="h1"),
+        observe(root, "radio.a", "Luistert naar Radio 1.", "ADD", [D3], topic_name="radio",
+                new_id="h3"),
+        observe(root, "radio.b", "Luistert naar Radio 2.", "ADD", [D1], topic_name="radio",
+                new_id="h4"),
+        observe(root, "radio.c", "Luistert naar Radio 1.", "ADD", [D2], topic_name="radio",
+                new_id="h5"),
+    ]  # fmt: skip
+    snapshot = read_habits(root)
+    expected = merge_habits(snapshot, observations, CUTOFF)
+
+    for seed in range(5):
+        shuffled = observations[:]
+        random.Random(seed).shuffle(shuffled)
+        assert merge_habits(snapshot, shuffled, CUTOFF) == expected
+    assert expected.rejection_counts() == {"duplicate_text": 1}
+
+
+# --- publication ----------------------------------------------------------------
+
+
+def test_partial_multi_topic_failure_is_reported_and_replay_safe(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = json.dumps([
+        {"pattern_key": "newspaper.evening", "destination_topic": "kranten",
+         "text_nl": "Leest 's avonds het nieuws na.", "operation": "ADD", "new_habit_id": "h1",
+         "evidence": [{"event_id": "e1", "date": "2026-10-11"}], "relations": {}},
+        {"pattern_key": "books.detective", "destination_topic": "boeken",
+         "text_nl": "Luistert detectives.", "operation": "ADD", "new_habit_id": "h2",
+         "evidence": [{"event_id": "e2", "date": "2026-10-12"}], "relations": {}},
+    ])  # fmt: skip
+    observations = load_observations(fixture)
+    real = _habit_publish.write_atomic
+
+    def full_disk(dir_fd: int, name: str, data: bytes) -> None:
+        if name == "boeken.md":
+            raise StorageError("storage_full")
+        real(dir_fd, name, data)
+
+    monkeypatch.setattr(_habit_publish, "write_atomic", full_disk)
+    first = learn_habits(root, observations, CUTOFF)
+    monkeypatch.setattr(_habit_publish, "write_atomic", real)
+    kranten = (root / "habits" / "kranten.md").read_bytes()
+    backup = (root / "habits" / "kranten.md.bak").read_bytes()
+    second = learn_habits(root, observations, CUTOFF)
+
+    assert first.publication.outcome == "partial"
+    assert first.publication.published == ("habits/kranten",)
+    assert first.publication.failed == (("habits/boeken", "storage_full"),)
+    assert second.publication.published == ("habits/boeken",)
+    assert (root / "habits" / "kranten.md").read_bytes() == kranten
+    assert (root / "habits" / "kranten.md.bak").read_bytes() == backup
+    assert backup == b"# Kranten\n"
+    assert (root / "habits" / "boeken.md.bak").read_bytes() == b"# Boeken\n"
+    for name in ("kranten.md", "boeken.md"):
+        (line,) = habit_lines(root, name)
+        assert line.suffix is not None and line.suffix.count == 1
+
+
+def _edit_other_topic(root: Path) -> None:
+    write_topic(root, "telefoon.md", "- Belt graag.")
+
+
+def _pin_other_topic(root: Path) -> None:
+    (root / "habits" / "boeken.md").rename(root / "habits" / "_boeken.md")
+
+
+def _record_reset(root: Path) -> None:
+    (root / "habit-analysis.md").write_text("- floor radio.evening: 2026-10-19\n")
+
+
+def _replace_directory(root: Path) -> None:
+    habits = root / "habits"
+    habits.rename(root / "old-habits")
+    habits.mkdir()
+    for item in (root / "old-habits").iterdir():
+        (habits / item.name).write_bytes(item.read_bytes())
+
+
+@pytest.mark.parametrize(
+    "change", [_edit_other_topic, _pin_other_topic, _record_reset, _replace_directory]
+)
+def test_any_change_to_the_planned_snapshot_aborts_publication(
+    root: Path, change: Callable[[Path], None]
+) -> None:
+    add = observe(root, "radio.evening", "Luistert 's avonds.", "ADD", [D1],
+                  topic_name="radio", new_id="h1")  # fmt: skip
+    plan = merge_habits(read_habits(root), [add], CUTOFF)
+    change(root)
+
+    publication = publish_habits(root, plan)
+
+    assert (publication.outcome, publication.reason) == ("invalidated", "record_changed")
+    assert topic(root, "radio.md") == "# Radio\n"
+    assert not (root / "habits" / "radio.md.bak").exists()
+
+
+def test_a_held_writer_lock_publishes_nothing(root: Path) -> None:
+    add = observe(root, "radio.evening", "Luistert 's avonds.", "ADD", [D1],
+                  topic_name="radio", new_id="h1")  # fmt: skip
+    plan = merge_habits(read_habits(root), [add], CUTOFF)
+    descriptor = os.open(root / ".lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        publication = publish_habits(root, plan)
+    finally:
+        os.close(descriptor)
+
+    assert (publication.outcome, publication.reason) == ("failed", "locked")
+    assert topic(root, "radio.md") == "# Radio\n"
+
+
+def test_deleting_a_learned_habit_floors_its_pre_reset_evidence(root: Path) -> None:
+    def add(days: list[date], new_id: str) -> HabitObservation:
+        return observe(root, "radio.evening", "Luistert 's avonds.", "ADD", days,
+                       topic_name="radio", new_id=new_id)  # fmt: skip
+
+    learn_habits(root, [add([D1], "h1")], date(2026, 10, 12))
+    write_topic(root, "radio.md", "")  # the caregiver deletes the learned line
+    resurrect = learn_habits(root, [add([D1, D2], "h2")], CUTOFF)
+    later = learn_habits(root, [add([D2, CUTOFF], "h3")], date(2026, 10, 21))
+
+    assert resurrect.plan.rejection_counts() == {"before_floor": 1}
+    assert "- floor radio.evening: 2026-10-19" in (root / "habit-analysis.md").read_text()
+    (line,) = habit_lines(root, "radio.md")
+    assert line.metadata is not None and line.metadata.habit_id == "h3"
+    assert line.metadata.dates == (CUTOFF,)
+    assert later.publication.published == ("habits/radio",)
+
+
+def test_removed_metadata_cannot_fabricate_or_receive_evidence(root: Path) -> None:
+    learn_habits(
+        root,
+        [
+            observe(
+                root,
+                "radio.evening",
+                "Luistert 's avonds.",
+                "ADD",
+                [D1],
+                topic_name="radio",
+                new_id="h1",
+            )
+        ],  # fmt: skip
+        CUTOFF,
+    )
+    write_topic(root, "radio.md", "- Luistert 's avonds. _(5x, laatst 2026-10-11)_")
+
+    plan = merge_habits(
+        read_habits(root),
+        [observe(root, "radio.evening", "Luistert 's avonds.", "NONE", [D2], target="h1")],
+        CUTOFF,
+    )
+
+    assert plan.rejection_counts() == {"unknown_target": 1}
+    assert not plan.texts
+
+
+def test_corrupt_analysis_state_is_refused(root: Path) -> None:
+    (root / "habit-analysis.md").write_text("# Gewoonte-analyse\n- floor x: gisteren\n")
+
+    with pytest.raises(StorageError) as error:
+        read_habits(root)
+
+    assert error.value.category == "state_corrupt"
+
+
+def test_fixture_shape_errors_are_refused() -> None:
+    with pytest.raises(ValueError, match="operation"):
+        load_observations('[{"operation": "DELETE"}]')
