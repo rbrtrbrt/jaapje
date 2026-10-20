@@ -10,6 +10,7 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 """
 
 from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
+from ._admin_edit import AdminCommand, EditRecord, MarkLine, RenamePerson, ResetDomain, ResetRecord
 from ._books import UpdateBookProgress
 from ._habit_merge import (
     HabitObservation,
@@ -35,6 +36,12 @@ __all__ = [
     "PREFERENCE_KEYS",
     "ROOT_FILES",
     "AdminDomain",
+    "AdminCommand",
+    "EditRecord",
+    "MarkLine",
+    "RenamePerson",
+    "ResetDomain",
+    "ResetRecord",
     "AdminRecord",
     "AddNote",
     "SUPPORTED_NEWSPAPERS",

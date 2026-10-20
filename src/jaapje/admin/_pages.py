@@ -10,7 +10,7 @@ from html import escape
 from typing import cast
 from urllib.parse import quote
 
-from ..memory import AdminDomain, RawRecord
+from ..memory import AdminDomain, MemoryResult, RawRecord
 
 DASHBOARD_REFRESH_SECONDS = 10
 _STYLE = (
@@ -18,6 +18,8 @@ _STYLE = (
     "nav a{margin-right:1rem}table{border-collapse:collapse}"
     "td,th{border:1px solid #ccc;padding:.2rem .5rem;text-align:left;vertical-align:top}"
     "pre{white-space:pre-wrap;background:#f6f6f6;padding:.5rem;border:1px solid #ddd}"
+    "textarea{box-sizing:border-box;width:100%;font-family:monospace}form{margin:.6rem 0}"
+    "button,input,select{font:inherit}.line{white-space:pre-wrap;overflow-wrap:anywhere}"
     ".bad{color:#b00;font-weight:bold}.ok{color:#070}"
 )
 
@@ -27,7 +29,8 @@ def page(title: str, body: str, *, refresh: int | None = None) -> str:
     return (
         '<!doctype html><html lang="nl"><head><meta charset="utf-8">'
         f"<title>Jaapje beheer: {escape(title)}</title>{meta}<style>{_STYLE}</style></head>"
-        '<body><nav><a href="/">Dashboard</a><a href="/memory">Geheugen</a></nav>'
+        '<body><nav><a href="/">Dashboard</a><a href="/memory">Geheugen</a>'
+        '<a href="/preferences">Voorkeuren</a></nav>'
         f"<h1>{escape(title)}</h1>{body}</body></html>"
     )
 
@@ -104,6 +107,11 @@ def _pin(pinned: bool | None) -> str:
 
 def _domain(domain: AdminDomain) -> str:
     heading = f"<h2>{escape(domain.title)} <small>({escape(domain.name or '/')})</small></h2>"
+    reset = (
+        f'<p><a href="/reset/{quote(domain.name, safe="")}">Dit domein resetten…</a></p>'
+        if domain.name and domain.revision and domain.readable
+        else ""
+    )
     if not domain.readable:
         return f'{heading}<p class="bad">Kon niet veilig gelezen worden (niet per se leeg).</p>'
     refused = (
@@ -113,7 +121,7 @@ def _domain(domain: AdminDomain) -> str:
         else ""
     )
     if not domain.records:
-        return f"{heading}<p>Leeg.</p>{refused}"
+        return f"{heading}<p>Leeg.</p>{refused}{reset}"
     rows = "".join(
         f'<tr><td><a href="{escape(record_href(record.path))}">{escape(record.path)}</a></td>'
         f"<td>{_pin(record.pinned)}</td><td>{escape(record.label or '')}</td></tr>"
@@ -121,20 +129,143 @@ def _domain(domain: AdminDomain) -> str:
     )
     return (
         f"{heading}<table><tr><th>Bestand</th><th>Pin</th><th>Label</th></tr>{rows}</table>"
-        f"{refused}"
+        f"{refused}{reset}"
     )
 
 
-def memory_index(domains: Sequence[AdminDomain]) -> str:
+def memory_index(
+    domains: Sequence[AdminDomain], *, preferences: bool = False, notice: str = ""
+) -> str:
     intro = (
-        "<p>Alleen-lezen, ongefilterd (ook <code>xxx</code>-regels). Bestanden met een "
-        "leidende <code>_</code> zijn vastgezet: hun inhoud zit in elke sessie.</p>"
+        "<p>Ongefilterde Markdown, ook <code>xxx</code>-regels. Bestanden met een "
+        "leidende <code>_</code> zijn vastgezet: hun inhoud zit in elke sessie. "
+        "Open een bestand om te bewerken.</p>"
     )
-    return page("Geheugen", intro + "".join(_domain(domain) for domain in domains))
+    if preferences:
+        domains = tuple(domain for domain in domains if domain.name in {"preferences", "habits"})
+    if notice:
+        intro = f'<p role="status">{escape(notice)}</p>' + intro
+    return page(
+        "Voorkeuren en gewoonten" if preferences else "Geheugen",
+        intro + "".join(_domain(domain) for domain in domains),
+    )
 
 
-def record(raw: RawRecord) -> str:
+def _hidden(name: str, value: str) -> str:
+    return f'<input type="hidden" name="{escape(name)}" value="{escape(value)}">'
+
+
+def _form(path: str, revision: str, body: str) -> str:
+    return (
+        f'<form method="post" action="{escape(record_href(path))}">'
+        f"{_hidden('revision', revision)}{body}</form>"
+    )
+
+
+def record(
+    raw: RawRecord, *, result: MemoryResult | None = None, submitted: str | None = None
+) -> str:
+    revision = raw.revision or ""
+    notice = (
+        f'<p role="status" class="{"ok" if result.status == "ok" else "bad"}">'
+        f"{escape(result.message)}</p>"
+        if result
+        else ""
+    )
+    unsaved = (
+        "<h2>Niet opgeslagen voorstel</h2><p>Kopieer zo nodig je wijzigingen. "
+        "Hieronder staat opnieuw de actuele versie; er is niets stil overschreven.</p>"
+        f"<pre>{escape(submitted)}</pre>"
+        if submitted is not None and result is not None and result.status != "ok"
+        else ""
+    )
+    editor = _form(
+        raw.path,
+        revision,
+        '<label for="text">Volledige Markdown</label>'
+        f'<textarea id="text" name="text" rows="18">\n{escape(raw.text)}</textarea>'
+        '<button name="action" value="save">Opslaan (gewijzigde regels !!!)</button>',
+    )
+    lines = "".join(
+        "<tr>"
+        f'<td>{number}</td><td class="line">{escape(line)}</td><td>'
+        + _form(
+            raw.path,
+            revision,
+            _hidden("line", str(number))
+            + '<button name="action" value="reject">Afwijzen xxx</button> '
+            '<button name="action" value="restore">Herstellen (verwijder xxx)</button>',
+        )
+        + "</td></tr>"
+        for number, line in enumerate(raw.text.removesuffix("\n").split("\n"), 1)
+    )
+    pin = ""
+    rename = ""
+    if "/" in raw.path:
+        pinned = raw.path.partition("/")[2].startswith("_")
+        pin = _form(
+            raw.path,
+            revision,
+            f'<button name="action" value="{"unpin" if pinned else "pin"}">'
+            f"{'Losmaken' if pinned else 'Vastzetten'} (pin)</button>",
+        )
+    if raw.path.startswith("people/"):
+        rename = (
+            "<h2>Persoonsidentiteit wijzigen</h2><p>Gebruik dit voor een andere naam, "
+            "extra alias of relatie; het bestand wordt veilig mee hernoemd.</p>"
+            + _form(
+                raw.path,
+                revision,
+                '<label>Attribuut <select name="attribute">'
+                '<option value="full_name">Volledige naam</option>'
+                '<option value="aliases">Alias toevoegen</option>'
+                '<option value="relationship">Relatie</option></select></label> '
+                '<label>Waarde <input name="value" required></label> '
+                '<button name="action" value="rename">Wijzigen en hernoemen</button>',
+            )
+        )
+    reset = _form(
+        raw.path,
+        revision,
+        '<label><input type="checkbox" name="confirm" value="reset" required> '
+        "Ik bevestig: dit record verwijderen/resetten.</label> "
+        '<button name="action" value="reset">Record resetten</button>',
+    )
     return page(
         raw.path,
-        f"<p>Revisie <code>{escape(raw.revision or '')}</code></p><pre>{escape(raw.text)}</pre>",
+        f"{notice}<p>Actuele revisie <code>{escape(revision)}</code></p>"
+        "<p>Gewijzigde en nieuwe niet-lege regels krijgen <code>!!!</code>. "
+        "Afwijzen/herstellen verandert alleen de marker. Duplicaten van persoonsattributen "
+        "kun je hier met de hand samenvoegen. Wijzigingen gelden bij de volgende lezing/"
+        "verbinding, niet met terugwerkende kracht in een lopend gesprek.</p>"
+        f"{unsaved}{editor}{pin}{rename}"
+        "<h2>Ongefilterde regels</h2><table><tr><th>Regel</th><th>Markdown</th>"
+        f"<th>Markering</th></tr>{lines}</table><h2>Reset</h2>{reset}",
+    )
+
+
+def reset_domain(domain: AdminDomain) -> str:
+    return page(
+        f"Domein {domain.name} resetten",
+        "<p>Dit verwijdert alle records in dit domein. Vaste onderwerpen worden leeg "
+        "opnieuw aangemaakt. Een gewoonte-reset blokkeert oude waarnemingen; diagnostische "
+        "logs blijven bestaan.</p>"
+        f"<p>Actuele revisie <code>{escape(domain.revision)}</code></p>"
+        f'<form method="post" action="/reset/{quote(domain.name, safe="")}">'
+        f"{_hidden('revision', domain.revision)}"
+        '<label><input type="checkbox" name="confirm" value="reset" required> '
+        "Ik bevestig: het hele domein resetten.</label> "
+        "<button>Definitief resetten</button></form>"
+        '<p><a href="/memory">Annuleren</a></p>',
+    )
+
+
+def mutation_failure(result: MemoryResult, *, submitted: str | None = None) -> str:
+    body = f'<p class="bad">{escape(result.message)}</p>'
+    if result.revision:
+        body += f"<p>Actuele revisie <code>{escape(result.revision)}</code></p>"
+    if submitted is not None:
+        body += f"<h2>Niet opgeslagen voorstel</h2><pre>{escape(submitted)}</pre>"
+    return page(
+        "Wijziging niet opgeslagen", body + '<p><a href="/memory">Actueel overzicht</a></p>'
     )

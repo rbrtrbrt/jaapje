@@ -280,7 +280,7 @@ def test_cross_site_writes_are_refused_before_routing(root: Path) -> None:
             return statuses
 
     # Forged or unprovable writes: 403. The panel's own origin passes the gate
-    # and reaches routing, which is read-only today (405); oversized: 413.
+    # and reaches /memory, which accepts no POST (405); oversized: 413.
     assert asyncio.run(scenario()) == [403, 403, 403, 403, 403, 405, 405, 413]
 
 

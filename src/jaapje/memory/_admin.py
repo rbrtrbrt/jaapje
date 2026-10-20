@@ -15,9 +15,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from ._index import Found, Namespace, Refused, Stale, Unreadable, lookup, scan
+from ._index import Found, Namespace, Refused, Stale, Unreadable, is_record_name, lookup, scan
 from ._layout import ATTRIBUTE_REGISTRY
-from ._storage import StorageError, read_file, revision
+from ._storage import StorageError, directory, read_file, revision
 
 NEWSPAPERS = "newspapers.md"
 ROOT_FILES = (ATTRIBUTE_REGISTRY, NEWSPAPERS)
@@ -44,6 +44,8 @@ class AdminDomain:
     refused: int = 0
     """Record-like entries that are not safely readable (symlinks, ...)."""
     readable: bool = True
+    revision: str = ""
+    """Directory identity and current contents; reset requires this exact revision."""
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,7 @@ def overview(root_fd: int | None, namespaces: Sequence[Namespace]) -> tuple[Admi
             tuple(AdminRecord(entry.record, entry.pinned, entry.label) for entry in index.entries),
             len(index.refused),
             index.readable,
+            _domain_revision(root_fd, index.namespace),
         )
         for index in scan(root_fd, namespaces)
     )
@@ -118,3 +121,41 @@ def _decoded(path: str, data: bytes) -> RawRecord:
     except UnicodeDecodeError:
         return RawRecord("unreadable", path, category="undecodable")
     return RawRecord("ok", path, text, revision(data))
+
+
+def domain_snapshot(
+    root_fd: int | None, namespace: Namespace,
+) -> tuple[str, tuple[tuple[str, bytes], ...]]:
+    """Revision and safe direct files of a domain; never follow a link.
+
+    Backups of accepted records are included, so a domain reset does not leave
+    deleted habit evidence behind. Unexpected entries require manual repair.
+    """
+    with directory(root_fd, namespace.domain, create=False) as dir_fd:
+        if dir_fd is None:
+            return revision(b"absent"), ()
+        status = os.fstat(dir_fd)
+        chunks = [f"{status.st_dev}:{status.st_ino}\n".encode()]
+        files: list[tuple[str, bytes]] = []
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError as exc:
+            raise StorageError("storage_error") from exc
+        for name in names:
+            base = name.removesuffix(".bak")
+            if not is_record_name(base) or not namespace.accepts(base):
+                raise StorageError("unsafe_path")
+            data = read_file(dir_fd, name)
+            if data is None:
+                raise StorageError("record_changed")
+            encoded = name.encode("utf-8")
+            chunks.extend((len(encoded).to_bytes(8), encoded, len(data).to_bytes(8), data))
+            files.append((name, data))
+        return revision(b"".join(chunks)), tuple(files)
+
+
+def _domain_revision(root_fd: int | None, namespace: Namespace) -> str:
+    try:
+        return domain_snapshot(root_fd, namespace)[0]
+    except StorageError:
+        return ""

@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from ..provenance import CallContext
 from ._admin import AdminDomain, RawRecord
+from ._admin_edit import AdminCommand
 from ._context import UNAVAILABLE_INSTRUCTION
 from ._habit_merge import HabitPlan, HabitSnapshot
 from ._habit_publish import HabitPublication, HabitsUnreadable
@@ -137,6 +138,11 @@ class MemoryWorker:
 
     async def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
         return await self._write(lambda store: store.apply(command, context))
+
+    async def admin_apply(self, command: AdminCommand) -> MemoryResult:
+        """Administrator-only mutation; the worker supplies the reset clock."""
+        now = self._clock()
+        return await self._write(lambda store: store.admin_apply(command, now))
 
     async def set_pinned(
         self, record: str, pinned: bool, *, revision: str | None = None

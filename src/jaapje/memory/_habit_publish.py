@@ -224,7 +224,9 @@ def _next_state(plan: HabitPlan, texts: dict[str, str]) -> AnalysisState | None:
     current = plan.snapshot.state
     if habits == dict(current.habits) and dict(plan.floors) == dict(current.floors):
         return None
-    return AnalysisState(MappingProxyType(habits), plan.floors)
+    return AnalysisState(
+        MappingProxyType(habits), plan.floors, current.scope_floors, current.generation,
+    )
 
 
 def _write(dir_fd: int, state_dir: Path, plan: HabitPlan) -> HabitPublication:

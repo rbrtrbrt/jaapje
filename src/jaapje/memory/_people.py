@@ -21,10 +21,18 @@ from datetime import date
 from zoneinfo import ZoneInfo
 
 from ..provenance import CallContext
+from ._admin_lines import mark_changed
 from ._attributes import AmbiguousAlias, Blocked, Invalid, Known, Registry, Unknown, parse_registry
 from ._index import DomainIndex, IndexEntry, Namespace, scan_domain
 from ._layout import ATTRIBUTE_REGISTRY
-from ._markdown import append_field, line_marker, normalize_name, owned_fields, replace_value
+from ._markdown import (
+    append_field,
+    line_marker,
+    line_prefix,
+    normalize_name,
+    owned_fields,
+    replace_value,
+)
 from ._renames import RenameJournal, rename
 from ._results import JsonScalar, MemoryResult, record_changed, unavailable
 from ._storage import (
@@ -562,7 +570,8 @@ def _identity_mismatch(person: Person, text: str) -> MemoryResult | None:
 
 
 def _identity_change(
-    dir_fd: int, person: Person, data: bytes, text: str, attribute: str, value: str
+    dir_fd: int, person: Person, data: bytes, text: str, attribute: str, value: str,
+    *, administrator: bool = False,
 ) -> _Write | MemoryResult:
     """A full name or relationship replaced, or aliases added: the filename
     fields and the body field change together and the pin is kept."""
@@ -594,11 +603,13 @@ def _identity_change(
         else:
             renamed = replace(name, relationship=field)
         stored, offered = field, frozenset({identity_key(field)})
-    new = _set_field(person, text, attribute, stored, offered)
+    new = _set_field(person, text, attribute, stored, offered, administrator=administrator)
     if isinstance(new, MemoryResult):
         return new
     if attribute == FULL_NAME:
-        new = _retitle(new, name.full_name, renamed.full_name)
+        new = _retitle(new, name.full_name, renamed.full_name, administrator=administrator)
+    if administrator:
+        new = mark_changed(text, new)
     filename = renamed.filename(pinned=person.entry.pinned)
     if not fits(dir_fd, filename):
         return _invalid("Deze naam is te lang voor een bestandsnaam; gebruik een kortere vorm.")
@@ -614,7 +625,8 @@ def _identity_change(
 
 
 def _set_field(
-    person: Person, text: str, attribute: str, value: str, offered: frozenset[str]
+    person: Person, text: str, attribute: str, value: str, offered: frozenset[str],
+    *, administrator: bool = False,
 ) -> str | MemoryResult:
     """``text`` with ``attribute`` set to ``value`` (``note``: added), unless
     the administrator rejected an ``offered`` value or fixed the field."""
@@ -635,7 +647,7 @@ def _set_field(
         return append_field(text, attribute, value)
     if len(active) > 1:
         return _conflict(f"{attribute} staat meer dan eens in {person.record}")
-    if active and active[0].marker == "authoritative":
+    if active and active[0].marker == "authoritative" and not administrator:
         return MemoryResult(
             status="protected",
             message=f"De beheerder heeft {attribute} van {full_name} vastgelegd "
@@ -647,11 +659,17 @@ def _set_field(
     return append_field(text, attribute, value)
 
 
-def _retitle(text: str, old: str, new: str) -> str:
-    """Rename a leading ``# <old full name>`` heading; other prose stays."""
-    heading = f"# {old}"
+def _retitle(text: str, old: str, new: str, *, administrator: bool = False) -> str:
+    """Rename the person's leading heading; unrelated prose and markers stay."""
     first = text.partition("\n")[0].removesuffix("\r")
-    return f"# {new}{text[len(heading) :]}" if first == heading else text
+    prefix = line_prefix(first)
+    if (
+        prefix.tokens == ("#",)
+        and first[prefix.text :] == old
+        and (administrator or prefix.marker is None)
+    ):
+        return text[: prefix.text] + new + text[len(first) :]
+    return text
 
 
 def _publish_registry(root_fd: int, expected: bytes | None, data: bytes) -> None:
@@ -659,6 +677,68 @@ def _publish_registry(root_fd: int, expected: bytes | None, data: bytes) -> None
     if read_file(root_fd, ATTRIBUTE_REGISTRY) != expected:
         raise RecordChangedError
     write_atomic(root_fd, ATTRIBUTE_REGISTRY, data)
+
+
+def admin_identity_matches(record: str, text: str) -> bool:
+    """Whether active body identity fields still agree with the filename."""
+    name = record.removeprefix(f"{DOMAIN}/")
+    parsed = parse_filename(name)
+    if parsed is None:
+        return not owned_fields(text, IDENTITY)
+    person = Person(IndexEntry(DOMAIN, name, None), parsed)
+    return _identity_mismatch(person, text) is None
+
+
+def admin_rename_person(
+    root_fd: int, journal: RenameJournal, record: str, expected_revision: str,
+    attribute: str, value: str,
+) -> MemoryResult:
+    """Revision-checked administrator identity update through the people codec."""
+    if attribute not in IDENTITY:
+        return _invalid("Alleen full_name, aliases en relationship kunnen worden hernoemd.")
+    cleaned = field_value(value)
+    if cleaned is None:
+        return _invalid(f"Geef een waarde van hoogstens {MAX_VALUE_LENGTH} tekens.")
+    value = cleaned
+    listing = scan_domain(root_fd, NAMESPACE)
+    person = resolve_person(listing, record)
+    if not isinstance(person, Person):
+        return _not_found(record, listing)
+    with directory(root_fd, DOMAIN, create=False) as dir_fd:
+        if dir_fd is None:
+            return record_changed()
+        data = read_file(dir_fd, person.entry.name)
+        if data is None or revision(data) != expected_revision:
+            return MemoryResult(
+                status="conflict", message="Dit bestand is gewijzigd. Herlaad het voor hernoemen.",
+                record=record, revision=None if data is None else revision(data),
+            )
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return _conflict(f"{record} is onleesbaar")
+        mismatch = _identity_mismatch(person, text)
+        if mismatch is not None:
+            return replace(mismatch, record=record, revision=revision(data))
+        plan = _identity_change(
+            dir_fd, person, data, text, attribute, value, administrator=True,
+        )
+        if isinstance(plan, MemoryResult):
+            return replace(plan, record=record, revision=revision(data))
+        variants = (plan.filename.removeprefix(PIN), PIN + plan.filename.removeprefix(PIN))
+        if plan.previous is not None:
+            if any(map(listing.find, variants)):
+                return MemoryResult(
+                    status="conflict", message="De nieuwe naam bestaat al; niets overschreven.",
+                    record=record, revision=revision(data),
+                )
+            rename(
+                root_fd, journal, DOMAIN, dir_fd, (person.entry.name, data),
+                (plan.filename, plan.data), absent=variants,
+            )
+        elif plan.data != data:
+            publish(root_fd, DOMAIN, dir_fd, plan.filename, plan.data, expected=data)
+    return _ok(plan, _Attribute(attribute, None), value)
 
 
 def _ok(plan: _Write, attribute: _Attribute, value: str) -> MemoryResult:
