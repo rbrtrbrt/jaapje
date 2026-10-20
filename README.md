@@ -12,14 +12,16 @@ This repo is early-stage. What exists today:
 - Three tools: `get_news` (NOS/NRC/Trouw RSS headlines), `get_time`, and `get_weather` (currently a stub — always replies that weather isn't available yet).
 - A custom-trained Dutch wake word model ("Jaapje"), benchmarked on real Pi 4 hardware. See [`docs/spike-7-findings.md`](docs/spike-7-findings.md).
 - A standalone NRC Provider Binding for authenticated edition discovery, article listing/searching, and audio playback. It is documented and tested, but is not yet wired into the voice agent's tool registry.
-- Structured runtime health, opt-in private JSONL transcripts, and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
-- Preferences that survive restarts (#43): "Trouw wil ik altijd op 80% snelheid" or "praat wat korter" is stored as hand-editable Markdown by `setPreference`/`setPersonality` and seeded into every new Gemini connection. Unpinned memory is listed in a filename index and read on demand with `readMemory` (#44). See "Memory" below.
-- People (#45): "het nummer van Wim is 06 12345678" is stored by `setPersonFact` in one hand-editable file per person, found by full name, nickname or relationship; ambiguous names are asked about, never guessed.
-- An admin panel (#54–#55) over Tailscale: Dashboard (runtime health), raw Memory/Preferences editors, authoritative/rejected line markers, safe pins/person renames and confirmed record/domain resets. See "Admin panel" below.
-- Notes (#47): "Onthoud dat de tandarts morgen belt" becomes a pinned, numbered note with a real date (`addNote`); "vergeet dat" removes exactly that note (`removeNote`). See "Memory" below.
-- Book and newspaper progress (#48): `updateBookProgress` keeps one Markdown record per book and `setNewspaperProgress` notes read articles per edition, and every connection gets one-line summaries of the current book and today's paper. Nothing produces these calls automatically yet (no playback or scraping).
+- Structured runtime health, opt-in private JSONL transcripts (or the SSD diagnostic profile that feeds habit learning), and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
+- Agent memory (spec #31) as hand-editable Markdown, one directory per domain, with pinned files seeded into every Gemini connection and everything else listed in a filename index and read on demand with `readMemory`. See "Memory" below.
+  - Preferences (#43): "Trouw wil ik altijd op 80% snelheid" or "praat wat korter" is stored by `setPreference`/`setPersonality` and applies in every new connection.
+  - People (#45, #46): "het nummer van Wim is 06 12345678" is stored by `setPersonFact` in one file per person, found by full name, nickname or relationship; ambiguous names are asked about, never guessed. Name changes rename the file safely.
+  - Notes (#47): "Onthoud dat de tandarts morgen belt" becomes a pinned, numbered note with a real date (`addNote`); "vergeet dat" removes exactly that note (`removeNote`).
+  - Book and newspaper progress (#48): `updateBookProgress` keeps one record per book and `setNewspaperProgress` notes read articles per edition, and every connection gets one-line summaries of the current book and today's paper. Nothing produces these calls automatically yet (no playback or scraping).
+  - Habit learning (#49–#53, #32): a supervised nightly job reads the SSD diagnostic log, asks Gemini for candidate habits under an editable mission, and merges them deterministically into six fixed topic files. Real-Gemini extraction has worked on synthetic fixtures, but the full runs triggered so far ended in Gemini provider errors, and no run on real user logs has been observed yet.
+- An admin panel (#54–#56) over Tailscale: Dashboard (runtime health, nightly-analysis status/alert, manual run), raw Memory/Preferences editors, authoritative/rejected line markers, safe pins/person renames, confirmed record/domain resets and the mission editor. See "Admin panel" below.
 
-Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, the rest of agent memory (habits — issue #31), applying a stored playback speed, the other admin panel screens, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
+Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, applying a stored playback speed, the PRD's remaining admin screens (Logs, System, Terminal, Audio), and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues). The memory system's live-speech and on-device release scenarios are still open; see the [memory release acceptance checklist](docs/memory-release-acceptance.md).
 
 ## Tech stack
 
@@ -69,13 +71,27 @@ Text persistence is off by default. To enable it on the SSD, add `--transcript-d
 
 ### Memory
 
+```
+memory/                                     # --memory-root; Markdown on the SD card
+├── people/_Willem Janssen_Wim_(zoon).md    # one person per file (setPersonFact)
+├── books/De avonden_Gerard Reve.md         # one book per file (updateBookProgress)
+├── preferences/_defaults.md, _kranten.md … # fixed topics (setPreference/setPersonality)
+├── notes/_12 Tandarts.md                   # one note per file (addNote/removeNote)
+├── habits/_dagritme.md, kranten.md …       # fixed topics, nightly job only (+ .bak)
+├── person-attributes.md                    # attribute vocabulary (setPersonFact)
+├── newspapers.md                           # read articles, last 7 days (setNewspaperProgress)
+└── .state/                                 # --memory-state-dir: bookkeeping, not memory
+```
+
+A leading `_` pins a file. There are no single all-people or all-habits memory files and no generic memory-writing tool.
+
 `--memory-root` (then `JAAPJE_MEMORY_ROOT`, default the repo's gitignored `memory/`) selects the Markdown memory directory. Startup creates the domain directories, empty preference/habit topic files and `person-attributes.md`, without overwriting anything. Explicit preferences live in `memory/preferences/` (`_defaults.md` for personality and default newspaper, `_kranten.md`/`_boeken.md` for speeds); a leading `_` loads the file into every session. Shipped defaults (gezellig, Trouw) are never written there. Edit these files by hand; a line starting `- !!!` is protected from voice changes and `- xxx` marks a rejected value. Changes apply at the next connection.
 
 Every session also gets a filename index of all records under `people/ books/ preferences/ notes/ habits/`, including unpinned ones (marked "op aanvraag"), plus the attribute names from `person-attributes.md`. Removing the leading `_` keeps a file out of the initial context; Jaapje then reads it on demand with `readMemory`, which returns exactly one indexed record and refuses anything else (dotfiles, `.bak`/`~` backups, subdirectories, symlinks, paths outside these directories). Unpinning `preferences/_defaults.md` makes Jaapje read it before its first answer instead of seeding the settings, trading first-response latency for a smaller prompt.
 
 Memory domains share one filename-escape convention: only the domain's reserved characters are decoded, so unrelated percent text in caregiver-created names stays literal. Calendar dates use `Europe/Amsterdam` regardless of the machine's timezone; stored timestamps remain UTC.
 
-Observed habits live in six fixed topic files in `memory/habits/` (`kranten`, `boeken`, `radio`, `telefoon`, and the pinned `_dagritme.md` and `_bediening.md`), one single-line bullet per habit, e.g. `- Leest 's ochtends de krant. _(8x, laatst 2026-07-30)_`. Only the (future) nightly analysis job writes them; Jaapje cannot. A caregiver may write or edit lines by hand: put `!!!` after the bullet to mark a line as authoritative (Jaapje then always sees it), or `xxx` to reject it (it stays in the file but never reaches Jaapje; delete the three characters to restore it). A marker covers only its own line. Markers also work after nested tokens such as `> - !!!`, and `xxx` wins over `!!!`. Lines whose `<!-- habit:… -->` comment is not `state=active` (a candidate not yet confirmed, or a replaced habit) are hidden unless marked `!!!`. A deleted topic file is recreated empty at startup; keeping both `dagritme.md` and `_dagritme.md` is reported as a conflict.
+Observed habits live in six fixed topic files in `memory/habits/` (`kranten`, `boeken`, `radio`, `telefoon`, and the pinned `_dagritme.md` and `_bediening.md`), one single-line bullet per habit, e.g. `- Leest 's ochtends de krant. _(8x, laatst 2026-07-30)_`. Only the nightly analysis job (see "Nightly habit learning" below) writes them; Jaapje cannot. A caregiver may write or edit lines by hand: put `!!!` after the bullet to mark a line as authoritative (Jaapje then always sees it), or `xxx` to reject it (it stays in the file but never reaches Jaapje; delete the three characters to restore it). A marker covers only its own line. Markers also work after nested tokens such as `> - !!!`, and `xxx` wins over `!!!`. Lines whose `<!-- habit:… -->` comment is not `state=active` (a candidate not yet confirmed, or a replaced habit) are hidden unless marked `!!!`. A deleted topic file is recreated empty at startup; keeping both `dagritme.md` and `_dagritme.md` is reported as a conflict.
 
 People live in `memory/people/`, one file per person named `[_]Full name[_Alias…][_(relationship)].md`, e.g. `_Willem Janssen_Wim_(zoon).md`; facts (`- phone: +31612345678`) stay inside the file, never in the name. A literal `%`, `_`, `(` or `)` in a name is written as `%25`, `%5F`, `%28`, `%29`. `setPersonFact` validates `phone` and `birthday`, accepts any other attribute as text and appends unknown attribute names to `person-attributes.md` with a provisional description for you to refine or merge by hand. A new full name or relationship, or an extra nickname, renames the file and updates the matching `- full_name:`/`- relationship:`/`- aliases:` line, keeping the leading `_`; it never overwrites another file. You may also rename a file (or add/remove the leading `_` to pin/unpin it) by hand; Jaapje sees the new name on its next lookup or connection. If you rename a person's file, update those lines too: while the file name and the lines disagree, Jaapje refuses to change that person and reports it, rather than renaming it back.
 
@@ -93,7 +109,7 @@ Jaapje records each rename it makes in `renames.md` in the operational-state dir
 
 ### Admin panel
 
-Jaapje serves its admin panel on its Tailscale address, `http://<pi-tailscale-ip>:8080/`: a Dashboard with live runtime health and unfiltered Memory/Preferences editors. Script-free HTML forms save with revision checks, mark changed lines `!!!`, reject/restore `xxx`, pin/unpin, safely rename people and confirm resets (habit reset floors prevent old evidence from immediately resurrecting conclusions). All writes go through `MemoryWorker` under the shared application lock, never a generic model write tool; cross-site POSTs are refused. There is no password (PRD R7): it binds only to `--admin-interface` (`JAAPJE_ADMIN_INTERFACE`, default `tailscale0`) on `--admin-port` (`JAAPJE_ADMIN_PORT`, default `8080`) and does not start if that interface is down; voice keeps working. `--no-admin-panel` turns it off. Never expose the port with `tailscale funnel`. See [admin panel](docs/admin-panel.md).
+Jaapje serves its admin panel on its Tailscale address, `http://<pi-tailscale-ip>:8080/`: a Dashboard with live runtime health and the nightly-analysis status, unfiltered Memory/Preferences editors and the **Missie** (mission) editor. Script-free HTML forms save with revision checks, mark changed lines `!!!`, reject/restore `xxx`, pin/unpin, safely rename people and confirm resets (habit reset floors prevent old evidence from immediately resurrecting conclusions). All writes go through `MemoryWorker` under the shared application lock, never a generic model write tool; cross-site POSTs are refused. There is no password (PRD R7): it binds only to `--admin-interface` (`JAAPJE_ADMIN_INTERFACE`, default `tailscale0`) on `--admin-port` (`JAAPJE_ADMIN_PORT`, default `8080`) and does not start if that interface is down; voice keeps working. `--no-admin-panel` turns it off. Never expose the port with `tailscale funnel`. See [admin panel](docs/admin-panel.md).
 
 ### Raspberry Pi setup
 
@@ -150,8 +166,10 @@ src/jaapje/
 ├── audio.py                # AudioHAL: PyAudio wrapper, mono/stereo + resampling helpers
 ├── wake_word.py             # WakeWordDetector implementations (stub, LiveKit, cached LiveKit)
 ├── tools.py                 # ToolRegistry + tool declarations/handlers
-├── admin/                   # Admin panel: Dashboard + revision-checked memory editors (stdlib HTTP threads)
-├── memory/                  # Markdown memory: store, storage worker, atomic writer
+├── admin/                   # Admin panel: Dashboard, revision-checked memory editors, mission editor (stdlib HTTP threads)
+├── memory/                  # Markdown memory: domains, discovery/readMemory, session context, habit merge, storage worker
+├── habit_analysis.py        # Supervised nightly habit analysis (scheduler, window, alert)
+├── habit_extraction.py      # Non-Live Gemini extraction: log reconstruction, mission, validated candidates
 ├── __main__.py               # Entry point (CLI args, .env, signal handling)
 └── test_*.py                 # Smoke tests / benchmark harnesses (run directly, see above)
 
@@ -163,6 +181,7 @@ recordings/                    # Real-voice wake word clips + noise samples used
 example_code/                  # Vendored Gemini Live API reference examples (not part of the app)
 docs/                          # Spike findings and other engineering notes (see below)
 personality.txt                # Dutch system prompt loaded at startup
+habit-mission.txt              # Editable Dutch mission for nightly habit extraction
 ```
 
 ## Documentation
@@ -172,5 +191,6 @@ personality.txt                # Dutch system prompt loaded at startup
 - **Spike findings**: `docs/spike-*.md` — dated investigation write-ups behind specific decisions (e.g. the wake word engine evaluation in `docs/spike-7-findings.md`).
 - **NRC Provider Binding**: [`providers/nrc/README.md`](providers/nrc/README.md) — its scope, operational model, and CLI.
 - **Runtime operations**: [`docs/issue-34-runtime-operations.md`](docs/issue-34-runtime-operations.md) — transcript privacy/storage, health semantics, resource ownership, and real-device evidence.
+- **Memory**: [ADR-0001](docs/adr/0001-markdown-memory-substrate.md) (Markdown substrate and the built directory layout), [ADR-0002](docs/adr/0002-rich-logging-over-privacy-minimisation.md) (rich diagnostic logging) and the [memory release acceptance checklist](docs/memory-release-acceptance.md) (automated coverage, measurements and remaining device/live-speech scenarios).
 - **Admin panel**: [`docs/admin-panel.md`](docs/admin-panel.md) — Tailscale access, bind configuration, the R7 boundary and device verification; [ADR-0003](docs/adr/0003-admin-panel-stdlib-thread.md) for the threading model.
 - **Issue tracker**: all PRD, spikes, user stories, tasks and bugs live as GitHub issues (`gh issue list`).

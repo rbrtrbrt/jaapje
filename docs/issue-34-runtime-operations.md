@@ -99,7 +99,8 @@ A disconnect ends an open turn as unfinished before ending the session; reconnec
 opens a new session identity without claiming conversation resumption. Interruption
 is terminal and cannot subsequently become completion. A completion carried in an
 interrupted provider message is ignored; new input can open a new turn. Late output
-following an interruption is ignored until new input. Sequence gaps and rejected/
+following an interruption is ignored until new input or a tool call (which opens a
+new turn). Sequence gaps and rejected/
 dropped counters mean persistence was incomplete, not that omitted text never
 existed. These files are never fed back into the Live model; only the diagnostic
 profile is input to nightly habit analysis.
@@ -163,6 +164,9 @@ there is no SD-card fallback. Health shows transcript `state: failed` with
 device), and the combined snapshot is degraded. Voice interaction continues; final
 flush reports a persistence failure and the process exits nonzero, as for other
 writer failures. A bind mount of the same filesystem is not recognized as a mount.
+The mount is checked once, when the writer starts: an SSD that mounts after Jaapje
+started leaves learning off (`mount_unavailable`) until a restart. Order the service
+after the mount, e.g. systemd `RequiresMountsFor=/mnt/ssd`.
 If the SSD disappears while running, writes stay on the pinned directory descriptor
 and are never redirected to the SD card; I/O errors fail the writer
 (`storage_failed`).

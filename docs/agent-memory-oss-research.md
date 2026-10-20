@@ -11,6 +11,13 @@ mutation tools, a periodic habit-analysis job, preferences-override-habits),
 and (b) mine each project's prompts, rules, and architectural ideas for
 reusable material, ahead of a later converge/synthesise step.
 
+> **Historical file names.** This research predates the #31 revision. Names such as
+> `habits.md`, `preferences.md`, `contacts.md`, `books.md` and `memory/*.md` below refer
+> to the earlier monolithic layout. The built system uses per-domain directories
+> (`people/`, `books/`, `preferences/`, `notes/`, `habits/`) with pinning and on-demand
+> `readMemory`, and `recordHabit` is not an agent tool; see
+> [ADR-0001](adr/0001-markdown-memory-substrate.md).
+
 **Recurring verdict across all five projects: do not adopt any of them as the
 memory substrate.** Every one of them was rejected as a substrate for
 overlapping reasons rooted in the PRD's actual constraints:

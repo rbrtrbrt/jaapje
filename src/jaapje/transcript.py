@@ -491,8 +491,9 @@ class ConversationTranscript:
     Calls belong on the agent event-loop thread. User deltas open a turn; its
     generated assistant deltas share that identity. Interruption is terminal:
     completion without a new turn is a no-op, as are late output deltas until
-    new input. The caller must skip TurnComplete in an interrupted event batch,
-    since this ledger cannot distinguish an old completion from a new turn's.
+    new input or a tool call (which opens a new turn). The caller must skip
+    TurnComplete in an interrupted event batch, since this ledger cannot
+    distinguish an old completion from a new turn's.
     Reconnecting ends any unfinished turn and starts a unique session. Turn
     identity and timing are tracked even when persistence is disabled.
 
