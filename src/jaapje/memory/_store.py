@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..provenance import CallContext
 from ._admin import AdminDomain, RawRecord, overview, read_raw
+from ._admin_edit import AdminCommand, ResetDomain, apply_admin
 from ._books import NAMESPACE as BOOKS_NAMESPACE
 from ._books import UpdateBookProgress, validate_book_progress, write_book_progress
 from ._calendar import local_date
@@ -169,6 +170,16 @@ class MemoryStore:
         except StorageError as exc:
             return RawRecord("unreadable", path, category=exc.category)
 
+    def admin_apply(self, command: AdminCommand, now: datetime) -> MemoryResult:
+        """Closed administrator writes, serialized with live and nightly writes."""
+        domain = command.domain if isinstance(command, ResetDomain) else command.record.partition("/")[0]
+        return self._locked(
+            lambda root_fd: apply_admin(
+                root_fd, NAMESPACES, self._renames, self.state_dir, command, now,
+            ),
+            domain=domain,
+        )
+
     def read_habits(self) -> HabitSnapshot | HabitsUnreadable:
         """The nightly job's input (#31 §8–§9): all six habit topics and the
         analysis state at one moment. Build the extraction prompt and the
@@ -255,12 +266,14 @@ class MemoryStore:
         its bytes. ``revision`` (from a read) turns an intervening edit into
         ``conflict``; ``data`` holds ``pinned`` and, after a rename,
         ``previous_record``."""
-        return self._locked(
-            lambda root_fd: set_pinned(
-                root_fd, self._renames, NAMESPACES, record, pinned, revision
-            ),
-            domain=record.partition("/")[0],
-        )
+        def pin(root_fd: int) -> MemoryResult:
+            result = set_pinned(root_fd, self._renames, NAMESPACES, record, pinned, revision)
+            if result.status == "conflict" and result.revision is None:
+                raw = read_raw(root_fd, NAMESPACES, record)
+                return replace(result, record=record, revision=raw.revision)
+            return result
+
+        return self._locked(pin, domain=record.partition("/")[0])
 
     def _locked(self, write: Callable[[int], MemoryResult], *, domain: str | None) -> MemoryResult:
         """Run ``write`` holding the shared writer lock after recovering an

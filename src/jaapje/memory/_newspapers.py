@@ -12,7 +12,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from ._markdown import iter_lines, owned_fields
+from ._markdown import iter_lines, line_marker, owned_fields
 from ._preferences import CATALOG
 from ._results import JsonScalar, MemoryResult
 from ._storage import StorageError, publish_root, read_file, revision
@@ -25,7 +25,11 @@ MAX_ARTICLE_ID = 256
 
 _SOURCES = {source.casefold(): source for source in SUPPORTED_NEWSPAPERS}
 _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_EDITION = re.compile(r"##[ \t]+(?P<source>\S+)[ \t]+(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*")
+_EDITION = re.compile(
+    r"##[ \t]+(?:(?:!!!|xxx(?![0-9a-z]))[ \t]*)*"
+    r"(?P<source>\S+)[ \t]+(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*",
+    re.IGNORECASE,
+)
 _SECTION = re.compile(r"#{1,2}(?:[ \t]|$)")
 NEWSPAPERS_TEXT = (
     "# Kranten\n\nGelezen artikelen per editie (krant en datum). Edities ouder dan "
@@ -102,6 +106,7 @@ class Edition:
     articles: tuple[str, ...]
     """Read article IDs in file order, without duplicates or rejected lines."""
     rejected: frozenset[str]
+    rejected_heading: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,7 +121,10 @@ class Newspapers:
         return next((e for e in self.editions if (e.source, e.date) == (source, day)), None)
 
     def on(self, day: date) -> tuple[Edition, ...]:
-        return tuple(edition for edition in self.editions if edition.date == day)
+        return tuple(
+            edition for edition in self.editions
+            if edition.date == day and not edition.rejected_heading
+        )
 
 
 def _edition_identity(match: re.Match[str]) -> tuple[str, date] | None:
@@ -148,7 +156,11 @@ def parse_newspapers(text: str) -> Newspapers:
         fields = owned_fields(text[start:end], ("article",))
         articles = dict.fromkeys(f.value for f in fields if f.marker != "rejected" and f.value)
         rejected = frozenset(f.value for f in fields if f.marker == "rejected")
-        editions.append(Edition(*identity, start, end, tuple(articles), rejected))
+        rejected_heading = line_marker(line) == "rejected"
+        editions.append(
+            Edition(*identity, start, end, () if rejected_heading else tuple(articles),
+                    rejected, rejected_heading)
+        )
     return Newspapers(tuple(editions), tuple(malformed))
 
 
@@ -179,7 +191,9 @@ def write_newspaper_progress(
             "bevat ongeldige of dubbele edities (" + "; ".join(papers.malformed) + ")"
         )
     edition = papers.edition(request.source, request.edition)
-    if edition is not None and request.article_id in edition.rejected:
+    if edition is not None and (
+        edition.rejected_heading or request.article_id in edition.rejected
+    ):
         return MemoryResult(
             status="protected",
             message="De beheerder heeft dit artikel als niet gelezen gemarkeerd; dat wordt "

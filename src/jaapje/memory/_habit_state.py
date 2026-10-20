@@ -32,7 +32,7 @@ _HEADER = (
     "Werkgeheugen van de nachtelijke gewoonte-analyse; geen herinneringen. Niet met de hand "
     "wijzigen: een vergeten `floor` laat een verwijderde gewoonte terugkomen.\n\n"
 )
-_ENTRY = re.compile(r"- (?P<kind>habit|floor) (?P<name>\S+): (?P<value>\S+)")
+_ENTRY = re.compile(r"- (?P<kind>habit|floor|scope_floor|reset) (?P<name>\S+): (?P<value>\S+)")
 
 
 def _empty_ids() -> Mapping[str, str]:
@@ -49,12 +49,19 @@ class AnalysisState:
     """Machine habit id → pattern key, as published."""
     floors: Mapping[str, date] = field(default_factory=_empty_floors)
     """Pattern key → last date whose evidence no longer counts."""
+    scope_floors: Mapping[str, date] = field(default_factory=_empty_floors)
+    """Topic name (or ``habits`` for the whole domain) → reset evidence floor."""
+    generation: int = 0
+    """Incremented on every explicit reset, invalidating already prepared plans."""
 
 
 def parse_state(text: str) -> AnalysisState | None:
     """The state in ``text``; None when any entry is malformed or repeated."""
     habits: dict[str, str] = {}
     floors: dict[str, date] = {}
+    scope_floors: dict[str, date] = {}
+    generation = 0
+    seen_generation = False
     for _, line in iter_lines(text):
         if not line.startswith("- "):
             continue
@@ -66,15 +73,26 @@ def parse_state(text: str) -> AnalysisState | None:
             if name in habits or not TOKEN.fullmatch(value):
                 return None
             habits[name] = value
-        else:
-            day = iso_date(value)
-            if name in floors or day is None:
+        elif match["kind"] == "reset":
+            if name != "generation" or seen_generation or not value.isascii() or not value.isdecimal():
                 return None
-            floors[name] = day
-    return AnalysisState(MappingProxyType(habits), MappingProxyType(floors))
+            generation = int(value)
+            seen_generation = True
+        else:
+            target = floors if match["kind"] == "floor" else scope_floors
+            day = iso_date(value)
+            if name in target or day is None:
+                return None
+            target[name] = day
+    return AnalysisState(
+        MappingProxyType(habits), MappingProxyType(floors),
+        MappingProxyType(scope_floors), generation,
+    )
 
 
 def render_state(state: AnalysisState) -> str:
     habits = [f"- habit {habit}: {key}\n" for habit, key in sorted(state.habits.items())]
     floors = [f"- floor {key}: {day.isoformat()}\n" for key, day in sorted(state.floors.items())]
-    return _HEADER + "".join(habits + floors)
+    scopes = [f"- scope_floor {key}: {day.isoformat()}\n" for key, day in sorted(state.scope_floors.items())]
+    generation = [f"- reset generation: {state.generation}\n"] if state.generation else []
+    return _HEADER + "".join(habits + floors + scopes + generation)

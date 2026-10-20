@@ -1,9 +1,9 @@
-# Admin panel (#54)
+# Admin panel (#54–#55)
 
-A read-only web panel served by the voice runtime itself, for the administrator over
-Tailscale. Two screens: **Dashboard** (the live `RuntimeHealth` snapshot) and **Geheugen**
-(every memory domain and record). The PRD's other screens (Logs, System, Terminal, Audio)
-and memory editing are not built yet. Why a stdlib server on its own thread:
+A web panel served by the voice runtime itself, for the administrator over Tailscale.
+**Dashboard** shows the live `RuntimeHealth` snapshot; **Geheugen** browses and edits every
+memory domain; **Voorkeuren** groups preferences and habits. The PRD's other screens
+(Logs, System, Terminal, Audio) are not built yet. Why a stdlib server on its own thread:
 [ADR-0003](adr/0003-admin-panel-stdlib-thread.md).
 
 ## Reaching it over Tailscale
@@ -43,7 +43,7 @@ encrypted at rest. So it must never be reachable outside the tailnet:
   a valid `Host`. So every request goes through one gate (`_network.admit`) before routing,
   and any method other than GET/HEAD must also carry `Sec-Fetch-Site: same-origin` or an
   `Origin` naming the panel itself, else `403`. Request bodies are capped at 4 MiB (`413`).
-  Today every write is `405` anyway (read-only); later editor screens inherit the gate.
+  Forms use ordinary POSTs; no JavaScript is needed or permitted by the CSP.
 - Secrets are never shown: the Dashboard renders only the health snapshot (states, counts
   and fixed categories by construction), and the panel serves nothing outside memory records.
   `.env`, the memory root's `.lock` and any stray file are unreachable.
@@ -52,12 +52,72 @@ encrypted at rest. So it must never be reachable outside the tailnet:
 
 `/memory` lists `people/ books/ preferences/ notes/ habits/` records (pinned `_` files as
 `vastgezet`, others `op aanvraag`) plus the root files `person-attributes.md` and
-`newspapers.md`. A record page shows the file's raw, unfiltered text (including `xxx`
-lines that `readMemory` hides) and its revision. Records go through the memory package's
-safe read layer (`_index.lookup`); the root files through an explicit two-name allowlist.
+`newspapers.md`. A record page shows the file's raw, unfiltered Markdown (including `xxx`
+lines that `readMemory` hides), an editor, per-line marker controls and its revision.
+Records go through the safe read layer (`_index.lookup`); root files use an explicit allowlist.
 Traversal, dotfiles, temps, `.bak`/`~` backups, symlinks (records, directories, root files)
 and unknown paths are refused with `403`; a missing record is `404`; a storage failure `503`.
 A domain with unsafe entries says so, without serving them.
+
+## Editing, markers, pinning and reset
+
+- **Opslaan** saves the whole record body through the administrator-only
+  `MemoryWorker.admin_apply` interface, not a model tool. Every save carries the revision
+  that was read. A live write, nightly publication, edit, rename or deletion that intervenes
+  causes a conflict (`409`), never a silent overwrite. The page shows the current revision
+  and text, and keeps an unsuccessful submitted proposal visible so it can be copied.
+  Write and refresh deadlines are distinct: a timed-out write reports **Uitkomst onzeker**
+  and retains the submitted proposal, without another write form. It may still finish.
+  Wait and reload the current record/overview before deciding whether resubmission is needed.
+  A timed-out refresh never erases a known success/conflict result or its submitted proposal.
+- New or changed nonblank physical lines receive **`!!!`** after whitespace and all nested
+  Markdown structural tokens (`> -`, headings, numbered bullets, etc.). Unchanged lines,
+  comments, evidence and their original line endings are preserved; browser textarea newline
+  normalization does not rewrite untouched lines. Editing a corresponding `xxx` line does
+  not restore it: stable habit IDs are matched before prose, not by replacement position.
+  Explicit submitted rejections stay attached to their lines; unrelated inserted lines do
+  not inherit rejection merely because they precede an edited rejected line. Without IDs,
+  ambiguous multi-line rewrites cannot establish correspondence; use the per-line controls
+  to reject/restore explicitly. Markers apply to one physical line, not the paragraph below.
+- **Afwijzen xxx** adds a rejection marker to the selected line; **Herstellen** removes
+  only the three `xxx` characters. Neither operation rewrites the line's metadata, evidence,
+  whitespace or an existing `!!!`. A separator added for a marker can remain after restoring.
+  The administrator always sees rejected lines; voice reads still filter them.
+- **Vastzetten / Losmaken** calls the existing revision-checked pin operation: a safe
+  no-overwrite rename adds/removes the leading `_`, leaving the contents unchanged.
+  Root files have no pin control.
+- **Persoonsidentiteit wijzigen** changes a full name or relationship, or adds an alias,
+  through the people domain's safe rename primitive and durable intent journal. It preserves
+  the pin and unrelated contents. Use this form rather than changing identity fields in the
+  body editor. Other facts, including a phone number, can be corrected directly in the editor.
+  Near-duplicate person attributes are merged by hand here; no automatic migration runs.
+- **Record resetten** requires an explicit checkbox and the current record revision.
+  It deletes that record; fixed-topic records are immediately recreated empty.
+  **Dit domein resetten…** opens a separate confirmation page with a revision of the whole
+  domain, including record contents. Its POST refuses intervening changes, deletes the
+  domain's records and recreates the empty fixed skeleton. Reset does not delete diagnostic
+  logs, reuse note numbers or discard operational state.
+  Accepted record `.bak` files are removed too. Unexpected files, directories or symlinks
+  make a domain reset refuse rather than delete unrecognized material.
+- Habit resets persist observation floors outside discovery before removing conclusions.
+  A following merge cannot use evidence dated on/before the local reset date to recreate a
+  removed habit, even with a new ID, key **and destination topic**. Record and domain resets
+  both advance the domain-wide observation floor; other topic contents remain unchanged by
+  a record reset. Old nightly plans are invalidated. New observations after the floor can
+  still be learned. Do not delete the operational
+  state directory: doing so discards this protection.
+  Reset durability is per file, not an all-or-nothing domain transaction. A storage failure
+  can leave a partial reset; a habit floor may already be durable while a record remains.
+  `partial_failure`/`outcome_uncertain` never claim complete success. Reload the overview
+  before deciding how to retry.
+
+Every mutation uses the same application/advisory lock as live tools and nightly publication.
+An external SSH editor that ignores `flock memory/.lock` cannot be made transactional:
+revision checks catch prior changes, not an arbitrary non-cooperating writer racing the
+last filesystem check. Use the panel or hold that advisory lock for manual maintenance.
+Changes are visible on the next read/connection; an existing conversation's seeded prompt
+is not rewritten retroactively.
+
 
 ## Runtime behaviour
 
@@ -73,8 +133,9 @@ A domain with unsafe entries says so, without serving them.
 
 ## Verification
 
-Automated: `tests/test_admin_panel.py`, plus `scripts/admin_panel_load.py` (simulated audio
-path; see ADR-0003). The browser check on the device is the #54 acceptance step:
+Automated: `tests/test_admin_panel.py`, `tests/test_admin_editor.py`, plus
+`scripts/admin_panel_load.py` (simulated audio path; see ADR-0003). The browser check on
+the device is the #54 acceptance step:
 
 1. Start Jaapje normally (`task start -- --input-device XVF3800`) with Tailscale up and
    check for `[Beheer] Paneel op http://100.x.y.z:8080/ (tailscale0)`.
@@ -90,3 +151,26 @@ path; see ADR-0003). The browser check on the device is the #54 acceptance step:
 5. From a non-tailnet LAN device, `curl http://<pi-lan-ip>:8080/` must fail to connect.
 6. Stop Jaapje with Ctrl+C while a page is loading; shutdown completes and the final
    `[Health]` line shows `admin_panel.state: stopped`.
+
+### Editor device/browser acceptance (#55)
+
+Use a tailnet browser and disposable test records (or take a private backup first):
+
+1. Open **Geheugen**, then a person's record. Correct the phone number and save. Check that
+   the changed phone line has `!!!`, the revision changed, and unrelated content is intact.
+2. Open **Voorkeuren**, then a habit topic. Click **Afwijzen xxx** on a habit. Check that the
+   raw view retains its evidence/metadata and shows `xxx`; restore it and check that only
+   that marker disappears. Leave the test habit rejected for the next-connection check.
+3. Open an unpinned note and click **Vastzetten**. Check the leading `_` in its new filename
+   and that its body is unchanged. Add a person alias using the identity form; confirm the
+   new path is used and the person stays pinned/unpinned as before.
+4. Keep one editor open in two tabs. Save in the first, then save in the stale second tab.
+   The second must show a conflict, the current revision and the unsaved proposal; the
+   first save must remain intact.
+5. Reconnect the voice session. Ask for the corrected phone number and the pinned note;
+   Jaapje must use the correction/note and not offer the rejected habit as positive advice.
+   This needs a person speaking to the device; hermetic HTTP tests are not speech evidence.
+6. On disposable records only, check record/domain reset confirmations, empty fixed topics
+   and the next nightly run's rejection of pre-reset evidence. Cancel once before confirming.
+7. While speaking to Jaapje, perform the edits again and compare the audio health counters
+   listed above. Verify the form layout/buttons in the actual tailnet browser (no scripts).

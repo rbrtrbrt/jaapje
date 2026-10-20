@@ -18,15 +18,25 @@ import logging
 import socket
 import threading
 from collections.abc import Callable, Coroutine, Mapping
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from typing import Any, cast
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from ..health import RuntimeHealth
 from ..lifecycle import blocking
-from ..memory import MemoryWorker
+from ..memory import (
+    AdminCommand,
+    EditRecord,
+    MarkLine,
+    MemoryResult,
+    MemoryWorker,
+    RenamePerson,
+    ResetDomain,
+    ResetRecord,
+)
 from . import _pages
 from ._network import SAFE_METHODS, Refusal, Request, admit, interface_address
 
@@ -113,7 +123,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class AdminPanel:
-    """Dashboard and read-only Memory browser (#54), in the agent's process.
+    """Dashboard and revision-checked memory editor, in the agent's process.
 
     ``snapshot`` is called on the event loop ``loop``; ``start`` binds the
     named interface's address only and reports its outcome in ``health``
@@ -227,20 +237,24 @@ class AdminPanel:
 
     def _route(self, request: Request) -> tuple[HTTPStatus, str]:
         """Called only with an admitted request, one at a time."""
+        if request.method == "POST":
+            return self._post(request)
         if request.method not in SAFE_METHODS:
             return HTTPStatus.METHOD_NOT_ALLOWED, _pages.message(
-                "Niet toegestaan", "Het paneel is alleen-lezen."
+                "Niet toegestaan", "Gebruik GET voor lezen of POST voor een formulier."
             )
         path = request.path
         if path == "/":
             return HTTPStatus.OK, _pages.dashboard(self._on_loop(self._current_snapshot))
-        if path == "/memory":
+        if path in {"/memory", "/preferences"}:
             domains = self._on_loop(self._memory.admin_overview)
             if domains is None:
                 return HTTPStatus.SERVICE_UNAVAILABLE, _pages.message(
                     "Geheugen", "Het geheugen kon nu niet gelezen worden."
                 )
-            return HTTPStatus.OK, _pages.memory_index(domains)
+            return HTTPStatus.OK, _pages.memory_index(domains, preferences=path == "/preferences")
+        if path.startswith("/reset/"):
+            return self._domain_reset(path.removeprefix("/reset/"))
         if path.startswith("/memory/"):
             return self._record(path.removeprefix("/memory/"))
         return HTTPStatus.NOT_FOUND, _pages.message("Niet gevonden", "Deze pagina bestaat niet.")
@@ -266,3 +280,150 @@ class AdminPanel:
                 return HTTPStatus.SERVICE_UNAVAILABLE, _pages.message(
                     "Niet leesbaar", f"Lezen mislukt ({raw.category})."
                 )
+
+    def _domain_reset(self, domain: str) -> tuple[HTTPStatus, str]:
+        domains = self._on_loop(self._memory.admin_overview)
+        if domains is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, _pages.message(
+                "Niet beschikbaar", "Het geheugen kon niet gelezen worden."
+            )
+        current = next((item for item in domains if item.name == domain and item.name), None)
+        if current is None:
+            return HTTPStatus.NOT_FOUND, _pages.message("Niet gevonden", "Onbekend domein.")
+        if not current.readable or not current.revision:
+            return HTTPStatus.SERVICE_UNAVAILABLE, _pages.message(
+                "Niet beschikbaar", "Dit domein kan nu niet veilig gereset worden."
+            )
+        return HTTPStatus.OK, _pages.reset_domain(current)
+
+    def _post(self, request: Request) -> tuple[HTTPStatus, str]:
+        if not (request.path.startswith("/memory/") or request.path.startswith("/reset/")):
+            return HTTPStatus.METHOD_NOT_ALLOWED, _pages.message(
+                "Niet toegestaan", "Dit adres accepteert geen wijzigingen."
+            )
+        try:
+            fields = _form_fields(request)
+            revision = fields["revision"]
+            if not revision:
+                raise ValueError("Een revisie is verplicht; heropen het bestand.")
+            if request.path.startswith("/reset/"):
+                if fields.get("confirm") != "reset":
+                    raise ValueError("Bevestig de reset; er is niets verwijderd.")
+                domain = unquote(request.path.removeprefix("/reset/"), errors="strict")
+                operation = partial(self._memory.admin_apply, ResetDomain(domain, revision))
+                path = domain
+                action = "reset_domain"
+            else:
+                path = unquote(request.path.removeprefix("/memory/"), errors="strict")
+                action = fields["action"]
+                if action in {"pin", "unpin"}:
+                    operation = partial(
+                        self._memory.set_pinned,
+                        path,
+                        action == "pin",
+                        revision=revision,
+                    )
+                else:
+                    command = _record_command(path, fields)
+                    operation = partial(self._memory.admin_apply, command)
+        except (UnicodeError, ValueError, KeyError) as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
+                else ("Ongeldig formulier; heropen het bestand en probeer opnieuw.")
+            )
+            return HTTPStatus.BAD_REQUEST, _pages.message("Geweigerd", reason)
+        submitted = fields.get("text") if action == "save" else None
+        try:
+            result = self._on_loop(operation)
+        except TimeoutError:
+            # Cancellation cannot roll back a native write already in progress.
+            # Do not offer another write form before the administrator reloads.
+            result = MemoryResult(
+                status="outcome_uncertain",
+                record=path,
+                message="De runtime antwoordde niet op tijd. De wijziging kan al zijn "
+                "uitgevoerd of nog worden afgerond. Wacht en herlaad de actuele inhoud "
+                "voordat je beslist of opnieuw indienen nodig is; herhaal niet blind.",
+            )
+        if result.status == "outcome_uncertain":
+            return _result_status(result), _pages.mutation_result(result, submitted=submitted)
+        if action == "reset_domain":
+            if result.status == "ok":
+                return self._overview_result(result)
+            return _result_status(result), _pages.mutation_result(result)
+        if result.status == "ok" and action == "reset":
+            return self._overview_result(result)
+        try:
+            raw = self._on_loop(lambda: self._memory.read_raw(result.record or path))
+        except TimeoutError:
+            return _result_status(result), _pages.mutation_result(
+                result,
+                submitted=submitted,
+                refresh_failed=True,
+            )
+        if raw.status == "ok":
+            return _result_status(result), _pages.record(raw, result=result, submitted=submitted)
+        return _result_status(result), _pages.mutation_result(
+            result,
+            submitted=submitted,
+            refresh_failed=True,
+        )
+
+    def _overview_result(self, result: MemoryResult) -> tuple[HTTPStatus, str]:
+        try:
+            domains = self._on_loop(self._memory.admin_overview)
+        except TimeoutError:
+            domains = None
+        if domains is None:
+            return HTTPStatus.OK, _pages.mutation_result(result, refresh_failed=True)
+        return HTTPStatus.OK, _pages.memory_index(domains, notice=result.message)
+
+
+def _form_fields(request: Request) -> dict[str, str]:
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != (
+        "application/x-www-form-urlencoded"
+    ):
+        raise ValueError("Alleen HTML-formulieren worden geaccepteerd.")
+    values = parse_qs(
+        request.body.decode("utf-8"),
+        keep_blank_values=True,
+        strict_parsing=True,
+        max_num_fields=8,
+        encoding="utf-8",
+        errors="strict",
+    )
+    if any(len(items) != 1 for items in values.values()):
+        raise ValueError("Dubbele formuliervelden zijn niet toegestaan.")
+    return {name: items[0] for name, items in values.items()}
+
+
+def _record_command(path: str, fields: Mapping[str, str]) -> AdminCommand:
+    revision = fields["revision"]
+    match fields["action"]:
+        case "save":
+            return EditRecord(path, revision, fields["text"])
+        case "reject" | "restore" as action:
+            return MarkLine(path, revision, int(fields["line"]), action)
+        case "rename":
+            return RenamePerson(path, revision, fields["attribute"], fields["value"])
+        case "reset":
+            if fields.get("confirm") != "reset":
+                raise ValueError("Bevestig de reset; er is niets verwijderd.")
+            return ResetRecord(path, revision)
+        case _:
+            raise ValueError("Onbekende bewerking; er is niets gewijzigd.")
+
+
+def _result_status(result: MemoryResult) -> HTTPStatus:
+    match result.status:
+        case "ok":
+            return HTTPStatus.OK
+        case "conflict" | "protected" | "ambiguous":
+            return HTTPStatus.CONFLICT
+        case "invalid_input":
+            return HTTPStatus.BAD_REQUEST
+        case "not_found":
+            return HTTPStatus.NOT_FOUND
+        case _:
+            return HTTPStatus.SERVICE_UNAVAILABLE

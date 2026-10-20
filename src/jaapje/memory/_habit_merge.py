@@ -299,7 +299,16 @@ class _Merge:
             return reason
         if reason := self._target(observation):
             return reason
-        floor = self.floors.get(observation.pattern_key)
+        target = self.habits.get(observation.target) if observation.target is not None else None
+        topic = target.topic if target is not None else observation.topic
+        floors = [
+            floor for floor in (
+                self.floors.get(observation.pattern_key),
+                self.snapshot.state.scope_floors.get(topic),
+                self.snapshot.state.scope_floors.get("habits"),
+            ) if floor is not None
+        ]
+        floor = max(floors) if floors else None
         if floor is not None:
             events = {event: day for event, day in events.items() if day > floor}
             if not events:

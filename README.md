@@ -15,11 +15,11 @@ This repo is early-stage. What exists today:
 - Structured runtime health, opt-in private JSONL transcripts, and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
 - Preferences that survive restarts (#43): "Trouw wil ik altijd op 80% snelheid" or "praat wat korter" is stored as hand-editable Markdown by `setPreference`/`setPersonality` and seeded into every new Gemini connection. Unpinned memory is listed in a filename index and read on demand with `readMemory` (#44). See "Memory" below.
 - People (#45): "het nummer van Wim is 06 12345678" is stored by `setPersonFact` in one hand-editable file per person, found by full name, nickname or relationship; ambiguous names are asked about, never guessed.
-- A read-only admin panel (#54) over Tailscale: Dashboard (runtime health) and a Memory browser. See "Admin panel" below.
+- An admin panel (#54–#55) over Tailscale: Dashboard (runtime health), raw Memory/Preferences editors, authoritative/rejected line markers, safe pins/person renames and confirmed record/domain resets. See "Admin panel" below.
 - Notes (#47): "Onthoud dat de tandarts morgen belt" becomes a pinned, numbered note with a real date (`addNote`); "vergeet dat" removes exactly that note (`removeNote`). See "Memory" below.
 - Book and newspaper progress (#48): `updateBookProgress` keeps one Markdown record per book and `setNewspaperProgress` notes read articles per edition, and every connection gets one-line summaries of the current book and today's paper. Nothing produces these calls automatically yet (no playback or scraping).
 
-Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, the rest of agent memory (habits — issue #31), applying a stored playback speed, the other admin panel screens and memory editing, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
+Not yet implemented: wiring the wake-word detector into the main run loop (today `jaapje` connects straight to Gemini Live on startup rather than waiting for the wake word), Passend Lezen (audiobooks), voice-agent integration for authenticated newspaper access/TTS, phone calls, radio, the rest of agent memory (habits — issue #31), applying a stored playback speed, the other admin panel screens, and the hardware integrations (buttons, rotary knob, XVF3800/PCM2704 audio routing). These map to PRD phases 1–4 and the open spike/enhancement issues on the [issue tracker](../../issues).
 
 ## Tech stack
 
@@ -93,7 +93,7 @@ Jaapje records each rename it makes in `renames.md` in the operational-state dir
 
 ### Admin panel
 
-Jaapje serves a read-only admin panel on its Tailscale address, `http://<pi-tailscale-ip>:8080/`: a Dashboard with live runtime health and a Memory browser showing every memory file unfiltered. There is no password (PRD R7): it binds only to `--admin-interface` (`JAAPJE_ADMIN_INTERFACE`, default `tailscale0`) on `--admin-port` (`JAAPJE_ADMIN_PORT`, default `8080`) and does not start if that interface is down; voice keeps working. `--no-admin-panel` turns it off. Never expose the port with `tailscale funnel`. See [admin panel](docs/admin-panel.md).
+Jaapje serves its admin panel on its Tailscale address, `http://<pi-tailscale-ip>:8080/`: a Dashboard with live runtime health and unfiltered Memory/Preferences editors. Script-free HTML forms save with revision checks, mark changed lines `!!!`, reject/restore `xxx`, pin/unpin, safely rename people and confirm resets (habit reset floors prevent old evidence from immediately resurrecting conclusions). All writes go through `MemoryWorker` under the shared application lock, never a generic model write tool; cross-site POSTs are refused. There is no password (PRD R7): it binds only to `--admin-interface` (`JAAPJE_ADMIN_INTERFACE`, default `tailscale0`) on `--admin-port` (`JAAPJE_ADMIN_PORT`, default `8080`) and does not start if that interface is down; voice keeps working. `--no-admin-panel` turns it off. Never expose the port with `tailscale funnel`. See [admin panel](docs/admin-panel.md).
 
 ### Raspberry Pi setup
 
@@ -136,7 +136,7 @@ src/jaapje/
 ├── audio.py                # AudioHAL: PyAudio wrapper, mono/stereo + resampling helpers
 ├── wake_word.py             # WakeWordDetector implementations (stub, LiveKit, cached LiveKit)
 ├── tools.py                 # ToolRegistry + tool declarations/handlers
-├── admin/                   # Admin panel: Dashboard + read-only Memory browser (stdlib HTTP threads)
+├── admin/                   # Admin panel: Dashboard + revision-checked memory editors (stdlib HTTP threads)
 ├── memory/                  # Markdown memory: store, storage worker, atomic writer
 ├── __main__.py               # Entry point (CLI args, .env, signal handling)
 └── test_*.py                 # Smoke tests / benchmark harnesses (run directly, see above)
