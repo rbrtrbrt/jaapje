@@ -21,9 +21,9 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, timedelta
 from pathlib import Path
 from urllib.parse import quote, unquote
-from zoneinfo import ZoneInfo
 
 from ..provenance import CallContext
+from ._calendar import local_date
 from ._index import Namespace, scan_domain
 from ._markdown import line_marker, owned_fields
 from ._results import JsonScalar, MemoryResult, unavailable
@@ -42,7 +42,6 @@ DOMAIN = "notes"
 STATE_NAME = "notes.md"
 STATE_CONFLICT = "corrupt_state:notes"
 STATE_UNREADABLE = "unreadable_state:notes"
-LOCAL_ZONE = ZoneInfo("Europe/Amsterdam")
 MAX_TEXT = 500
 MAX_TOPIC = 60
 MAX_FILENAME_BYTES = 200
@@ -309,7 +308,7 @@ def validate_note(command: AddNote, context: CallContext) -> ValidNote | MemoryR
             message=f"De notitie is te lang (meer dan {MAX_TEXT} tekens); vat hem korter samen. "
             "Er is niets opgeslagen.",
         )
-    today = context.input_at.astimezone(LOCAL_ZONE).date()
+    today = local_date(context.input_at)
     resolved = resolve_dates(text, today)
     if isinstance(resolved, MemoryResult):
         return resolved

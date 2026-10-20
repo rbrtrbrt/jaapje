@@ -18,10 +18,11 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 from datetime import date
-from zoneinfo import ZoneInfo
 
 from ..provenance import CallContext
 from ._attributes import AmbiguousAlias, Blocked, Invalid, Known, Registry, Unknown, parse_registry
+from ._calendar import local_date
+from ._filenames import decode_field, encode_field, identity_key
 from ._index import DomainIndex, IndexEntry, Namespace, scan_domain
 from ._layout import ATTRIBUTE_REGISTRY
 from ._markdown import append_field, line_marker, normalize_name, owned_fields, replace_value
@@ -34,9 +35,9 @@ from ._storage import (
     directory,
     name_fits,
     publish,
+    publish_root,
     read_file,
     revision,
-    write_atomic,
 )
 
 DOMAIN = "people"
@@ -60,22 +61,11 @@ _BUILTIN = {
 }
 """Structural identity fields: part of every record, not registry attributes."""
 
-_RESERVED = frozenset("%_()")
-_HIDING = frozenset(".#")
-_ENCODED = re.compile(r"%(25|5F|28|29|2E|23)", re.IGNORECASE)
 _NOT_A_FIRST_NAME = frozenset(
     {"mijn", "m'n", "mn", "zijn", "z'n", "haar", "onze", "ons", "jouw", "je", "uw"}
     | {"de", "het", "een", "die", "dat", "deze", "dit"}
 )
 MAX_VALUE_LENGTH = 500
-_LOCAL = ZoneInfo("Europe/Amsterdam")
-
-
-def identity_key(text: str) -> str:
-    """Matching form of a name, alias or relationship: NFC, case-folded,
-    whitespace collapsed. Never fuzzier than that."""
-    folded = unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
-    return " ".join(folded.split())
 
 
 def clean_field(text: str) -> str | None:
@@ -90,19 +80,6 @@ def clean_field(text: str) -> str | None:
     return field
 
 
-def _encode(field: str, *, leading: bool = False) -> str:
-    return "".join(
-        "".join(f"%{byte:02X}" for byte in char.encode())
-        if char in _RESERVED or (leading and index == 0 and char in _HIDING)
-        else char
-        for index, char in enumerate(field)
-    )
-
-
-def _decode(field: str) -> str:
-    return _ENCODED.sub(lambda match: chr(int(match[1], 16)), field)
-
-
 @dataclass(frozen=True)
 class PersonName:
     """A person's discovery fields, as parsed from or encoded into a filename."""
@@ -112,9 +89,12 @@ class PersonName:
     relationship: str | None = None
 
     def filename(self, *, pinned: bool = False) -> str:
-        fields = [_encode(self.full_name, leading=True), *map(_encode, self.aliases)]
+        fields = [
+            encode_field(self.full_name, reserved="%_()", leading=True),
+            *(encode_field(alias, reserved="%_()") for alias in self.aliases),
+        ]
         if self.relationship is not None:
-            fields.append(f"({_encode(self.relationship)})")
+            fields.append(f"({encode_field(self.relationship, reserved='%_()')})")
         return (PIN if pinned else "") + "_".join(fields) + SUFFIX
 
     @property
@@ -139,10 +119,10 @@ def parse_filename(name: str) -> PersonName | None:
     raw = name.removesuffix(SUFFIX).removeprefix(PIN).split("_")
     relationship: str | None = None
     if len(raw) > 1 and len(raw[-1]) >= 2 and raw[-1][0] == "(" and raw[-1][-1] == ")":
-        relationship = clean_field(_decode(raw.pop()[1:-1]))
+        relationship = clean_field(decode_field(raw.pop()[1:-1], reserved="%_().#"))
         if relationship is None:
             return None
-    fields = [clean_field(_decode(field)) for field in raw]
+    fields = [clean_field(decode_field(field, reserved="%_().#")) for field in raw]
     if any(field is None for field in fields):
         return None
     full_name, *aliases = (field for field in fields if field is not None)
@@ -391,7 +371,9 @@ def write_person_fact(
             )
         if attribute.registry is not None:
             try:
-                _publish_registry(root_fd, registry.data, attribute.registry.encode())
+                publish_root(
+                    root_fd, ATTRIBUTE_REGISTRY, attribute.registry.encode(), expected=registry.data
+                )
             except PublishUncertainError:
                 return _partial(attribute.name, plan.full_name)
         try:
@@ -435,7 +417,7 @@ def _attribute(
         case Known(name):
             return _Attribute(name, registry.text if rewrite else None)
         case Unknown(name):
-            first_use = context.input_at.astimezone(_LOCAL).date().isoformat()
+            first_use = local_date(context.input_at).isoformat()
             example = fact.value if len(fact.value) <= 80 else fact.value[:79] + "…"
             description = f"(voorlopig) voor het eerst gebruikt op {first_use}: {example}"
             return _Attribute(name, append_field(registry.text, name, description))
@@ -652,13 +634,6 @@ def _retitle(text: str, old: str, new: str) -> str:
     heading = f"# {old}"
     first = text.partition("\n")[0].removesuffix("\r")
     return f"# {new}{text[len(heading) :]}" if first == heading else text
-
-
-def _publish_registry(root_fd: int, expected: bytes | None, data: bytes) -> None:
-    """Revalidate the planned registry under the lock, then replace it."""
-    if read_file(root_fd, ATTRIBUTE_REGISTRY) != expected:
-        raise RecordChangedError
-    write_atomic(root_fd, ATTRIBUTE_REGISTRY, data)
 
 
 def _ok(plan: _Write, attribute: _Attribute, value: str) -> MemoryResult:

@@ -117,6 +117,13 @@ def publish(
     write_atomic(dir_fd, name, data)
 
 
+def publish_root(root_fd: int, name: str, data: bytes, *, expected: bytes | None) -> None:
+    """Revalidate one root-level file under the writer lock, then atomically replace."""
+    if read_file(root_fd, name) != expected:
+        raise RecordChangedError
+    write_atomic(root_fd, name, data)
+
+
 def withdraw(root_fd: int, domain: str, dir_fd: int, name: str, *, expected: bytes) -> None:
     """Revalidate like ``publish``, then durably delete ``name`` (``remove``).
 

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from ._filenames import decode_field, encode_field, identity_key
 from ._index import DomainIndex, Namespace, scan_domain
 from ._markdown import Field, append_field, owned_fields, replace_value
 from ._results import MemoryResult
@@ -30,36 +31,12 @@ _NAME_MAX = 255
 _IDENTITY_KEYS = ("title", "author")
 _PROGRESS_KEYS = ("chapter", "position_seconds", "last_played_at")
 _BOOK_KEYS = _IDENTITY_KEYS + _PROGRESS_KEYS
-_ESCAPES = {"%25": "%", "%5f": "_"}
-_LEADING_ESCAPES = {"%2e": ".", "%23": "#"}
-_ESCAPE = re.compile(r"%(?:25|5[fF])")
 _INTEGER = re.compile(r"[0-9]+")
 _SECONDS = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
 
-def _fold(text: str) -> str:
-    """Identity comparison: NFC, case-folded, whitespace runs collapsed."""
-    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
-
-
 def _single_line(text: str) -> bool:
     return not any(unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in text)
-
-
-def _encode_field(text: str) -> str:
-    encoded = "".join(f"%{ord(char):02X}" if char in "%_" else char for char in text)
-    if encoded.startswith((".", "#")):
-        encoded = f"%{ord(encoded[0]):02X}{encoded[1:]}"
-    return encoded
-
-
-def _decode_field(field: str) -> str:
-    """Reverse ``_encode_field``'s escapes only (case-insensitively)."""
-    prefix = _LEADING_ESCAPES.get(field[:3].lower())
-    if prefix is not None:
-        field = field[3:]
-    decoded = _ESCAPE.sub(lambda match: _ESCAPES[match[0].lower()], field)
-    return decoded if prefix is None else prefix + decoded
 
 
 def book_identity(name: str) -> tuple[str, str] | None:
@@ -67,12 +44,14 @@ def book_identity(name: str) -> tuple[str, str] | None:
     fields = name.removesuffix(".md").removeprefix("_").split("_")
     if len(fields) != 2:
         return None
-    title, author = (_decode_field(field) for field in fields)
+    title, author = (decode_field(field, reserved="%_", leading=True) for field in fields)
     return (title, author) if title and author else None
 
 
 def book_filename(title: str, author: str) -> str:
-    return f"{_encode_field(title)}_{_encode_field(author)}.md"
+    title_field = encode_field(title, reserved="%_", leading=True)
+    author_field = encode_field(author, reserved="%_", leading=True)
+    return f"{title_field}_{author_field}.md"
 
 
 def _label(name: str) -> str | None:
@@ -208,9 +187,9 @@ def write_book_progress(
 
 def _same_book(name: str, request: ValidBookProgress) -> bool:
     identity = book_identity(name)
-    return identity is not None and (_fold(identity[0]), _fold(identity[1])) == (
-        _fold(request.title),
-        _fold(request.author),
+    return identity is not None and (identity_key(identity[0]), identity_key(identity[1])) == (
+        identity_key(request.title),
+        identity_key(request.author),
     )
 
 
@@ -279,7 +258,7 @@ def _plan_book(
             return _book_conflict(record, f"bevat {key} meer dan eens")
         if key in _IDENTITY_KEYS:
             wanted = identity[_IDENTITY_KEYS.index(key)]
-            if active and _fold(active[0].value) != _fold(wanted):
+            if active and identity_key(active[0].value) != identity_key(wanted):
                 return _book_conflict(record, f"heeft een {key} die niet bij de bestandsnaam past")
             continue
         if active and not _valid_value(key, active[0].value):

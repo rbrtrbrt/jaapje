@@ -10,16 +10,14 @@ identities here.
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import date, timedelta
 
 from ._markdown import iter_lines, owned_fields
 from ._preferences import CATALOG
 from ._results import JsonScalar, MemoryResult
-from ._storage import RecordChangedError, StorageError, read_file, revision, write_atomic
+from ._storage import StorageError, publish_root, read_file, revision
 
 NEWSPAPERS = "newspapers.md"
-LOCAL_ZONE = ZoneInfo("Europe/Amsterdam")
 HORIZON_DAYS = 7
 """Editions kept: today and the six local calendar days before it."""
 SUPPORTED_NEWSPAPERS = CATALOG["default_newspaper"].choices
@@ -33,11 +31,6 @@ NEWSPAPERS_TEXT = (
     "# Kranten\n\nGelezen artikelen per editie (krant en datum). Edities ouder dan "
     f"{HORIZON_DAYS} dagen worden bij het opslaan automatisch verwijderd.\n"
 )
-
-
-def local_date(moment: datetime) -> date:
-    """The Europe/Amsterdam calendar date of ``moment``."""
-    return moment.astimezone(LOCAL_ZONE).date()
 
 
 def _invalid(message: str) -> MemoryResult:
@@ -210,9 +203,7 @@ def write_newspaper_progress(
         text = text[:start] + replacement + text[end:]
     data = text.encode("utf-8")
     if data != expected:
-        if read_file(root_fd, NEWSPAPERS) != expected:
-            raise RecordChangedError
-        write_atomic(root_fd, NEWSPAPERS, data)
+        publish_root(root_fd, NEWSPAPERS, data, expected=expected)
     pruned = sum(1 for e in papers.editions if e.date < oldest)
     return _newspaper_ok(request, data, already=already, pruned=pruned)
 

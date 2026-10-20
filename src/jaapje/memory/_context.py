@@ -13,10 +13,11 @@ from datetime import date, datetime
 
 from ._attributes import attribute_names
 from ._books import BOOKS, BookProgress, BookSnapshot, book_snapshot
+from ._calendar import LOCAL_ZONE, local_date
 from ._habits import split_topics as habit_split_topics
 from ._index import DomainIndex, IndexEntry, read_body
 from ._layout import ATTRIBUTE_REGISTRY, DEFAULTS_TOPIC
-from ._newspapers import LOCAL_ZONE, NEWSPAPERS, Newspapers, local_date, newspaper_snapshot
+from ._newspapers import NEWSPAPERS, Newspapers, newspaper_snapshot
 from ._preferences import (
     FALLBACK_NEWSPAPER,
     FALLBACK_PERSONALITY,

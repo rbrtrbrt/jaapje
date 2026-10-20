@@ -17,6 +17,7 @@ from ..provenance import CallContext
 from ._admin import AdminDomain, RawRecord, overview, read_raw
 from ._books import NAMESPACE as BOOKS_NAMESPACE
 from ._books import UpdateBookProgress, validate_book_progress, write_book_progress
+from ._calendar import local_date
 from ._context import build_context
 from ._habit_merge import HabitPlan, HabitSnapshot
 from ._habit_publish import (
@@ -40,7 +41,6 @@ from ._index import (
 from ._layout import create_skeleton
 from ._newspapers import (
     SetNewspaperProgress,
-    local_date,
     validate_newspaper_progress,
     write_newspaper_progress,
 )
