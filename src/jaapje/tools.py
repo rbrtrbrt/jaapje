@@ -11,8 +11,10 @@ from google.genai import types
 from .memory import (
     PERSONALITY_MODES,
     PREFERENCE_KEYS,
+    AddNote,
     MemoryResult,
     MemoryWorker,
+    RemoveNote,
     SetPersonFact,
     SetPreference,
 )
@@ -43,6 +45,8 @@ def create_registry(memory: MemoryWorker) -> ToolRegistry:
     registry.register("setPersonality", _set_personality(memory))
     registry.register("readMemory", _read_memory(memory))
     registry.register("setPersonFact", _set_person_fact(memory))
+    registry.register("addNote", _add_note(memory))
+    registry.register("removeNote", _remove_note(memory))
     return registry
 
 
@@ -216,6 +220,56 @@ def declarations() -> list[types.Tool]:
                         required=["name", "attribute", "value"],
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="addNote",
+                    behavior=types.Behavior.BLOCKING,
+                    description=(
+                        "Bewaart een notitie als de gebruiker uitdrukkelijk vraagt iets te "
+                        "onthouden, bv. 'onthoud dat de tandarts morgen belt'. Nooit op eigen "
+                        "initiatief. Het resultaat geeft het notitienummer en de tekst met "
+                        "vaste datums; vraagt het om een datum, vraag die dan aan de gebruiker."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "text": types.Schema(
+                                type=types.Type.STRING,
+                                description=(
+                                    "De notitie in één zin, met een datum zoals de gebruiker "
+                                    "hem zei (vandaag, morgen, overmorgen, over N dagen) of "
+                                    "als JJJJ-MM-DD. Reken een datum niet zelf om."
+                                ),
+                            ),
+                            "topic": types.Schema(
+                                type=types.Type.STRING,
+                                description=(
+                                    "Kort onderwerp voor het overzicht, één tot drie woorden, "
+                                    "bv. 'Tandarts'."
+                                ),
+                            ),
+                        },
+                        required=["text"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="removeNote",
+                    behavior=types.Behavior.BLOCKING,
+                    description=(
+                        "Verwijdert precies één notitie als de gebruiker vraagt die te "
+                        "vergeten, bv. 'vergeet dat'. Gebruik het nummer uit het "
+                        "geheugenoverzicht of uit het addNote-resultaat; twijfel je welke "
+                        "notitie bedoeld is, vraag het dan."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "id": types.Schema(
+                                type=types.Type.INTEGER, description="Het notitienummer."
+                            ),
+                        },
+                        required=["id"],
+                    ),
+                ),
             ],
         ),
     ]
@@ -327,3 +381,42 @@ def _set_person_fact(memory: MemoryWorker) -> ToolHandler:
         return (await memory.apply(command, context)).to_json()
 
     return set_person_fact
+
+
+def _add_note(memory: MemoryWorker) -> ToolHandler:
+    async def add_note(args: dict[str, Any], context: CallContext) -> dict[str, object]:
+        text, topic = args.get("text"), args.get("topic")
+        if not isinstance(text, str) or not isinstance(topic, str | None):
+            return MemoryResult(
+                status="invalid_input",
+                message="Geef de notitie als tekst. Er is niets opgeslagen.",
+            ).to_json()
+        return (await memory.apply(AddNote(text=text, topic=topic), context)).to_json()
+
+    return add_note
+
+
+def _remove_note(memory: MemoryWorker) -> ToolHandler:
+    async def remove_note(args: dict[str, Any], context: CallContext) -> dict[str, object]:
+        number = _note_number(args.get("id"))
+        if number is None:
+            return MemoryResult(
+                status="invalid_input",
+                message="Geef het notitienummer als geheel getal. Er is niets verwijderd.",
+            ).to_json()
+        return (await memory.apply(RemoveNote(id=number), context)).to_json()
+
+    return remove_note
+
+
+def _note_number(value: object) -> int | None:
+    """Gemini sends JSON numbers as floats; accept only whole numbers."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdecimal():
+        return int(value)
+    return None

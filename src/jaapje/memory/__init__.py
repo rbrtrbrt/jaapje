@@ -10,6 +10,7 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 """
 
 from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
+from ._notes import AddNote, RemoveNote
 from ._people import SetPersonFact
 from ._preferences import PERSONALITY_MODES, PREFERENCE_KEYS, SetPreference
 from ._results import JsonScalar, MemoryContext, MemoryResult, MemoryStatus
@@ -22,6 +23,7 @@ __all__ = [
     "ROOT_FILES",
     "AdminDomain",
     "AdminRecord",
+    "AddNote",
     "JsonScalar",
     "MemoryCommand",
     "MemoryContext",
@@ -31,5 +33,6 @@ __all__ = [
     "MemoryWorker",
     "RawRecord",
     "SetPersonFact",
+    "RemoveNote",
     "SetPreference",
 ]

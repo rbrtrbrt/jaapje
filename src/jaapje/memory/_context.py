@@ -60,6 +60,19 @@ na het nakijken nergens in het geheugen, zeg dan "Dat weet ik niet". Verzin nooi
 persoonlijk gegeven zoals een telefoonnummer, adres of datum; algemene kennis en gewone \
 gesprekken vallen hier niet onder."""
 
+NOTE_RULES = """## Notities
+
+- Leg een notitie alleen vast met addNote als de gebruiker daar uitdrukkelijk om vraagt, \
+bijvoorbeeld "onthoud dat de tandarts morgen belt". Schrijf een datum zoals de gebruiker hem \
+zei (vandaag, morgen, overmorgen, over N dagen) of als JJJJ-MM-DD, en reken hem niet zelf om: \
+Jaapje maakt er een vaste datum van. Een losse weekdag is geen datum; vraag welke datum bedoeld \
+is.
+- Verwijder een notitie alleen met removeNote en haar nummer als de gebruiker daarom vraagt \
+("vergeet dat"). Weet je niet zeker welke notitie hij bedoelt, vraag het dan.
+- Vastgezette notities mag je noemen als ze passen bij een gesprek dat de gebruiker zelf begon. \
+Kondig ze nooit ongevraagd aan en beloof geen herinnering op een tijdstip; die kan Jaapje niet \
+geven."""
+
 UNAVAILABLE_INSTRUCTION = f"""# Geheugen
 
 Het geheugen is nu niet beschikbaar. Gebruik de standaardinstellingen (persoonlijkheid \
@@ -105,6 +118,7 @@ def build_context(
         conflicts.add(f"unreadable:{ATTRIBUTE_REGISTRY}")
     sections = [
         RULES,
+        NOTE_RULES,
         _personality(snapshot),
         _overview(index),
         _attributes(attributes),

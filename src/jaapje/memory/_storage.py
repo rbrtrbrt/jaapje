@@ -110,6 +110,32 @@ def publish(
     still hold ``expected`` (None: absent), and every ``absent`` name (e.g. the
     other pin variant) must still be missing; otherwise ``RecordChangedError``.
     """
+    _revalidate(root_fd, domain, dir_fd, name, expected)
+    if any(read_file(dir_fd, other) is not None for other in absent if other != name):
+        raise RecordChangedError
+    write_atomic(dir_fd, name, data)
+
+
+def withdraw(root_fd: int, domain: str, dir_fd: int, name: str, *, expected: bytes) -> None:
+    """Revalidate like ``publish``, then durably delete ``name``.
+
+    Raises ``StorageError`` when the record is unchanged and
+    ``PublishUncertainError`` when only the directory fsync after deletion failed.
+    """
+    _revalidate(root_fd, domain, dir_fd, name, expected)
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError as exc:
+        raise StorageError(_category(exc)) from exc
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        raise PublishUncertainError from exc
+
+
+def _revalidate(root_fd: int, domain: str, dir_fd: int, name: str, expected: bytes | None) -> None:
+    """The domain directory is still the one planned against and ``name``
+    still holds ``expected`` (None: absent); otherwise ``RecordChangedError``."""
     with directory(root_fd, domain, create=False) as current:
         if current is None:
             raise RecordChangedError
@@ -118,9 +144,6 @@ def publish(
             raise RecordChangedError
     if read_file(dir_fd, name) != expected:
         raise RecordChangedError
-    if any(read_file(dir_fd, other) is not None for other in absent if other != name):
-        raise RecordChangedError
-    write_atomic(dir_fd, name, data)
 
 
 def read_file(dir_fd: int, name: str) -> bytes | None:

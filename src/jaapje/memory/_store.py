@@ -26,6 +26,8 @@ from ._index import (
     scan,
 )
 from ._layout import create_skeleton
+from ._notes import NAMESPACE as NOTES
+from ._notes import AddNote, RemoveNote, add_note, remove_note, validate_note, validate_removal
 from ._people import NAMESPACE as PEOPLE
 from ._people import SetPersonFact, validate_person_fact, write_person_fact
 from ._preferences import NAMESPACE as PREFERENCES
@@ -46,14 +48,14 @@ from ._storage import (
     root_directory,
 )
 
-type MemoryCommand = SetPreference | SetPersonFact
+type MemoryCommand = SetPreference | SetPersonFact | AddNote | RemoveNote
 """Closed union of domain commands; never a generic (path, text) write."""
 
 NAMESPACES: tuple[Namespace, ...] = (
     PEOPLE,
     Namespace("books", "Boeken", "geen boeken bekend"),
     PREFERENCES,
-    Namespace("notes", "Notities", "geen notities"),
+    NOTES,
     HABITS,
 )
 """The only scanned (and readable) record namespaces, in index order; a domain
@@ -127,10 +129,10 @@ class MemoryStore:
             return RawRecord("unreadable", path, category=exc.category)
 
     def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
-        """Validate the complete request, then publish at most one atomic write.
+        """Validate the complete request, then publish under the writer lock.
 
-        ``context`` is trusted provenance; preferences record none, later
-        domains derive dates and call identity from it.
+        ``context`` is trusted provenance; preferences record none, notes
+        derive dates from its input time and deduplicate on its call ID.
         """
         match command:
             case SetPreference():
@@ -143,6 +145,16 @@ class MemoryStore:
                 if isinstance(fact, MemoryResult):
                     return fact
                 return self._locked(lambda root_fd: write_person_fact(root_fd, fact, context))
+            case AddNote():
+                note = validate_note(command, context)
+                if isinstance(note, MemoryResult):
+                    return note
+                return self._locked(lambda root_fd: add_note(root_fd, note))
+            case RemoveNote():
+                removal = validate_removal(command)
+                if isinstance(removal, MemoryResult):
+                    return removal
+                return self._locked(lambda root_fd: remove_note(root_fd, removal))
 
     def _locked(self, write: Callable[[int], MemoryResult]) -> MemoryResult:
         """Run ``write`` holding the shared writer lock; map storage failures

@@ -1,0 +1,451 @@
+"""Notes (#47): ``addNote``/``removeNote`` with stable numbers and absolute dates.
+
+One pinned note per file, ``notes/_<id> <topic>.md``. Numbers are reserved in
+operational Markdown outside discovery (``.state/notes.md``) before the note is
+created, together with the provider call ID: redelivery of one call never
+creates a second note, and a removed or failed number is never reused (gaps
+are fine). Unreadable state refuses creation rather than guessing a number.
+
+Dates: ISO dates and Dutch ``vandaag``, ``morgen``, ``overmorgen``,
+``over N dagen`` resolve in Europe/Amsterdam from the originating input's
+trusted time (``CallContext.input_at``), never handler time, and are written
+into the note as ISO dates. Bare weekdays and other date wording that this
+grammar does not cover are returned for clarification, never guessed.
+"""
+
+import re
+import unicodedata
+from dataclasses import dataclass
+from datetime import UTC, date, timedelta
+from urllib.parse import quote, unquote
+from zoneinfo import ZoneInfo
+
+from ..provenance import CallContext
+from ._index import Namespace, scan_domain
+from ._markdown import line_marker, owned_fields
+from ._results import JsonScalar, MemoryResult, unavailable
+from ._storage import (
+    PublishUncertainError,
+    StorageError,
+    directory,
+    publish,
+    read_file,
+    revision,
+    withdraw,
+)
+
+DOMAIN = "notes"
+STATE_DIRECTORY = ".state"
+"""Operational Markdown in the memory root: a dot-directory, so never scanned
+or readable as memory, and written under the shared writer lock."""
+STATE_NAME = "notes.md"
+LOCAL_ZONE = ZoneInfo("Europe/Amsterdam")
+MAX_TEXT = 500
+MAX_TOPIC = 60
+MAX_FILENAME_BYTES = 200
+MAX_DAYS = 365
+DATE_CHOICES = ("JJJJ-MM-DD", "vandaag", "morgen", "overmorgen", "over N dagen")
+
+_NOTE_NAME = re.compile(r"_?(?P<id>\d+)(?: (?P<topic>.+))?\.md")
+_CALL = re.compile(r"(?P<call>\S+) = (?P<id>[1-9]\d*)")
+_POSITIVE = re.compile(r"[1-9]\d*")
+
+_NUMBER_WORDS = {
+    "een": 1,
+    "één": 1,
+    "twee": 2,
+    "drie": 3,
+    "vier": 4,
+    "vijf": 5,
+    "zes": 6,
+    "zeven": 7,
+    "acht": 8,
+    "negen": 9,
+    "tien": 10,
+    "elf": 11,
+    "twaalf": 12,
+    "dertien": 13,
+    "veertien": 14,
+}
+_OFFSETS = {"vandaag": 0, "morgen": 1, "overmorgen": 2}
+_RELATIVE = re.compile(
+    r"\b(?:(?P<word>vandaag|overmorgen|morgen)|over\s+(?P<count>\d+|"
+    + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True))
+    + r")\s+dag(?:en)?)\b",
+    re.IGNORECASE,
+)
+_PREPOSITIONS = frozenset({"op", "tot", "vanaf", "voor", "na", "sinds", "uiterlijk", "per"})
+"""A resolved date after one of these words needs no extra ``op``."""
+_MORNING = frozenset({"de", "het", "elke", "iedere", "deze", "die", "een", "welke"})
+"""``de morgen``, ``elke morgen``: ``morgen`` as "morning", not a date."""
+_RECURRING = frozenset({"elke", "iedere"})
+"""``elke maandag`` names a recurring weekday, not one date."""
+_WEEKDAY = re.compile(
+    r"\b(?:maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag)"
+    r"(?:ochtend|middag|avond|nacht)?\b",
+    re.IGNORECASE,
+)
+_MONTHS = "januari|februari|maart|april|mei|juni|juli|augustus|september|oktober|november|december"
+_UNSUPPORTED = re.compile(
+    "|".join(
+        [
+            r"\b(?:eer)?gisteren\b",
+            r"\b(?:straks|binnenkort|zometeen|weekend)\b",
+            r"\bvan(?:ochtend|morgen|middag|avond|nacht)\b",
+            r"\b(?:over)?morgen(?:ochtend|middag|avond|nacht)\b",
+            r"\bover\s+(?:[^\s.,;!?]+\s+){0,2}?(?:dag|dagen|week|weken|maand|maanden|jaar|jaren)\b",
+            r"\b(?:volgende|komende|aanstaande|vorige|afgelopen|deze|dit)\s+(?:week|maand|jaar)\b",
+            r"\b(?:volgend|komend|vorig)\s+jaar\b",
+            rf"\b\d{{1,2}}(?:e|de|ste)?\s+(?:{_MONTHS})\b",
+            r"(?<![\d-])\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?![\d-])",
+        ]
+    ),
+    re.IGNORECASE,
+)
+_ISO_LIKE = re.compile(r"(?<![\d-])\d{4}-\d{1,2}-\d{1,2}(?![\d-])")
+
+STATE_HEADER = """# Notitiebeheer
+
+Automatisch bijgehouden door Jaapje: het volgende notitienummer en welke aanvraag welk \
+nummer kreeg. Niet bewerken; een notitienummer wordt nooit opnieuw gebruikt.
+"""
+
+
+@dataclass(frozen=True)
+class AddNote:
+    """``addNote``: ``text`` as the user asked; ``topic`` an optional short
+    filename topic (default: the first words of the text)."""
+
+    text: str
+    topic: str | None = None
+
+
+@dataclass(frozen=True)
+class RemoveNote:
+    """``removeNote``: the note's stable number."""
+
+    id: int
+
+
+@dataclass(frozen=True)
+class ValidNote:
+    text: str
+    """One escaped line with every supported date resolved to ISO."""
+    topic: str
+    """Filename-safe topic."""
+    created_at: str
+    call_id: str | None
+    """Percent-encoded provider call ID; None when Gemini sent none."""
+
+
+@dataclass(frozen=True)
+class _State:
+    data: bytes | None
+    next_id: int
+    calls: dict[str, int]
+
+
+def note_number(name: str) -> int | None:
+    """The stable number in a note filename, e.g. 42 for ``_42 Tandarts.md``."""
+    match = _NOTE_NAME.fullmatch(name)
+    return int(match["id"]) if match else None
+
+
+def _label(name: str) -> str | None:
+    match = _NOTE_NAME.fullmatch(name)
+    if match is None:
+        return None
+    topic = match["topic"]
+    return f"notitie {int(match['id'])}" + (f": {unquote(topic)}" if topic else "")
+
+
+NAMESPACE = Namespace(DOMAIN, "Notities", "geen notities", label=_label)
+
+
+def _field_text(text: str) -> str:
+    """One line of field data: Unicode line breaks and whitespace runs become
+    single spaces and control characters disappear, so text can never start
+    a new field, marker or heading."""
+    collapsed = " ".join(unicodedata.normalize("NFC", text).split())
+    return "".join(char for char in collapsed if unicodedata.category(char) != "Cc")
+
+
+def _previous_word(text: str, start: int) -> str:
+    match = re.search(r"(\S+)\s+$", text[:start])
+    return match[1].casefold() if match else ""
+
+
+def _clarify(phrase: str, *, weekday: bool) -> MemoryResult:
+    if weekday:
+        message = (
+            f"'{phrase}' is geen datum. Vraag de gebruiker welke datum hij bedoelt en reken "
+            "die niet zelf uit; sla de notitie daarna op met die datum (JJJJ-MM-DD) of met "
+            "vandaag, morgen, overmorgen of over N dagen. Er is niets opgeslagen."
+        )
+    else:
+        message = (
+            f"'{phrase}' kan niet als vaste datum worden vastgelegd. Gebruik een datum "
+            "(JJJJ-MM-DD) of vandaag, morgen, overmorgen of over N dagen; is niet zeker welke "
+            "datum de gebruiker bedoelt, vraag het hem dan. Er is niets opgeslagen."
+        )
+    return MemoryResult(status="ambiguous", message=message, choices=DATE_CHOICES)
+
+
+def resolve_dates(text: str, today: date) -> str | MemoryResult:
+    """Replace the supported relative dates in one escaped line by ISO dates
+    relative to ``today``; anything else that names a date needs clarification."""
+    parts: list[str] = []
+    last = 0
+    for match in _RELATIVE.finditer(text):
+        previous = _previous_word(text, match.start())
+        word = (match["word"] or "").casefold()
+        if word == "morgen" and previous in _MORNING:
+            continue
+        if match["count"] is None:
+            days = _OFFSETS[word]
+        else:
+            count = match["count"].casefold()
+            days = _NUMBER_WORDS[count] if count in _NUMBER_WORDS else int(count)
+            if not 1 <= days <= MAX_DAYS:
+                return _clarify(match[0], weekday=False)
+        iso = (today + timedelta(days=days)).isoformat()
+        prefix = "" if previous in _PREPOSITIONS else ("Op " if match[0][0].isupper() else "op ")
+        parts += [text[last : match.start()], prefix + iso]
+        last = match.end()
+    resolved = "".join([*parts, text[last:]])
+    for match in _WEEKDAY.finditer(resolved):
+        if _previous_word(resolved, match.start()) not in _RECURRING:
+            return _clarify(match[0], weekday=True)
+    if unsupported := _UNSUPPORTED.search(resolved):
+        return _clarify(unsupported[0], weekday=False)
+    for match in _ISO_LIKE.finditer(resolved):
+        try:
+            date.fromisoformat(match[0])
+        except ValueError:
+            return MemoryResult(
+                status="invalid_input",
+                message=f"{match[0]} is geen geldige datum; gebruik JJJJ-MM-DD. "
+                "Er is niets opgeslagen.",
+            )
+    return resolved
+
+
+def _topic(raw: str) -> str:
+    """A readable, filename-safe topic: at most ``MAX_TOPIC`` characters at a
+    word boundary; ``%`` and ``/`` percent-encoded reversibly."""
+    topic = raw.strip(" .,;:!?'\"")
+    if len(topic) > MAX_TOPIC:
+        cut = topic[:MAX_TOPIC]
+        topic = (cut.rsplit(" ", 1)[0] if " " in cut else cut).rstrip(" .,;:!?'\"")
+    encoded = re.sub(r"[%/]", lambda match: quote(match[0], safe=""), topic or "notitie")
+    while len(encoded.encode("utf-8")) > MAX_FILENAME_BYTES:
+        encoded = encoded[:-1].rstrip()
+    return encoded
+
+
+def validate_note(command: AddNote, context: CallContext) -> ValidNote | MemoryResult:
+    """Check and resolve the complete request before any storage access."""
+    text = _field_text(command.text)
+    if not text:
+        return MemoryResult(
+            status="invalid_input", message="De notitie is leeg. Er is niets opgeslagen."
+        )
+    if len(text) > MAX_TEXT:
+        return MemoryResult(
+            status="invalid_input",
+            message=f"De notitie is te lang (meer dan {MAX_TEXT} tekens); vat hem korter samen. "
+            "Er is niets opgeslagen.",
+        )
+    today = context.input_at.astimezone(LOCAL_ZONE).date()
+    resolved = resolve_dates(text, today)
+    if isinstance(resolved, MemoryResult):
+        return resolved
+    topic_text = _field_text(command.topic or "") or " ".join(resolved.split()[:4])
+    topic = resolve_dates(topic_text, today)
+    if isinstance(topic, MemoryResult):
+        return topic
+    created_at = context.input_at.astimezone(UTC).replace(microsecond=0).isoformat()
+    call_id = quote(context.call_id, safe="") if context.call_id else None
+    return ValidNote(resolved, _topic(topic), created_at, call_id)
+
+
+def validate_removal(command: RemoveNote) -> RemoveNote | MemoryResult:
+    if command.id < 1:
+        return MemoryResult(
+            status="invalid_input",
+            message="Een notitienummer is een geheel getal vanaf 1. Er is niets verwijderd.",
+        )
+    return command
+
+
+def _parse_state(data: bytes | None) -> _State | None:
+    """The allocation state; None when it exists but is corrupt."""
+    if data is None:
+        return _State(None, 1, {})
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    fields = owned_fields(text, {"next_id", "call"})
+    next_ids = [field.value for field in fields if field.key == "next_id"]
+    if len(next_ids) != 1 or not _POSITIVE.fullmatch(next_ids[0]):
+        return None
+    calls: dict[str, int] = {}
+    for field in fields:
+        if field.key != "call":
+            continue
+        match = _CALL.fullmatch(field.value)
+        if match is None or match["call"] in calls:
+            return None
+        calls[match["call"]] = int(match["id"])
+    return _State(data, int(next_ids[0]), calls)
+
+
+def _render_state(next_id: int, calls: dict[str, int]) -> bytes:
+    lines = [f"- next_id: {next_id}", *(f"- call: {call} = {n}" for call, n in calls.items())]
+    return (STATE_HEADER + "\n" + "\n".join(lines) + "\n").encode("utf-8")
+
+
+def _numbered(root_fd: int) -> tuple[list[tuple[int, str]], list[int]]:
+    """(number and filename of every note record, numbers of refused
+    note-shaped entries such as symlinks)."""
+    listing = scan_domain(root_fd, NAMESPACE)
+    if not listing.readable:
+        raise StorageError("storage_error")
+    notes = [(n, e.name) for e in listing.entries if (n := note_number(e.name)) is not None]
+    refused = [n for name in listing.refused if (n := note_number(name)) is not None]
+    return notes, refused
+
+
+def _note_text(number: int, request: ValidNote) -> str:
+    return (
+        f"# Notitie {number}\n"
+        f"- id: {number}\n"
+        f"- created_at: {request.created_at}\n"
+        f"- text: {request.text}\n"
+    )
+
+
+def _note_data(number: int, data: bytes) -> dict[str, JsonScalar]:
+    fields = {
+        field.key: field.value
+        for field in owned_fields(data.decode("utf-8", "replace"), {"text", "created_at"})
+    }
+    return {"id": number, **fields}
+
+
+def add_note(root_fd: int, request: ValidNote) -> MemoryResult:
+    """Reserve a number (with the call ID), then create the pinned note; call
+    with the writer lock held."""
+    with (
+        directory(root_fd, STATE_DIRECTORY, create=True) as state_fd,
+        directory(root_fd, DOMAIN, create=True) as notes_fd,
+    ):
+        assert state_fd is not None and notes_fd is not None
+        state = _parse_state(read_file(state_fd, STATE_NAME))
+        if state is None:
+            return MemoryResult(
+                status="conflict",
+                message=f"De notitie-administratie ({STATE_DIRECTORY}/{STATE_NAME}) is "
+                "beschadigd; de beheerder moet die herstellen. Er is niets opgeslagen.",
+            )
+        notes, refused = _numbered(root_fd)
+        if request.call_id is not None and request.call_id in state.calls:
+            return _redelivered(notes_fd, state.calls[request.call_id], notes)
+        used = [n for n, _ in notes] + refused + list(state.calls.values())
+        number = max([state.next_id, *(n + 1 for n in used)])
+        calls = dict(state.calls)
+        if request.call_id is not None:
+            calls[request.call_id] = number
+        try:
+            publish(
+                root_fd,
+                STATE_DIRECTORY,
+                state_fd,
+                STATE_NAME,
+                _render_state(number + 1, calls),
+                expected=state.data,
+            )
+        except PublishUncertainError:
+            return unavailable("storage_error")
+        name = f"_{number} {request.topic}.md"
+        data = _note_text(number, request).encode("utf-8")
+        publish(root_fd, DOMAIN, notes_fd, name, data, expected=None)
+        return MemoryResult(
+            status="ok",
+            message=f"Opgeslagen als notitie {number}: {request.text}",
+            record=f"{DOMAIN}/{name}",
+            revision=revision(data),
+            data={"id": number, "text": request.text, "created_at": request.created_at},
+        )
+
+
+def _redelivered(notes_fd: int, number: int, notes: list[tuple[int, str]]) -> MemoryResult:
+    """The same provider call again: report the earlier outcome, never create."""
+    names = [name for n, name in notes if n == number]
+    data = read_file(notes_fd, names[0]) if len(names) == 1 else None
+    if data is None:
+        return MemoryResult(
+            status="not_found",
+            message=f"Dit verzoek is al eerder verwerkt als notitie {number}, maar die notitie "
+            "bestaat nu niet; er is niets opnieuw opgeslagen.",
+        )
+    record = f"{DOMAIN}/{names[0]}"
+    return MemoryResult(
+        status="ok",
+        message=f"Dit verzoek was al opgeslagen als notitie {number}; er is niets dubbel "
+        "opgeslagen.",
+        record=record,
+        revision=revision(data),
+        data=_note_data(number, data),
+    )
+
+
+def remove_note(root_fd: int, request: RemoveNote) -> MemoryResult:
+    """Delete exactly the note with this number; call with the writer lock held."""
+    number = request.id
+    with directory(root_fd, DOMAIN, create=False) as notes_fd:
+        notes, refused = ([], []) if notes_fd is None else _numbered(root_fd)
+        names = [name for n, name in notes if n == number]
+        if number in refused or len(names) > 1:
+            return MemoryResult(
+                status="conflict",
+                message=f"Notitie {number} staat dubbel of onveilig in het geheugen; de "
+                "beheerder moet dit herstellen. Er is niets verwijderd.",
+            )
+        data = read_file(notes_fd, names[0]) if notes_fd is not None and names else None
+        if notes_fd is None or data is None:
+            current = [f"{DOMAIN}/{name}" for _, name in notes if name not in names]
+            return MemoryResult(
+                status="not_found",
+                message=f"Notitie {number} bestaat niet (meer); er is niets verwijderd."
+                + (f" Huidige notities: {', '.join(current)}." if current else ""),
+                choices=tuple(current),
+            )
+        record = f"{DOMAIN}/{names[0]}"
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        ids = [] if text is None else owned_fields(text, {"id"})
+        if text is None or len(ids) > 1 or (ids and ids[0].value != str(number)):
+            return MemoryResult(
+                status="conflict",
+                message=f"{record} is onleesbaar of heeft een ander nummer in de tekst; de "
+                "beheerder moet dit herstellen. Er is niets verwijderd.",
+                record=record,
+            )
+        if any(line_marker(line) == "authoritative" for line in text.splitlines()):
+            return MemoryResult(
+                status="protected",
+                message=f"De beheerder heeft notitie {number} vastgelegd; alleen de beheerder "
+                "kan die verwijderen. Er is niets verwijderd.",
+                record=record,
+            )
+        withdraw(root_fd, DOMAIN, notes_fd, names[0], expected=data)
+        return MemoryResult(
+            status="ok",
+            message=f"Notitie {number} is verwijderd.",
+            record=record,
+            data={"id": number},
+        )

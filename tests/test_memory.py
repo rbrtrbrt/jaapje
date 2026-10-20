@@ -751,7 +751,7 @@ def test_empty_and_unloaded_domains_render_differently(store: MemoryStore, root:
     assert "Personen: geen personen bekend." in empty
     assert "geen notities" not in unloaded
     assert "geen personen bekend" not in unloaded
-    assert "Notities:\n- notes/12 Tandarts.md (op aanvraag)\n" in unloaded
+    assert "Notities:\n- notes/12 Tandarts.md (op aanvraag): notitie 12: Tandarts\n" in unloaded
     assert "De tandarts belt" not in unloaded
 
 
