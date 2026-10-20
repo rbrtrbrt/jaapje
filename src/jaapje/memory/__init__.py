@@ -10,10 +10,11 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 """
 
 from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
+from ._books import UpdateBookProgress
+from ._newspapers import SUPPORTED_NEWSPAPERS, SetNewspaperProgress
 from ._notes import AddNote, RemoveNote
 from ._people import SetPersonFact
 from ._preferences import PERSONALITY_MODES, PREFERENCE_KEYS, SetPreference
-from ._progress import SUPPORTED_NEWSPAPERS, SetNewspaperProgress, UpdateBookProgress
 from ._results import JsonScalar, MemoryContext, MemoryResult, MemoryStatus
 from ._store import MemoryCommand, MemoryStore
 from ._worker import MemoryWorker

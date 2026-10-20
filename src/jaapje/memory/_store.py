@@ -14,6 +14,8 @@ from pathlib import Path
 
 from ..provenance import CallContext
 from ._admin import AdminDomain, RawRecord, overview, read_raw
+from ._books import NAMESPACE as BOOKS_NAMESPACE
+from ._books import UpdateBookProgress, validate_book_progress, write_book_progress
 from ._context import build_context
 from ._habits import NAMESPACE as HABITS
 from ._index import (
@@ -27,6 +29,12 @@ from ._index import (
     scan,
 )
 from ._layout import create_skeleton
+from ._newspapers import (
+    SetNewspaperProgress,
+    local_date,
+    validate_newspaper_progress,
+    write_newspaper_progress,
+)
 from ._notes import NAMESPACE as NOTES
 from ._notes import AddNote, RemoveNote, add_note, remove_note, validate_note, validate_removal
 from ._notes import state_conflicts as note_state_conflicts
@@ -34,16 +42,6 @@ from ._people import NAMESPACE as PEOPLE
 from ._people import SetPersonFact, validate_person_fact, write_person_fact
 from ._preferences import NAMESPACE as PREFERENCES
 from ._preferences import SetPreference, validate_preference, write_preference
-from ._progress import NAMESPACE as BOOKS
-from ._progress import (
-    SetNewspaperProgress,
-    UpdateBookProgress,
-    local_date,
-    validate_book_progress,
-    validate_newspaper_progress,
-    write_book_progress,
-    write_newspaper_progress,
-)
 from ._results import (
     MemoryContext,
     MemoryResult,
@@ -68,7 +66,7 @@ type MemoryCommand = (
 
 NAMESPACES: tuple[Namespace, ...] = (
     PEOPLE,
-    BOOKS,
+    BOOKS_NAMESPACE,
     PREFERENCES,
     NOTES,
     HABITS,

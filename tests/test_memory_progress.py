@@ -187,6 +187,26 @@ def test_reserved_filename_characters_round_trip_into_the_index(
     assert '(op aanvraag): "100% _Echt_" van #Anoniem' in store.session_context(NOW).prompt
 
 
+@pytest.mark.parametrize(
+    ("name", "title", "author"),
+    [
+        ("100% Liefde_Jan Jansen.md", "100% Liefde", "Jan Jansen"),
+        ("Foo%20Bar_Jan Jansen.md", "Foo%20Bar", "Jan Jansen"),
+        ("Het %5fboek_%2eJan.md", "Het _boek", ".Jan"),
+    ],
+)
+def test_caregiver_named_records_are_updated_in_place_not_duplicated(
+    store: MemoryStore, root: Path, name: str, title: str, author: str
+) -> None:
+    (root / "books" / name).write_text(f"# {title}\n")
+
+    result = book(store, title, author, 2, 30)
+
+    assert (result.status, result.record) == ("ok", f"books/{name}")
+    assert os.listdir(root / "books") == [name]
+    assert "- chapter: 2\n" in (root / "books" / name).read_text()
+
+
 def test_existing_record_keeps_pin_and_prose_and_changes_only_owned_values(
     store: MemoryStore, root: Path
 ) -> None:
@@ -337,6 +357,29 @@ def test_unreadable_progress_is_flagged_rather_than_silently_skipped(
     assert f"De voortgang van books/{HEMEL} is onleesbaar" in summary
     assert "newspapers.md kon niet gelezen worden" in summary
     assert {"progress:books", "unreadable:newspapers.md"} <= context.conflicts
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "- chapter: 3\n- chapter: 4\n",
+        "- chapter: drie\n",
+        "- position_seconds: -5\n",
+        "- position_seconds: 1\n- position_seconds: 2\n",
+    ],
+)
+def test_malformed_chapter_or_position_is_flagged_not_shown_as_unknown(
+    store: MemoryStore, root: Path, fields: str
+) -> None:
+    (root / "books" / HEMEL).write_text(f"# x\n{fields}- last_played_at: {NOW.isoformat()}\n")
+
+    context = store.session_context(NOW)
+
+    assert "Huidig boek: nog geen boek met opgeslagen voortgang." in context.prompt
+    assert f"De voortgang van books/{HEMEL} is onleesbaar" in context.prompt
+    assert "hoofdstuk onbekend" not in context.prompt
+    assert "positie onbekend" not in context.prompt
+    assert "progress:books" in context.conflicts
 
 
 def test_summaries_load_unpinned_progress_without_seeding_book_bodies(

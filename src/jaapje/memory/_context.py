@@ -12,9 +12,11 @@ from collections.abc import Sequence
 from datetime import date, datetime
 
 from ._attributes import attribute_names
+from ._books import BOOKS, BookProgress, BookSnapshot, book_snapshot
 from ._habits import split_topics as habit_split_topics
 from ._index import DomainIndex, IndexEntry, read_body
 from ._layout import ATTRIBUTE_REGISTRY, DEFAULTS_TOPIC
+from ._newspapers import LOCAL_ZONE, NEWSPAPERS, Newspapers, local_date, newspaper_snapshot
 from ._preferences import (
     FALLBACK_NEWSPAPER,
     FALLBACK_PERSONALITY,
@@ -22,17 +24,6 @@ from ._preferences import (
     PreferenceSnapshot,
     preference_snapshot,
     records,
-)
-from ._progress import (
-    BOOKS,
-    LOCAL_ZONE,
-    NEWSPAPERS,
-    BookProgress,
-    BookSnapshot,
-    Newspapers,
-    book_snapshot,
-    local_date,
-    newspaper_snapshot,
 )
 from ._results import MemoryContext
 from ._storage import StorageError, directory
