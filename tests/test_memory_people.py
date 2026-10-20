@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ import pytest
 from google.genai import types
 from test_memory import CONTEXT, NOW, run_live, tree, write
 
-from jaapje.memory import MemoryResult, MemoryStore, SetPersonFact
+from jaapje.memory import MemoryResult, MemoryStore, MemoryWorker, SetPersonFact
 
 WILLEM = "people/_Willem Janssen_Wim_(zoon).md"
 WILLEM_TEXT = (
@@ -123,7 +124,7 @@ def test_only_an_unambiguous_new_full_name_creates_an_unpinned_person(
         "Marieke Bakker_(huisarts).md": "# Marieke Bakker\n- full_name: Marieke Bakker\n"
         "- relationship: huisarts\n- phone: +31201234567\n"
     }
-    assert fact(store, "Anna Janssen", "bijnaam", "Anneke, Anna Janssen").record == (
+    assert fact(store, "Anna Janssen", "bijnaam", "Anneke, Anna Janssen,").record == (
         "people/Anna Janssen_Anneke.md"
     )
 
@@ -183,7 +184,8 @@ def test_registry_refusals_and_recreation(store: MemoryStore, root: Path) -> Non
     before = tree(root)
 
     assert fact(store, "Wim", "liefhebberij", "Tuinieren").status == "protected"
-    assert fact(store, "Wim", "tel. nr", "+31612345678").status == "invalid_input"
+    for unusable in ("tel. nr", "xxx", "XXX hobby", "Xxx-hobby", "1e_adres"):
+        assert fact(store, "Wim", unusable, "Tuinieren").status == "invalid_input", unusable
     assert tree(root) == before
 
     registry.unlink()
@@ -226,6 +228,9 @@ def test_phone_numbers_are_normalized(
         "0031612345678",  # no clear +
         "0662345678",  # 066 is not a mobile range
         "0812345678",  # not geographic/mobile
+        "085 123 4567",
+        "+31 85 123 4567",  # same rule with +31
+        "+31 91 234 5678",
         "+31 6 1234 567",  # impossible Dutch length
         "+31 0612345678",
         "+0612345678",
@@ -320,6 +325,15 @@ def test_administrator_marked_fields_are_protected(store: MemoryStore, root: Pat
     assert "- xxx birthday: 1956-02-28\n- birthday: 1956-02-29\n" in people(root)[Path(WILLEM).name]
 
 
+def test_a_spelling_correction_is_stored_exactly(store: MemoryStore, root: Path) -> None:
+    write(root / WILLEM, WILLEM_TEXT + "- address: hoofdstraat 1\n")
+
+    result = fact(store, "Wim", "adres", "Hoofdstraat 1")
+
+    assert (result.status, result.data["value"]) == ("ok", "Hoofdstraat 1")
+    assert people(root)[Path(WILLEM).name] == WILLEM_TEXT + "- address: Hoofdstraat 1\n"
+
+
 def test_duplicate_owned_fields_are_a_conflict(store: MemoryStore, root: Path) -> None:
     write(root / WILLEM, WILLEM_TEXT + "- phone: +31612345678\n- Phone: +31687654321\n")
     before = tree(root)
@@ -363,6 +377,34 @@ def test_registry_is_written_before_the_person(
         assert (result.status, result.record) == ("partial_failure", "person-attributes.md")
         assert "- beroep: (voorlopig)" in (root / "person-attributes.md").read_text()
         assert people(root) == {Path(WILLEM).name: WILLEM_TEXT}
+
+
+def test_partial_failure_is_reported_as_a_write_failure_in_health(
+    store: MemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(root / WILLEM, WILLEM_TEXT)
+    real_replace = os.replace
+    calls: list[str] = []
+
+    def replace(src: str, dst: str, **kwargs: int) -> None:
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError(errno.EIO, "injected")
+        real_replace(src, dst, **kwargs)
+
+    async def scenario() -> tuple[str, dict[str, object]]:
+        worker = MemoryWorker(store)
+        monkeypatch.setattr(os, "replace", replace)
+        command = SetPersonFact(name="Wim", attribute="beroep", value="timmerman")
+        result = await worker.apply(command, CONTEXT)
+        snapshot = worker.snapshot()
+        await worker.close()
+        return result.status, snapshot
+
+    status, health = asyncio.run(scenario())
+
+    assert status == "partial_failure"
+    assert health["failures"] == {"write": "write_partial"}
 
 
 def test_simulated_live_fact_is_read_back_after_reconnect(

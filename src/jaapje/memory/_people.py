@@ -234,9 +234,9 @@ def field_value(text: str) -> str | None:
 
 
 _PHONE_TEXT = re.compile(r"\+?[0-9 ().\-/]+", re.ASCII)
-_DUTCH_NATIONAL = re.compile(r"0(?:6[1-58]|[1-57][0-9])[0-9]{7}", re.ASCII)
-"""Geographic (01-05, 07) or mobile (061-065, 068) numbers of 10 digits."""
-_DUTCH_SIGNIFICANT = re.compile(r"(?:6[1-58]|[1-57-9][0-9])[0-9]{7}", re.ASCII)
+_DUTCH_SIGNIFICANT = re.compile(r"(?:6[1-58]|[1-57][0-9])[0-9]{7}", re.ASCII)
+"""Geographic (1-5, 7) or mobile (61-65, 68) Dutch numbers after the 0 or +31;
+other ranges (08x, 09x) are not unambiguous personal numbers."""
 
 
 def parse_phone(raw: str) -> str | None:
@@ -253,7 +253,9 @@ def parse_phone(raw: str) -> str | None:
             return None
         return "+" + digits
     digits = re.sub(r"[^0-9]", "", text)
-    return "+31" + digits[1:] if _DUTCH_NATIONAL.fullmatch(digits) else None
+    if digits[:1] == "0" and _DUTCH_SIGNIFICANT.fullmatch(digits[1:]):
+        return "+31" + digits[1:]
+    return None
 
 
 _FULL_DATE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", re.ASCII)
@@ -445,7 +447,7 @@ def _create(
         if identity_key(value) != identity_key(full_name):
             return _invalid("Een nieuwe persoon heeft precies de opgegeven volledige naam.")
     elif attribute == ALIASES:
-        parsed = [clean_field(alias) for alias in value.split(",")]
+        parsed = [clean_field(alias) for alias in value.split(",") if alias.strip()]
         if any(alias is None for alias in parsed):
             return _invalid("Een bijnaam mag geen schuine streep of stuurteken bevatten.")
         unique = {identity_key(a): a for a in parsed if a is not None}
@@ -486,9 +488,9 @@ def _update(dir_fd: int, person: Person, attribute: str, value: str) -> _Write |
         )
     fields = owned_fields(text, {attribute})
     active = [field for field in fields if field.marker != "rejected"]
-    same = identity_key(value)
-    if any(identity_key(field.value) == same for field in active):
+    if any(unicodedata.normalize("NFC", field.value) == value for field in active):
         return unchanged
+    same = identity_key(value)
     if any(field.marker == "rejected" and identity_key(field.value) == same for field in fields):
         return MemoryResult(
             status="protected",

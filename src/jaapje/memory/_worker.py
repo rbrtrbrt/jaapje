@@ -154,6 +154,8 @@ class MemoryWorker:
             self._failed("write", "write_unavailable", "write_failures")
         elif result.status == "outcome_uncertain":
             self._failed("write", "write_uncertain", "uncertain_writes")
+        elif result.status == "partial_failure":
+            self._failed("write", "write_partial", "write_failures")
         elif result.status == "ok":
             with self._condition:
                 self._counters["writes"] += 1

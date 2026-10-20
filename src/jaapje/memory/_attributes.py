@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 
 from ._layout import ATTRIBUTE_REGISTRY, STARTER_ATTRIBUTES
-from ._markdown import iter_lines, line_marker, normalize_name, top_level_keys
+from ._markdown import iter_lines, line_marker, normalize_name
 from ._storage import StorageError, read_file
 
 _BULLET = re.compile(r"(?P<indent>[ \t]*)[-*+][ \t]+(?P<body>.*)")
@@ -28,17 +28,16 @@ def attribute_names(root_fd: int | None) -> list[str] | None:
         return []
     try:
         data = read_file(root_fd, ATTRIBUTE_REGISTRY)
-        return [] if data is None else top_level_keys(data.decode("utf-8"))
+        return [] if data is None else list(parse_registry(data).names)
     except StorageError, UnicodeDecodeError:
         return None
 
 
 @dataclass(frozen=True)
 class Known:
-    """A registered canonical name (``via`` is the alias used, if any)."""
+    """A registered canonical name, matched exactly or through an alias."""
 
     name: str
-    via: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,12 +89,17 @@ class Registry:
             return Known(name)
         targets = self.aliases.get(name, ())
         if len(targets) == 1:
-            return Known(targets[0], via=name)
+            return Known(targets[0])
         if targets:
             return AmbiguousAlias(name, targets)
         if name in self.rejected:
             return Blocked(name)
-        if len(name) > MAX_NAME_LENGTH or not _VALID_NAME.fullmatch(name):
+        # A name read as a ``!!!``/``xxx`` marker (``xxx_hobby``) would hide its own field.
+        if (
+            len(name) > MAX_NAME_LENGTH
+            or not _VALID_NAME.fullmatch(name)
+            or line_marker(f"- {name}: -") is not None
+        ):
             return Invalid()
         return Unknown(name)
 
