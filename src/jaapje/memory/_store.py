@@ -8,6 +8,7 @@ sections in ``_context``.
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from ._index import (
 from ._layout import create_skeleton
 from ._notes import NAMESPACE as NOTES
 from ._notes import AddNote, RemoveNote, add_note, remove_note, validate_note, validate_removal
+from ._notes import state_conflicts as note_state_conflicts
 from ._people import NAMESPACE as PEOPLE
 from ._people import SetPersonFact, validate_person_fact, write_person_fact
 from ._preferences import NAMESPACE as PREFERENCES
@@ -40,6 +42,7 @@ from ._results import (
     record_changed,
     unavailable,
 )
+from ._state import state_path
 from ._storage import (
     PublishUncertainError,
     RecordChangedError,
@@ -63,10 +66,15 @@ module replaces its generic entry with its own ``Namespace``."""
 
 
 class MemoryStore:
-    """Plain-Markdown memory under an explicitly configured root."""
+    """Plain-Markdown memory under an explicitly configured root.
 
-    def __init__(self, root: Path) -> None:
+    ``state_dir`` holds operational Markdown outside discovery (``_state``);
+    default ``<root>/.state``. Raises ``ValueError`` if it is a domain directory.
+    """
+
+    def __init__(self, root: Path, state_dir: Path | None = None) -> None:
         self.root = root
+        self.state_dir = state_path(root, state_dir)
 
     def initialize(self, now: datetime) -> MemoryResult:
         """Create the skeleton (see ``_layout.create_skeleton``).
@@ -80,9 +88,12 @@ class MemoryStore:
 
     def session_context(self, now: datetime) -> MemoryContext:
         """Deterministic memory section for one connection, from a fresh scan;
-        raises ``StorageError`` when storage cannot be read safely."""
+        raises ``StorageError`` when storage cannot be read safely. Conflicts
+        include operational state that blocks writes (e.g. corrupt note state)."""
         with root_directory(self.root, create=False) as root_fd:
-            return build_context(root_fd, scan(root_fd, NAMESPACES), now)
+            context = build_context(root_fd, scan(root_fd, NAMESPACES), now)
+        state = note_state_conflicts(self.state_dir)
+        return replace(context, conflicts=context.conflicts | state) if state else context
 
     def read(self, indexed_path: str) -> MemoryResult:
         """``readMemory``: one current indexed record as usable model context
@@ -149,7 +160,7 @@ class MemoryStore:
                 note = validate_note(command, context)
                 if isinstance(note, MemoryResult):
                     return note
-                return self._locked(lambda root_fd: add_note(root_fd, note))
+                return self._locked(lambda root_fd: add_note(root_fd, self.state_dir, note))
             case RemoveNote():
                 removal = validate_removal(command)
                 if isinstance(removal, MemoryResult):

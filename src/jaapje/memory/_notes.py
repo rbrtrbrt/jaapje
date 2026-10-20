@@ -1,22 +1,25 @@
 """Notes (#47): ``addNote``/``removeNote`` with stable numbers and absolute dates.
 
 One pinned note per file, ``notes/_<id> <topic>.md``. Numbers are reserved in
-operational Markdown outside discovery (``.state/notes.md``) before the note is
-created, together with the provider call ID: redelivery of one call never
-creates a second note, and a removed or failed number is never reused (gaps
-are fine). Unreadable state refuses creation rather than guessing a number.
+operational Markdown outside discovery (``notes.md`` in the configured state
+directory, see ``_state``) before the note is created, together with the
+provider call ID: redelivery of one call never creates a second note, and a
+removed or failed number is never reused (gaps are fine). Unreadable state
+refuses creation rather than guessing a number and is a health conflict.
 
 Dates: ISO dates and Dutch ``vandaag``, ``morgen``, ``overmorgen``,
 ``over N dagen`` resolve in Europe/Amsterdam from the originating input's
 trusted time (``CallContext.input_at``), never handler time, and are written
 into the note as ISO dates. Bare weekdays and other date wording that this
-grammar does not cover are returned for clarification, never guessed.
+grammar does not cover are returned for clarification, never guessed; every
+such result states the input's local date so the model can ask and convert.
 """
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, timedelta
+from pathlib import Path
 from urllib.parse import quote, unquote
 from zoneinfo import ZoneInfo
 
@@ -24,6 +27,7 @@ from ..provenance import CallContext
 from ._index import Namespace, scan_domain
 from ._markdown import line_marker, owned_fields
 from ._results import JsonScalar, MemoryResult, unavailable
+from ._state import open_state
 from ._storage import (
     PublishUncertainError,
     StorageError,
@@ -35,16 +39,16 @@ from ._storage import (
 )
 
 DOMAIN = "notes"
-STATE_DIRECTORY = ".state"
-"""Operational Markdown in the memory root: a dot-directory, so never scanned
-or readable as memory, and written under the shared writer lock."""
 STATE_NAME = "notes.md"
+STATE_CONFLICT = "corrupt_state:notes"
+STATE_UNREADABLE = "unreadable_state:notes"
 LOCAL_ZONE = ZoneInfo("Europe/Amsterdam")
 MAX_TEXT = 500
 MAX_TOPIC = 60
 MAX_FILENAME_BYTES = 200
 MAX_DAYS = 365
 DATE_CHOICES = ("JJJJ-MM-DD", "vandaag", "morgen", "overmorgen", "over N dagen")
+WEEKDAYS = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
 
 _NOTE_NAME = re.compile(r"_?(?P<id>\d+)(?: (?P<topic>.+))?\.md")
 _CALL = re.compile(r"(?P<call>\S+) = (?P<id>[1-9]\d*)")
@@ -76,15 +80,23 @@ _RELATIVE = re.compile(
 )
 _PREPOSITIONS = frozenset({"op", "tot", "vanaf", "voor", "na", "sinds", "uiterlijk", "per"})
 """A resolved date after one of these words needs no extra ``op``."""
-_MORNING = frozenset({"de", "het", "elke", "iedere", "deze", "die", "een", "welke"})
+_MORNING = frozenset({"de", "het", "elke", "iedere", "een", "welke"})
 """``de morgen``, ``elke morgen``: ``morgen`` as "morning", not a date."""
+_EITHER_MORNING = frozenset({"deze", "die"})
+"""``deze morgen``/``die morgen``: this morning or tomorrow; clarify."""
 _RECURRING = frozenset({"elke", "iedere"})
 """``elke maandag`` names a recurring weekday, not one date."""
 _WEEKDAY = re.compile(
-    r"\b(?:maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag)"
-    r"(?:ochtend|middag|avond|nacht)?\b",
-    re.IGNORECASE,
+    rf"\b(?P<day>{'|'.join(WEEKDAYS)})(?:ochtend|middag|avond|nacht)?\b", re.IGNORECASE
 )
+_DATED = re.compile(r"[ \t,]+(?P<iso>\d{4}-\d{2}-\d{2})(?![\d-])")
+"""An ISO date directly after a weekday: ``dinsdag 2026-10-20`` is not bare."""
+_QUANTITY = (
+    r"(?:\d+|een\s+paar|een\s+aantal|een\s+halve?|anderhalve?|enkele|"
+    + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True))
+    + r"|\w+(?:tien|tig))"
+)
+_UNITS = r"(?:dag|dagen|week|weken|maand|maanden|jaar|jaren|uur|uren|minuut|minuten|kwartier)"
 _MONTHS = "januari|februari|maart|april|mei|juni|juli|augustus|september|oktober|november|december"
 _UNSUPPORTED = re.compile(
     "|".join(
@@ -93,7 +105,7 @@ _UNSUPPORTED = re.compile(
             r"\b(?:straks|binnenkort|zometeen|weekend)\b",
             r"\bvan(?:ochtend|morgen|middag|avond|nacht)\b",
             r"\b(?:over)?morgen(?:ochtend|middag|avond|nacht)\b",
-            r"\bover\s+(?:[^\s.,;!?]+\s+){0,2}?(?:dag|dagen|week|weken|maand|maanden|jaar|jaren)\b",
+            rf"\bover\s+{_QUANTITY}\s+{_UNITS}\b",
             r"\b(?:volgende|komende|aanstaande|vorige|afgelopen|deze|dit)\s+(?:week|maand|jaar)\b",
             r"\b(?:volgend|komend|vorig)\s+jaar\b",
             rf"\b\d{{1,2}}(?:e|de|ste)?\s+(?:{_MONTHS})\b",
@@ -175,20 +187,60 @@ def _previous_word(text: str, start: int) -> str:
     return match[1].casefold() if match else ""
 
 
-def _clarify(phrase: str, *, weekday: bool) -> MemoryResult:
-    if weekday:
-        message = (
-            f"'{phrase}' is geen datum. Vraag de gebruiker welke datum hij bedoelt en reken "
-            "die niet zelf uit; sla de notitie daarna op met die datum (JJJJ-MM-DD) of met "
-            "vandaag, morgen, overmorgen of over N dagen. Er is niets opgeslagen."
-        )
-    else:
-        message = (
-            f"'{phrase}' kan niet als vaste datum worden vastgelegd. Gebruik een datum "
-            "(JJJJ-MM-DD) of vandaag, morgen, overmorgen of over N dagen; is niet zeker welke "
-            "datum de gebruiker bedoelt, vraag het hem dan. Er is niets opgeslagen."
-        )
-    return MemoryResult(status="ambiguous", message=message, choices=DATE_CHOICES)
+def _today(today: date) -> str:
+    return f"Vandaag is {WEEKDAYS[today.weekday()]} {today.isoformat()}."
+
+
+def _unsupported(phrase: str, today: date) -> MemoryResult:
+    return MemoryResult(
+        status="ambiguous",
+        message=f"{_today(today)} '{phrase}' kan niet als vaste datum worden vastgelegd. "
+        "Schrijf de bedoelde datum als JJJJ-MM-DD of gebruik vandaag, morgen, overmorgen of "
+        "over N dagen; is niet zeker welke datum de gebruiker bedoelt, vraag het hem dan. "
+        "Er is niets opgeslagen.",
+        choices=DATE_CHOICES,
+    )
+
+
+def _bare_weekday(phrase: str, weekday: int, today: date) -> MemoryResult:
+    """Ask which date: offer the weekday's next occurrence after today."""
+    upcoming = today + timedelta(days=(weekday - today.weekday()) % 7 or 7)
+    return MemoryResult(
+        status="ambiguous",
+        message=f"{_today(today)} '{phrase}' is geen datum. Vraag de gebruiker welke datum hij "
+        f"bedoelt, bijvoorbeeld of hij {WEEKDAYS[weekday]} {upcoming.isoformat()} bedoelt, en sla "
+        "de notitie daarna op met die datum als JJJJ-MM-DD. Er is niets opgeslagen.",
+        choices=(upcoming.isoformat(), *DATE_CHOICES),
+    )
+
+
+def _weekday_mismatch(phrase: str, day: date, today: date) -> MemoryResult:
+    return MemoryResult(
+        status="ambiguous",
+        message=f"{_today(today)} '{phrase}' klopt niet: {day.isoformat()} is een "
+        f"{WEEKDAYS[day.weekday()]}. Vraag de gebruiker welke datum hij bedoelt. Er is niets "
+        "opgeslagen.",
+        choices=DATE_CHOICES,
+    )
+
+
+def _weekday_problem(text: str, today: date) -> MemoryResult | None:
+    """A bare weekday, or one contradicting the ISO date right after it;
+    ``elke maandag`` and ``dinsdag 2026-10-20`` are fine."""
+    for match in _WEEKDAY.finditer(text):
+        if _previous_word(text, match.start()) in _RECURRING:
+            continue
+        weekday = WEEKDAYS.index(match["day"].casefold())
+        dated = _DATED.match(text, match.end())
+        if dated is None:
+            return _bare_weekday(match[0], weekday, today)
+        try:
+            day = date.fromisoformat(dated["iso"])
+        except ValueError:
+            continue  # reported as an invalid date
+        if day.weekday() != weekday:
+            return _weekday_mismatch(f"{match[0]} {dated['iso']}", day, today)
+    return None
 
 
 def resolve_dates(text: str, today: date) -> str | MemoryResult:
@@ -201,30 +253,31 @@ def resolve_dates(text: str, today: date) -> str | MemoryResult:
         word = (match["word"] or "").casefold()
         if word == "morgen" and previous in _MORNING:
             continue
+        if word == "morgen" and previous in _EITHER_MORNING:
+            return _unsupported(f"{previous} {match[0]}", today)
         if match["count"] is None:
             days = _OFFSETS[word]
         else:
             count = match["count"].casefold()
             days = _NUMBER_WORDS[count] if count in _NUMBER_WORDS else int(count)
             if not 1 <= days <= MAX_DAYS:
-                return _clarify(match[0], weekday=False)
+                return _unsupported(match[0], today)
         iso = (today + timedelta(days=days)).isoformat()
         prefix = "" if previous in _PREPOSITIONS else ("Op " if match[0][0].isupper() else "op ")
         parts += [text[last : match.start()], prefix + iso]
         last = match.end()
     resolved = "".join([*parts, text[last:]])
-    for match in _WEEKDAY.finditer(resolved):
-        if _previous_word(resolved, match.start()) not in _RECURRING:
-            return _clarify(match[0], weekday=True)
+    if problem := _weekday_problem(resolved, today):
+        return problem
     if unsupported := _UNSUPPORTED.search(resolved):
-        return _clarify(unsupported[0], weekday=False)
+        return _unsupported(unsupported[0], today)
     for match in _ISO_LIKE.finditer(resolved):
         try:
             date.fromisoformat(match[0])
         except ValueError:
             return MemoryResult(
                 status="invalid_input",
-                message=f"{match[0]} is geen geldige datum; gebruik JJJJ-MM-DD. "
+                message=f"{_today(today)} {match[0]} is geen geldige datum; gebruik JJJJ-MM-DD. "
                 "Er is niets opgeslagen.",
             )
     return resolved
@@ -260,10 +313,19 @@ def validate_note(command: AddNote, context: CallContext) -> ValidNote | MemoryR
     resolved = resolve_dates(text, today)
     if isinstance(resolved, MemoryResult):
         return resolved
-    topic_text = _field_text(command.topic or "") or " ".join(resolved.split()[:4])
-    topic = resolve_dates(topic_text, today)
-    if isinstance(topic, MemoryResult):
-        return topic
+    topic = _field_text(command.topic or "")
+    if topic:
+        checked = resolve_dates(topic, today)
+        if isinstance(checked, MemoryResult):
+            return replace(
+                checked,
+                message=f"Het probleem zit in het onderwerp '{topic}', niet in de tekst van de "
+                f"notitie. {checked.message} Een onderwerp zonder datum is ook goed.",
+            )
+        topic = checked
+    else:
+        # Derived from the already resolved text: no relative dates remain.
+        topic = " ".join(resolved.split()[:4])
     created_at = context.input_at.astimezone(UTC).replace(microsecond=0).isoformat()
     call_id = quote(context.call_id, safe="") if context.call_id else None
     return ValidNote(resolved, _topic(topic), created_at, call_id)
@@ -306,6 +368,17 @@ def _render_state(next_id: int, calls: dict[str, int]) -> bytes:
     return (STATE_HEADER + "\n" + "\n".join(lines) + "\n").encode("utf-8")
 
 
+def state_conflicts(state_dir: Path) -> frozenset[str]:
+    """Health categories (no contents) for allocation state that blocks
+    ``addNote``: corrupt or unreadable. Absent state is healthy."""
+    try:
+        with open_state(state_dir, create=False) as state:
+            data = None if state is None else state.read(STATE_NAME)
+    except StorageError:
+        return frozenset({STATE_UNREADABLE})
+    return frozenset() if _parse_state(data) is not None else frozenset({STATE_CONFLICT})
+
+
 def _numbered(root_fd: int) -> tuple[list[tuple[int, str]], list[int]]:
     """(number and filename of every note record, numbers of refused
     note-shaped entries such as symlinks)."""
@@ -334,20 +407,20 @@ def _note_data(number: int, data: bytes) -> dict[str, JsonScalar]:
     return {"id": number, **fields}
 
 
-def add_note(root_fd: int, request: ValidNote) -> MemoryResult:
+def add_note(root_fd: int, state_dir: Path, request: ValidNote) -> MemoryResult:
     """Reserve a number (with the call ID), then create the pinned note; call
     with the writer lock held."""
     with (
-        directory(root_fd, STATE_DIRECTORY, create=True) as state_fd,
+        open_state(state_dir, create=True) as state_files,
         directory(root_fd, DOMAIN, create=True) as notes_fd,
     ):
-        assert state_fd is not None and notes_fd is not None
-        state = _parse_state(read_file(state_fd, STATE_NAME))
+        assert state_files is not None and notes_fd is not None
+        state = _parse_state(state_files.read(STATE_NAME))
         if state is None:
             return MemoryResult(
                 status="conflict",
-                message=f"De notitie-administratie ({STATE_DIRECTORY}/{STATE_NAME}) is "
-                "beschadigd; de beheerder moet die herstellen. Er is niets opgeslagen.",
+                message="De administratie van de notitienummers is beschadigd; de beheerder "
+                "moet die herstellen. Er is niets opgeslagen.",
             )
         notes, refused = _numbered(root_fd)
         if request.call_id is not None and request.call_id in state.calls:
@@ -358,14 +431,7 @@ def add_note(root_fd: int, request: ValidNote) -> MemoryResult:
         if request.call_id is not None:
             calls[request.call_id] = number
         try:
-            publish(
-                root_fd,
-                STATE_DIRECTORY,
-                state_fd,
-                STATE_NAME,
-                _render_state(number + 1, calls),
-                expected=state.data,
-            )
+            state_files.publish(STATE_NAME, _render_state(number + 1, calls), expected=state.data)
         except PublishUncertainError:
             return unavailable("storage_error")
         name = f"_{number} {request.topic}.md"

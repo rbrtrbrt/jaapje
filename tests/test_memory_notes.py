@@ -115,6 +115,15 @@ def test_add_note_creates_one_pinned_numbered_note_with_absolute_dates(
             "Elke morgen de pillen, ook op elke maandag",
             "Elke morgen de pillen, ook op elke maandag",
         ),
+        # A weekday with its matching ISO date is not bare.
+        (NOW, "De tandarts belt op dinsdag 2026-10-20", "De tandarts belt op dinsdag 2026-10-20"),
+        # "over" meaning "about", not a duration.
+        (
+            NOW,
+            "Wim vertelt graag over zijn jaren in Indië",
+            "Wim vertelt graag over zijn jaren in Indië",
+        ),
+        (NOW, "Praat met Anna over de dag", "Praat met Anna over de dag"),
     ],
 )
 def test_relative_dates_resolve_from_input_time_in_amsterdam(
@@ -154,6 +163,12 @@ def test_request_crossing_midnight_uses_input_time_not_handler_time(store: Memor
         ("Afspraak 03/11/2026", "03/11/2026"),
         ("Kapper morgenochtend", "morgenochtend"),
         ("Kapper over 0 dagen", "over 0 dagen"),
+        ("Kapper over twee weken", "over twee weken"),
+        ("Bel Wim over twee uur", "over twee uur"),
+        ("Bel Wim over een uur", "over een uur"),
+        ("Pillen deze morgen", "deze morgen"),
+        ("Kapper die morgen", "die morgen"),
+        ("Tandarts op dinsdag 2026-10-21", "dinsdag 2026-10-21"),
     ],
 )
 def test_weekdays_and_unsupported_date_wording_require_clarification(
@@ -164,9 +179,50 @@ def test_weekdays_and_unsupported_date_wording_require_clarification(
     result = add(store, text, call_id="c1")
 
     assert result.status == "ambiguous"
+    assert result.message.startswith("Vandaag is maandag 2026-10-19. ")
     assert f"'{phrase}'" in result.message
     assert "Er is niets opgeslagen." in result.message
     assert tree(root) == before
+
+
+@pytest.mark.parametrize(
+    ("input_at", "text", "today", "offered"),
+    [
+        (NOW, "De kapper komt vrijdag", "maandag 2026-10-19", "vrijdag 2026-10-23"),
+        (NOW, "Wim belt maandagavond", "maandag 2026-10-19", "maandag 2026-10-26"),
+        # 00:30 local on Tuesday the 20th, still Monday in UTC.
+        (
+            datetime(2026, 10, 19, 22, 30, tzinfo=UTC),
+            "De kapper komt woensdag",
+            "dinsdag 2026-10-20",
+            "woensdag 2026-10-21",
+        ),
+    ],
+)
+def test_bare_weekday_states_the_input_date_and_offers_the_next_occurrence(
+    store: MemoryStore, input_at: datetime, text: str, today: str, offered: str
+) -> None:
+    result = add(store, text, input_at=input_at)
+
+    assert result.status == "ambiguous"
+    assert result.message.startswith(f"Vandaag is {today}. ")
+    assert offered in result.message
+    assert result.choices[0] == offered.split()[1]
+
+
+def test_dated_topic_rejection_names_the_topic(store: MemoryStore, root: Path) -> None:
+    result = add(store, "De kapper komt op 2026-10-23", topic="Kapper vrijdag")
+
+    assert result.status == "ambiguous"
+    assert result.message.startswith("Het probleem zit in het onderwerp 'Kapper vrijdag'")
+    assert "Vandaag is maandag 2026-10-19." in result.message
+    assert notes(root) == {}
+
+
+def test_derived_topic_never_rejects_an_accepted_text(store: MemoryStore) -> None:
+    result = add(store, "De tandarts belt dinsdag 2026-10-20")
+
+    assert (result.status, result.record) == ("ok", "notes/_1 De tandarts belt dinsdag.md")
 
 
 @pytest.mark.parametrize("text", ["", " \n\t", "Afspraak op 2026-02-30", "x" * 501])
@@ -175,6 +231,12 @@ def test_invalid_notes_store_nothing(store: MemoryStore, root: Path, text: str) 
 
     assert add(store, text).status == "invalid_input"
     assert tree(root) == before
+
+
+def test_invalid_iso_date_states_the_input_date(store: MemoryStore) -> None:
+    result = add(store, "Afspraak op 2026-02-30")
+
+    assert result.message.startswith("Vandaag is maandag 2026-10-19. 2026-02-30 is geen geldige")
 
 
 def test_note_text_is_escaped_into_one_field(store: MemoryStore, root: Path) -> None:
@@ -267,6 +329,7 @@ def test_corrupt_state_refuses_creation_and_never_reuses_numbers(
     store: MemoryStore, root: Path, state: bytes
 ) -> None:
     assert add(store, "Een", call_id="a").status == "ok"
+    assert store.session_context(NOW).conflicts == frozenset()
     (root / ".state" / "notes.md").write_bytes(state)
     before = tree(root)
 
@@ -275,6 +338,41 @@ def test_corrupt_state_refuses_creation_and_never_reuses_numbers(
     assert result.status == "conflict"
     assert "Er is niets opgeslagen." in result.message
     assert tree(root) == before
+    assert store.session_context(NOW).conflicts == {"corrupt_state:notes"}
+
+
+def test_corrupt_state_degrades_health_without_personal_text(
+    store: MemoryStore, root: Path
+) -> None:
+    assert add(store, "Tandarts belt Wim", call_id="a").status == "ok"
+    (root / ".state" / "notes.md").write_text("- next_id: Tandarts belt Wim\n")
+    worker = MemoryWorker(store)
+
+    async def scenario() -> dict[str, object]:
+        try:
+            assert await worker.session_context() is not None
+            return worker.snapshot()
+        finally:
+            await worker.close()
+
+    health = asyncio.run(scenario())
+
+    assert (health["state"], health["conflicts"]) == ("degraded", 1)
+    assert "Tandarts" not in repr(health)
+
+
+def test_state_directory_is_configurable_and_never_a_domain(root: Path, tmp_path: Path) -> None:
+    state = tmp_path / "ops" / "state"
+    store = MemoryStore(root, state)
+    assert store.initialize(NOW).status == "ok"
+
+    assert add(store, "Een", call_id="a").data["id"] == 1
+    assert (state / "notes.md").read_text().endswith("- next_id: 2\n- call: a = 1\n")
+    assert not (root / ".state").exists()
+    assert add(MemoryStore(root, state), "Een", call_id="a").data["id"] == 1  # deduplicated
+
+    with pytest.raises(ValueError, match="memory domain"):
+        MemoryStore(root, root / "notes")
 
 
 def test_allocation_skips_numbers_already_used_by_existing_notes(

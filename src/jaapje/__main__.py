@@ -153,6 +153,13 @@ async def main_async() -> None:
         help="Markdown memory directory (then JAAPJE_MEMORY_ROOT in .env; "
         "default: the application's memory/ directory)",
     )
+    parser.add_argument(
+        "--memory-state-dir",
+        type=Path,
+        default=Path(state) if (state := os.getenv("JAAPJE_MEMORY_STATE_DIR")) else None,
+        help="operational memory state, e.g. note-number allocation (then "
+        "JAAPJE_MEMORY_STATE_DIR in .env; default: <memory root>/.state)",
+    )
     persistence = parser.add_mutually_exclusive_group()
     persistence.add_argument(
         "--transcript-dir",
@@ -201,9 +208,20 @@ async def main_async() -> None:
 
     try:
         transcript_config(args)  # Reject inconsistent flags before touching hardware.
+        memory_store(args)
         await _run(args)
     except ConfigurationError as exc:
         parser.error(str(exc))
+
+
+def memory_store(args: argparse.Namespace) -> MemoryStore:
+    state_dir: Path | None = args.memory_state_dir
+    try:
+        return MemoryStore(
+            args.memory_root.expanduser(), None if state_dir is None else state_dir.expanduser()
+        )
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
 
 
 def transcript_config(args: argparse.Namespace) -> TranscriptConfig | None:
@@ -347,7 +365,7 @@ async def _run(args: argparse.Namespace) -> None:
                 "scripts/xvf3800_watchdog.py --reset."
             )
         logger.info("[Jaapje] XVF3800 opname OK (%s)", alsa_device)
-        memory = MemoryWorker(MemoryStore(args.memory_root.expanduser()))
+        memory = MemoryWorker(memory_store(args))
         initialized = await memory.initialize()
         logger.info("[Jaapje] Geheugen: %s (%s)", args.memory_root, initialized.status)
         persistence = transcript_config(args)

@@ -63,10 +63,10 @@ gesprekken vallen hier niet onder."""
 NOTE_RULES = """## Notities
 
 - Leg een notitie alleen vast met addNote als de gebruiker daar uitdrukkelijk om vraagt, \
-bijvoorbeeld "onthoud dat de tandarts morgen belt". Schrijf een datum zoals de gebruiker hem \
-zei (vandaag, morgen, overmorgen, over N dagen) of als JJJJ-MM-DD, en reken hem niet zelf om: \
-Jaapje maakt er een vaste datum van. Een losse weekdag is geen datum; vraag welke datum bedoeld \
-is.
+bijvoorbeeld "onthoud dat de tandarts morgen belt". Schrijf vandaag, morgen, overmorgen en over \
+N dagen zoals de gebruiker ze zei: Jaapje maakt er een vaste datum van. Schrijf een andere datum \
+als JJJJ-MM-DD, alleen als je zeker weet welke dag de gebruiker bedoelt. Een losse weekdag is \
+geen datum; vraag welke datum bedoeld is. Het resultaat van addNote noemt dan de datum van vandaag.
 - Verwijder een notitie alleen met removeNote en haar nummer als de gebruiker daarom vraagt \
 ("vergeet dat"). Weet je niet zeker welke notitie hij bedoelt, vraag het dan.
 - Vastgezette notities mag je noemen als ze passen bij een gesprek dat de gebruiker zelf begon. \

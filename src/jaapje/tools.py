@@ -235,9 +235,9 @@ def declarations() -> list[types.Tool]:
                             "text": types.Schema(
                                 type=types.Type.STRING,
                                 description=(
-                                    "De notitie in één zin, met een datum zoals de gebruiker "
-                                    "hem zei (vandaag, morgen, overmorgen, over N dagen) of "
-                                    "als JJJJ-MM-DD. Reken een datum niet zelf om."
+                                    "De notitie in één zin. Laat vandaag, morgen, overmorgen "
+                                    "en over N dagen staan zoals de gebruiker ze zei; schrijf "
+                                    "een andere, zekere datum als JJJJ-MM-DD."
                                 ),
                             ),
                             "topic": types.Schema(
