@@ -5,20 +5,19 @@ inline replay-metadata comment (#31 §8–§9)::
 
     - Leest 's ochtends de krant. _(3x, laatst 2026-10-18)_ <!-- habit:id=h17; key=newspaper.morning; dates=2026-10-01,2026-10-11,2026-10-18; state=active -->
 
-``parse_topic`` covers every line of a topic text, so the nightly merge and the
-administrator editor can address lines without re-rendering the document:
+``parse_topic`` returns one ``HabitLine`` per line of a topic text (its
+position is the line's index within that revision), so the nightly merge and
+the administrator editor can address lines without re-rendering the document:
 offsets are ``str`` indices into the decoded topic text, and UTF-8 decoding
-round-trips exactly, so splicing one span preserves every other byte. Within
-one topic revision a line is identified by ``number``; across revisions a
-machine line keeps ``metadata.habit_id`` through rewording. Human-written
-lines degrade instead of failing: a missing suffix reads as count 1/date
-unknown, malformed metadata leaves ordinary prose. Live context (``usable``)
-shows only active, non-rejected lines; the raw file is never changed here.
-Only the nightly job writes habits; no live tool does.
+round-trips exactly, so splicing one span preserves every other byte. Across
+revisions a machine line keeps ``metadata.habit_id`` through rewording.
+Human-written lines degrade instead of failing: no (valid) suffix means count
+1/date unknown, malformed metadata leaves the prose without machine identity.
+Live context (``usable``) shows only live lines; the raw file is never
+changed here. Only the nightly job writes habits; no live tool does.
 """
 
 import re
-import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -29,42 +28,35 @@ from ._layout import HABIT_TOPICS, FixedTopic
 from ._markdown import LinePrefix, Marker, iter_lines, line_prefix
 
 type HabitState = Literal["active", "pending", "superseded"]
-type LineKind = Literal["blank", "heading", "item", "text"]
 
-HABIT_STATES: tuple[HabitState, ...] = ("active", "pending", "superseded")
-
-_COMMENT = re.compile(r"[ \t]*<!--[ \t]*habit:(?P<fields>.*?)-->[ \t]*$")
+_COMMENT_OPEN = re.compile(r"[ \t]*<!--[ \t]*habit:", re.IGNORECASE)
+_COMMENT_CLOSE = "-->"
 _SUFFIX = re.compile(
     r"_\([ \t]*(?P<count>[0-9]+)x,[ \t]*laatst[ \t]+(?P<last>[0-9-]+)[ \t]*\)_[ \t]*$"
 )
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9_.\-]*")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _NAME = re.compile(r"[a-z][a-z0-9_]*")
-_REQUIRED = ("id", "key", "dates", "state")
+_RESERVED = ("id", "key", "dates", "state")
 
 
 @dataclass(frozen=True)
 class Evidence:
-    """How often and when last a habit was observed, as shown to readers."""
+    """A valid readable suffix: how often and when last a habit was seen."""
 
     count: int
-    last: date | None
-
-
-UNKNOWN_EVIDENCE = Evidence(count=1, last=None)
-"""What a habit line without a (valid) readable suffix counts as."""
+    last: date
 
 
 @dataclass(frozen=True)
 class HabitMetadata:
-    """Valid replay metadata: stable identity, pattern key, distinct sorted
-    observation dates and lifecycle state. Further well-formed fields stay
-    in ``extra`` (in file order) for the merge to interpret."""
+    """Valid replay metadata: stable identity, pattern key and distinct sorted
+    observation dates. Further well-formed fields stay in ``extra`` (in file
+    order, names case-folded) for the merge to interpret."""
 
     habit_id: str
     key: str
     dates: tuple[date, ...]
-    state: HabitState
     extra: tuple[tuple[str, str], ...] = ()
 
 
@@ -72,115 +64,85 @@ class HabitMetadata:
 class HabitLine:
     """One line of a habit topic with absolute offsets into the topic text.
 
-    ``start``/``end`` span the line without its terminator; ``marker_at`` is
-    where a marker belongs (after whitespace and structural tokens);
-    ``text_start``/``text_end`` span the prose; ``comment_start`` is where the
-    metadata comment (with its leading whitespace) begins, else ``end``.
+    ``start``/``end`` span the line without its terminator. ``prefix`` gives
+    the marker insertion point (``start + prefix.body``) and the prose start
+    (``start + prefix.text``); the prose ends at ``text_end``, before the
+    suffix. ``comment_start``/``comment_end`` span the habit comment with its
+    leading whitespace (both ``end`` when there is none).
     """
 
-    number: int
     raw: str
     start: int
     end: int
     prefix: LinePrefix
     text_end: int
     comment_start: int
+    comment_end: int
     suffix: Evidence | None
+    """None: count 1, date unknown."""
     metadata: HabitMetadata | None
-    declared_state: str | None
-    """The comment's ``state`` value even when other metadata is malformed."""
+    """None without a comment, or when the comment is malformed or not at
+    the end of the line."""
+    state: HabitState | None
+    """The comment's single recognised ``state``, read even from a malformed
+    comment; None when absent, repeated or unrecognised."""
 
     @property
     def marker(self) -> Marker | None:
         return self.prefix.marker
 
     @property
-    def marker_at(self) -> int:
-        return self.start + self.prefix.body
-
-    @property
-    def text_start(self) -> int:
-        return self.start + self.prefix.text
-
-    @property
-    def text(self) -> str:
-        return self.raw[self.prefix.text : self.text_end - self.start]
-
-    @property
-    def kind(self) -> LineKind:
-        if not self.raw.strip():
-            return "blank"
-        if any(token.startswith("#") for token in self.prefix.tokens):
-            return "heading"
-        if any(token != ">" for token in self.prefix.tokens):
-            return "item"
-        return "text"
-
-    @property
     def has_comment(self) -> bool:
-        return self.comment_start < self.end
-
-    @property
-    def metadata_malformed(self) -> bool:
-        """A habit comment is present but not valid metadata: the prose stays
-        usable, but the line has no machine identity or evidence history."""
-        return self.has_comment and self.metadata is None
-
-    @property
-    def evidence(self) -> Evidence:
-        return self.suffix or UNKNOWN_EVIDENCE
-
-    @property
-    def normalized(self) -> str:
-        """Prose without structure, markers, suffix or metadata; NFC,
-        case-folded, whitespace collapsed. Not synonyms (#31 §8)."""
-        return " ".join(unicodedata.normalize("NFC", self.text).casefold().split())
+        return self.comment_start < self.comment_end
 
     @property
     def live(self) -> bool:
-        """Usable as context: not rejected, and either without a declared
-        state or declared ``active``. A pending, superseded or unrecognisable
-        state never becomes advice, even if other metadata is malformed."""
-        if self.marker == "rejected":
-            return False
-        return self.declared_state is None or self.declared_state == "active"
+        """Usable as context. ``xxx`` never is and ``!!!`` always is (the
+        administrator's word outranks lifecycle state); otherwise a line with
+        a habit comment needs ``state=active``, so a pending, superseded,
+        missing or unreadable state never becomes advice."""
+        if self.marker is not None:
+            return self.marker == "authoritative"
+        return not self.has_comment or self.state == "active"
 
 
 def parse_topic(text: str) -> tuple[HabitLine, ...]:
     """Every line of ``text`` (blank lines and headings included), in order."""
-    return tuple(
-        _parse_line(number, offset, line) for number, (offset, line) in enumerate(iter_lines(text))
-    )
+    return tuple(_parse_line(offset, line) for offset, line in iter_lines(text))
 
 
-def _parse_line(number: int, offset: int, line: str) -> HabitLine:
+def _parse_line(offset: int, line: str) -> HabitLine:
     prefix = line_prefix(line)
-    content_end = len(line)
+    comment_start = comment_end = len(line)
     metadata: HabitMetadata | None = None
-    declared_state: str | None = None
-    comment = _COMMENT.search(line, prefix.text)
-    if comment is not None:
-        content_end = comment.start()
-        fields = _fields(comment["fields"])
-        declared_state = _declared_state(comment["fields"])
-        metadata = _metadata(fields) if fields is not None else None
-    body = line[prefix.text : content_end].rstrip()
+    state: HabitState | None = None
+    if opening := _COMMENT_OPEN.search(line, prefix.text):
+        comment_start = opening.start()
+        close = line.find(_COMMENT_CLOSE, opening.end())
+        fields_end = len(line) if close < 0 else close
+        comment_end = len(line) if close < 0 else close + len(_COMMENT_CLOSE)
+        pairs, well_formed = _fields(line[opening.end() : fields_end])
+        state = _state(pairs)
+        at_end = close >= 0 and not line[comment_end:].strip()
+        if well_formed and at_end and state is not None:
+            metadata = _metadata(pairs)
+    body = line[prefix.text : comment_start].rstrip()
     suffix: Evidence | None = None
     if match := _SUFFIX.search(body):
         suffix = _evidence(match)
         if suffix is not None:
             body = body[: match.start()].rstrip()
     return HabitLine(
-        number=number,
         raw=line,
         start=offset,
         end=offset + len(line),
         prefix=prefix,
         text_end=offset + prefix.text + len(body),
-        comment_start=offset + content_end,
+        comment_start=offset + comment_start,
+        comment_end=offset + comment_end,
         suffix=suffix,
         metadata=metadata,
-        declared_state=declared_state,
+        state=state,
     )
 
 
@@ -199,58 +161,59 @@ def _iso_date(text: str) -> date | None:
         return None
 
 
-def _fields(source: str) -> list[tuple[str, str]] | None:
-    """``name=value`` pairs separated by ``;``; None when any part is not a
-    pair or a name repeats."""
-    fields: list[tuple[str, str]] = []
-    seen: set[str] = set()
+def _fields(source: str) -> tuple[list[tuple[str, str]], bool]:
+    """Lenient ``name=value`` pairs (case-folded names) separated by ``;``,
+    and whether every part was a pair with a valid, unrepeated name."""
+    pairs: list[tuple[str, str]] = []
+    well_formed = True
     for part in source.split(";"):
         if not part.strip():
             continue
         name, separator, value = part.partition("=")
-        name = name.strip()
-        if not separator or not _NAME.fullmatch(name) or name in seen:
+        name = name.strip().casefold()
+        if not separator or not _NAME.fullmatch(name) or name in dict(pairs):
+            well_formed = False
+        if separator:
+            pairs.append((name, value.strip()))
+    return pairs, well_formed
+
+
+def _state(pairs: list[tuple[str, str]]) -> HabitState | None:
+    states = [value for name, value in pairs if name == "state"]
+    if len(states) != 1:
+        return None
+    match states[0]:
+        case "active" | "pending" | "superseded" as state:
+            return state
+        case _:
             return None
-        seen.add(name)
-        fields.append((name, value.strip()))
-    return fields
 
 
-def _declared_state(source: str) -> str | None:
-    """The single ``state`` value, ``""`` when repeated (never ``active``),
-    None when absent."""
-    states = [
-        value.strip()
-        for name, _, value in (part.partition("=") for part in source.split(";"))
-        if name.strip() == "state"
-    ]
-    return states[0] if len(states) == 1 else ("" if states else None)
-
-
-def _metadata(fields: list[tuple[str, str]]) -> HabitMetadata | None:
-    values = dict(fields)
-    if any(name not in values for name in _REQUIRED):
+def _metadata(pairs: list[tuple[str, str]]) -> HabitMetadata | None:
+    values = dict(pairs)
+    if any(name not in values for name in _RESERVED):
         return None
-    habit_id, key, state = values["id"], values["key"], values["state"]
+    habit_id, key = values["id"], values["key"]
     if not _TOKEN.fullmatch(habit_id) or not _TOKEN.fullmatch(key):
-        return None
-    if state not in HABIT_STATES:
         return None
     dates = [_iso_date(item.strip()) for item in values["dates"].split(",")]
     valid = [item for item in dates if item is not None]
     if len(valid) != len(dates) or len(set(valid)) != len(valid):
         return None
-    extra = tuple((name, value) for name, value in fields if name not in _REQUIRED)
-    return HabitMetadata(habit_id, key, tuple(sorted(valid)), state, extra)
+    extra = tuple((name, value) for name, value in pairs if name not in _RESERVED)
+    return HabitMetadata(habit_id, key, tuple(sorted(valid)), extra)
 
 
 def usable(text: str) -> str:
-    """Live lines only, without their replay-metadata comment (#31 §4, §9)."""
-    return "\n".join(
-        line.raw[: line.comment_start - line.start].rstrip() if line.has_comment else line.raw
-        for line in parse_topic(text)
-        if line.live
-    )
+    """Live lines only, without their habit comment (#31 §4, §9)."""
+    return "\n".join(_shown(line) for line in parse_topic(text) if line.live)
+
+
+def _shown(line: HabitLine) -> str:
+    if not line.has_comment:
+        return line.raw
+    before = line.raw[: line.comment_start - line.start]
+    return (before + line.raw[line.comment_end - line.start :]).rstrip()
 
 
 def split_topics(index: Sequence[DomainIndex]) -> list[FixedTopic]:

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from jaapje.memory import MemoryStore, MemoryWorker
-from jaapje.memory._habits import UNKNOWN_EVIDENCE, Evidence, HabitMetadata, parse_topic, usable
+from jaapje.memory._habits import Evidence, HabitLine, HabitMetadata, parse_topic, usable
 from jaapje.tools import create_registry, declarations
 
 NOW = datetime(2026, 10, 19, 8, 30, tzinfo=UTC)
@@ -33,9 +33,13 @@ def store(root: Path) -> MemoryStore:
     return store
 
 
-def line(text: str):
+def line(text: str) -> HabitLine:
     (parsed,) = parse_topic(text)
     return parsed
+
+
+def prose(parsed: HabitLine) -> str:
+    return parsed.raw[parsed.prefix.text : parsed.text_end - parsed.start]
 
 
 STRUCTURES = ["", "  ", "- ", "* ", "+ ", "1. ", "12. ", "# ", "## ", "### ", "> ", "\t- "]
@@ -54,10 +58,10 @@ def test_marker_after_any_whitespace_and_structural_tokens(
     parsed = line(text)
 
     assert parsed.marker == expected
-    assert parsed.text == "Leest Trouw."
-    assert text[parsed.marker_at : parsed.text_start] == f"{marker} "
+    assert prose(parsed) == "Leest Trouw."
+    assert text[parsed.prefix.body : parsed.prefix.text] == f"{marker} "
     # Removing the marker span restores the unmarked line (the admin "restore").
-    restored = text[: parsed.marker_at] + text[parsed.text_start :]
+    restored = text[: parsed.prefix.body] + text[parsed.prefix.text :]
     assert restored == f"{structure}Leest Trouw."
     assert line(restored).marker is None
 
@@ -87,32 +91,22 @@ def test_rejection_wins_over_authority(text: str) -> None:
     assert not parsed.live
 
 
-@pytest.mark.parametrize(
-    ("text", "kind"),
-    [("", "blank"), ("   ", "blank"), ("## Kranten", "heading"), ("> # Kop", "heading")]
-    + [("- Leest.", "item"), ("> 1. Leest.", "item"), ("Leest.", "text"), ("> Leest.", "text")],
-)
-def test_line_kind(text: str, kind: str) -> None:
-    assert line(text).kind == kind
-
-
 def test_evidence_suffix_and_metadata_are_parsed() -> None:
     text = (
-        f"- Leest 's ochtends de krant. _(2x, laatst 2026-10-18)_ {METADATA[:-4]}; events=e1,e9 -->"
+        f"- Leest 's ochtends de krant. _(2x, laatst 2026-10-18)_ {METADATA[:-4]}; Events=e1,e9 -->"
     )
 
     parsed = line(text)
 
-    assert parsed.text == "Leest 's ochtends de krant."
-    assert parsed.evidence == Evidence(2, date(2026, 10, 18))
+    assert prose(parsed) == "Leest 's ochtends de krant."
+    assert parsed.suffix == Evidence(2, date(2026, 10, 18))
     assert parsed.metadata == HabitMetadata(
         habit_id="h17",
         key="newspaper.morning",
         dates=(date(2026, 10, 1), date(2026, 10, 18)),
-        state="active",
         extra=(("events", "e1,e9"),),
     )
-    assert not parsed.metadata_malformed
+    assert parsed.state == "active"
     assert parsed.live
 
 
@@ -132,17 +126,16 @@ def test_missing_or_malformed_suffix_degrades_to_count_one_date_unknown(suffix: 
 
     parsed = line(text)
 
-    assert parsed.evidence == UNKNOWN_EVIDENCE == Evidence(1, None)
-    assert parsed.text == text.removeprefix("- ")
+    assert parsed.suffix is None
+    assert prose(parsed) == text.removeprefix("- ")
+    assert parsed.live
 
 
 @pytest.mark.parametrize(
     "fields",
     [
-        "onzin",
         "key=a; dates=2026-10-01; state=active",
         "id=h1; key=a; state=active",
-        "id=h1; key=a; dates=2026-10-01; state=bezig",
         "id=h1; key=a; dates=2026-02-30; state=active",
         "id=h1; key=a; dates=2026-10-01,2026-10-01; state=active",
         "id=h1; key=a; dates=; state=active",
@@ -157,29 +150,44 @@ def test_malformed_metadata_preserves_prose_and_readable_evidence(fields: str) -
     parsed = line(text)
 
     assert parsed.metadata is None
-    assert parsed.metadata_malformed
-    assert parsed.text == "Belt zondags met Wim."
-    assert parsed.evidence == Evidence(4, date(2026, 10, 12))
+    assert parsed.has_comment
+    assert prose(parsed) == "Belt zondags met Wim."
+    assert parsed.suffix == Evidence(4, date(2026, 10, 12))
+    assert parsed.live
 
 
 @pytest.mark.parametrize(
     ("state", "live"),
     [
-        ("active", True),
-        ("pending", False),
-        ("superseded", False),
-        ("Active", False),
+        ("state=active", True),
+        ("State = active", True),
+        ("state=pending", False),
+        ("STATE=pending", False),
+        ("state=superseded", False),
+        ("state=Active", False),
+        ("state=", False),
+        ("state=pending; state=active", False),
         ("", False),
-        ("pending; state=active", False),
     ],
 )
 def test_only_active_states_are_live_even_with_otherwise_malformed_metadata(
     state: str, live: bool
 ) -> None:
-    valid = line(f"- Tekst <!-- habit:id=h1; key=a; dates=2026-10-01; state={state} -->")
-    broken = line(f"- Tekst <!-- habit:id=h1; key=a; dates=2026-13-01; state={state} -->")
+    valid = line(f"- Tekst <!-- habit:id=h1; key=a; dates=2026-10-01; {state} -->")
+    broken = line(f"- Tekst <!-- habit:id=h1; key=a; dates=2026-13-01; {state} -->")
+    trailing = line(f"- Tekst <!-- habit:id=h1; key=a; dates=2026-10-01; {state} --> klopt dit?")
+    unclosed = line(f"- Tekst <!-- habit:id=h1; key=a; dates=2026-10-01; {state}")
 
-    assert valid.live is broken.live is live
+    assert valid.live is broken.live is trailing.live is unclosed.live is live
+    assert broken.metadata is trailing.metadata is unclosed.metadata is None
+
+
+@pytest.mark.parametrize("state", ["pending", "superseded", "bezig"])
+def test_authority_outranks_state_and_rejection_outranks_both(state: str) -> None:
+    comment = f"<!-- habit:id=h3; key=nap; dates=2026-10-01; state={state} -->"
+
+    assert line(f"- !!! Doet een middagdutje. {comment}").live
+    assert not line(f"- xxx !!! Doet een middagdutje. {comment}").live
 
 
 def test_spans_address_exact_bytes_across_crlf_and_non_ascii() -> None:
@@ -192,36 +200,32 @@ def test_spans_address_exact_bytes_across_crlf_and_non_ascii() -> None:
     lines = parse_topic(text)
 
     assert [text[item.start : item.end] for item in lines] == [item.raw for item in lines]
-    assert [item.number for item in lines] == [0, 1, 2, 3]
+    assert len(lines) == 4
     habit = lines[1]
-    rewritten = text[: habit.text_start] + "Zegt \u201cverder\u201d." + text[habit.text_end :]
+    text_start = habit.start + habit.prefix.text
+    rewritten = text[:text_start] + "Zegt \u201cverder\u201d." + text[habit.text_end :]
     assert rewritten.encode() == text.encode().replace(
         "Zegt \u201cvolgende\u201d i.p.v. knoppen.".encode(), "Zegt \u201cverder\u201d.".encode()
     )
     assert parse_topic(rewritten)[1].metadata == habit.metadata
-    assert text[habit.comment_start : habit.end] == " " + METADATA
+    assert text[habit.comment_start : habit.comment_end] == " " + METADATA
+    assert habit.comment_end == habit.end
 
 
-def test_normalized_text_ignores_structure_markers_evidence_metadata_case_and_spacing() -> None:
-    marked = line("> - !!!  Leest   TROUW bij het ontbijt. _(8x, laatst 2026-07-30)_ " + METADATA)
-    plain = line("* Leest Trouw bij het\u00a0ontbijt.")
-    decomposed = line("- Cafe\u0301 bezoek")
-
-    assert marked.normalized == plain.normalized == "leest trouw bij het ontbijt."
-    assert decomposed.normalized == "caf\u00e9 bezoek"
-
-
-def test_usable_keeps_only_live_lines_without_replay_metadata() -> None:
+def test_usable_keeps_only_live_lines_without_habit_comments() -> None:
     text = (
         "# Kranten\n"
         "\n"
         f"- Leest Trouw. _(8x, laatst 2026-07-30)_ {METADATA}\n"
         "- Leest NRC. <!-- habit:id=h18; key=n; dates=2026-10-01; state=pending -->\n"
         "- Leest AD. <!-- habit:id=h9; key=n; dates=2026-01-01; state=superseded -->\n"
+        "- Leest het NRC-katern. <!-- habit:id=h19; key=n; state=pending --> klopt dit?\n"
         "- xxx Leest De Telegraaf.\n"
         "> - !!! xxx Leest Het Parool.\n"
         "- !!! Nooit de sportbijlage voorlezen.\n"
+        "- !!! Leest de Volkskrant. <!-- habit:id=h20; key=v; dates=2026-10-01; state=pending -->\n"
         "- Leest de puzzel. <!-- habit:kapot -->\n"
+        "- Leest het weerbericht. <!-- habit:id=h21; state=active --> (zegt Wim)\n"
     )
 
     assert usable(text) == (
@@ -229,7 +233,8 @@ def test_usable_keeps_only_live_lines_without_replay_metadata() -> None:
         "\n"
         "- Leest Trouw. _(8x, laatst 2026-07-30)_\n"
         "- !!! Nooit de sportbijlage voorlezen.\n"
-        "- Leest de puzzel.\n"
+        "- !!! Leest de Volkskrant.\n"
+        "- Leest het weerbericht. (zegt Wim)\n"
     )
 
 
