@@ -52,9 +52,8 @@ from ._people import SetPersonFact, validate_person_fact, write_person_fact
 from ._preferences import NAMESPACE as PREFERENCES
 from ._preferences import SetPreference, validate_preference, write_preference
 from ._renames import (
-    RenameInterruptedError,
     RenameJournal,
-    Unresolved,
+    RenamePendingError,
     journal_conflicts,
     recover,
     rename_blocked,
@@ -103,6 +102,7 @@ class MemoryStore:
     def __init__(self, root: Path, state_dir: Path | None = None) -> None:
         self.root = root
         self.state_dir = state_path(root, state_dir)
+        self._renames = RenameJournal(self.state_dir)
 
     def initialize(self, now: datetime) -> MemoryResult:
         """Recover an interrupted rename, then create the skeleton (see
@@ -113,7 +113,7 @@ class MemoryStore:
         is time-independent.
         """
         del now
-        return self._locked(_skeleton_result)
+        return self._locked(_skeleton_result, domain=None)
 
     def session_context(self, now: datetime) -> MemoryContext:
         """Deterministic memory section for one connection, from a fresh scan;
@@ -122,10 +122,7 @@ class MemoryStore:
         pending rename)."""
         with root_directory(self.root, create=False) as root_fd:
             context = build_context(root_fd, scan(root_fd, NAMESPACES), now)
-            renames = (
-                frozenset[str]() if root_fd is None else journal_conflicts(self._journal(root_fd))
-            )
-        state = note_state_conflicts(self.state_dir) | renames
+        state = note_state_conflicts(self.state_dir) | journal_conflicts(self._renames)
         return replace(context, conflicts=context.conflicts | state) if state else context
 
     def read(self, indexed_path: str) -> MemoryResult:
@@ -219,9 +216,7 @@ class MemoryStore:
                 if isinstance(fact, MemoryResult):
                     return fact
                 return self._locked(
-                    lambda root_fd: write_person_fact(
-                        root_fd, self._journal(root_fd), fact, context
-                    ),
+                    lambda root_fd: write_person_fact(root_fd, self._renames, fact, context),
                     domain="people",
                 )
             case AddNote():
@@ -262,27 +257,21 @@ class MemoryStore:
         ``previous_record``."""
         return self._locked(
             lambda root_fd: set_pinned(
-                root_fd, self._journal(root_fd), NAMESPACES, record, pinned, revision
+                root_fd, self._renames, NAMESPACES, record, pinned, revision
             ),
             domain=record.partition("/")[0],
         )
 
-    def _journal(self, root_fd: int) -> RenameJournal:
-        """Where pending renames are recorded (operational state)."""
-        return RenameJournal(root_fd)
-
-    def _locked(
-        self, write: Callable[[int], MemoryResult], *, domain: str | None = None
-    ) -> MemoryResult:
+    def _locked(self, write: Callable[[int], MemoryResult], *, domain: str | None) -> MemoryResult:
         """Run ``write`` holding the shared writer lock after recovering an
-        interrupted rename; an unresolved one blocks writes to its ``domain``
-        (None: startup, which is never blocked). Maps storage failures to
-        truthful results."""
+        interrupted rename; an unresolved one blocks writes to ``domain`` (the
+        record directory or root file written; None only for startup, which
+        just recovers). Maps storage failures to truthful results."""
         try:
             with root_directory(self.root, create=True) as root_fd:
                 assert root_fd is not None
                 with advisory_lock(root_fd):
-                    pending = recover(root_fd, self._journal(root_fd))
+                    pending = recover(root_fd, self._renames)
                     if pending is not None and pending.blocks(domain):
                         return rename_blocked(pending)
                     return write(root_fd)
@@ -292,8 +281,8 @@ class MemoryStore:
             return outcome_uncertain()
         except RecordChangedError:
             return record_changed()
-        except RenameInterruptedError as exc:
-            return rename_blocked(Unresolved(exc.intent))
+        except RenamePendingError as exc:
+            return rename_blocked(exc.unresolved)
 
 
 def _skeleton_result(root_fd: int) -> MemoryResult:

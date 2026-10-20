@@ -294,6 +294,42 @@ def test_a_crash_at_each_rename_step_is_diagnosed_and_recovered_at_startup(
     )
 
 
+def test_a_crash_renaming_a_hand_made_filename_with_odd_spacing_recovers_exactly(
+    store: MemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = " Jan Jansen .md"
+    write(root / "people" / source, "# Jan Jansen\n")
+
+    with monkeypatch.context() as patch:
+        inject(patch, "remove", Crash(), source=source)
+        with pytest.raises(Crash):
+            fact(store, "Jan Jansen", "bijnaam", "Jantje")
+
+    assert "- source: %20Jan Jansen .md\n" in (journal(root) or "")
+    assert MemoryStore(root).initialize(NOW).status == "ok"
+    assert people(root) == {"Jan Jansen_Jantje.md": "# Jan Jansen\n- aliases: Jantje\n"}
+    assert not pending(root)
+
+
+def test_one_live_record_after_an_interrupted_rename_needs_no_repair(
+    store: MemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(root / "people" / OLD, WILLEM_TEXT)
+    with monkeypatch.context() as patch:
+        inject(patch, "clear", Crash())
+        with pytest.raises(Crash):
+            fact(store, "Wim", "bijnaam", "Willy")
+    corrected = AFTER + "- note: daarna met de hand verbeterd\n"
+    (root / "people" / NEW).write_text(corrected)
+
+    restarted = MemoryStore(root)
+
+    assert restarted.initialize(NOW).status == "ok"
+    assert people(root) == {NEW: corrected}
+    assert not pending(root)
+    assert restarted.session_context(NOW).conflicts == frozenset()
+
+
 @pytest.mark.parametrize(
     ("step", "status", "recovered"),
     [
@@ -320,6 +356,7 @@ def test_storage_failures_during_a_rename_are_reported_truthfully_and_recovered(
     assert result.status == status
     if status == "unavailable":
         assert people(root) == {OLD: WILLEM_TEXT}
+        assert not pending(root)
     follow_up = fact(store, "Willem Janssen", "note", "Belt terug")
     assert follow_up.record == f"people/{next(iter(recovered))}"
     assert set(people(root)) == set(recovered)
@@ -353,6 +390,8 @@ def test_an_edit_during_a_rename_leaves_a_pending_intent_that_blocks_only_its_do
         blocked = fact(restarted, name, "phone", "+31687654321")
         assert (blocked.status, blocked.choices) == ("conflict", interrupted.choices)
     assert restarted.set_pinned(f"people/{OLD}", pinned=False).status == "conflict"
+    other_domain = restarted.set_pinned("preferences/_kranten.md", pinned=False)
+    assert (other_domain.status, other_domain.choices) == ("conflict", interrupted.choices)
     assert tree(root) == before
     preference = SetPreference(key="personality", value="kort")
     assert restarted.apply(preference, CONTEXT).status == "ok"
@@ -372,7 +411,7 @@ def test_a_malformed_journal_blocks_writes_but_not_startup(store: MemoryStore, r
     assert restarted.apply(SetPreference(key="personality", value="kort"), CONTEXT).status == (
         "conflict"
     )
-    assert "rename_pending:unreadable" in restarted.session_context(NOW).conflicts
+    assert "corrupt_state:renames" in restarted.session_context(NOW).conflicts
     (root / JOURNAL).unlink()
     assert fact(restarted, "Wim", "phone", "+31687654321").status == "ok"
 
@@ -413,3 +452,23 @@ def test_a_caregiver_edit_between_plan_and_publish_is_a_conflict_without_overwri
     assert result.status == "conflict"
     assert people(root) == {OLD: edited}
     assert not pending(root)
+
+
+def test_the_rename_journal_lives_in_the_configured_state_directory(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    store = MemoryStore(root, state_dir)
+    assert store.initialize(NOW).status == "ok"
+    write(root / "people" / OLD, WILLEM_TEXT)
+
+    with monkeypatch.context() as patch:
+        inject(patch, "remove", Crash())
+        with pytest.raises(Crash):
+            fact(store, "Wim", "bijnaam", "Willy")
+
+    assert f"- source: {OLD}\n" in (state_dir / JOURNAL.name).read_text()
+    assert journal(root) is None
+    assert "rename_pending:people" in store.session_context(NOW).conflicts
+    assert MemoryStore(root, state_dir).initialize(NOW).status == "ok"
+    assert people(root) == {NEW: AFTER}

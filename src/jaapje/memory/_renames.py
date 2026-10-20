@@ -2,27 +2,33 @@
 
 A rename (a person's identity change or an administrator's pin/unpin) never
 overwrites a destination and never leaves two live records or none. Holding
-the writer lock, it first durably records the intent (domain, old and new
-filename, expected revisions) in operational Markdown outside discovery, then
-links the new record into place without replacement, checks the old record
-is still the planned one, removes it, and only then clears the intent.
+the writer lock, and only while no other rename is pending, it first durably
+records the intent (domain, old and new filename, expected revisions) in
+``renames.md`` in the operational-state directory, then links the new record
+into place without replacement, checks the old record is still the planned
+one, removes it, and only then clears the intent.
 
 ``recover`` runs under the lock before every application write and at
-startup, before discovery is relied on. From the files' revisions it undoes a
-rename that never published, finishes one that did, or clears one that
-completed; any other state (an editor changed a file mid-rename) stays
-pending for the administrator and blocks application writes to that domain.
-External renames and pin changes need nothing here: every operation rescans.
+startup, before discovery is relied on. From the files' revisions it finishes
+a rename whose two files are both as planned and clears one that left a single
+live record; neither, or both with one changed (an editor touched a file
+mid-rename), stays pending for the administrator and blocks application
+writes to that domain and every rename. External renames and pin changes need
+nothing here: every operation rescans.
 """
 
 import unicodedata
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote, unquote
 
 from ._index import PIN, Found, Namespace, Refused, Stale, Unreadable, is_record_name, lookup
 from ._layout import DOMAINS
 from ._markdown import owned_fields
 from ._results import MemoryResult, record_changed, unavailable
+from ._state import open_state
 from ._storage import (
     PublishUncertainError,
     RecordChangedError,
@@ -31,15 +37,13 @@ from ._storage import (
     create_exclusive,
     directory,
     name_fits,
-    publish,
     read_file,
     remove,
     revision,
 )
 
-STATE_DIRECTORY = ".state"
-"""Operational state in the memory root, outside discovery."""
 JOURNAL = "renames.md"
+_WHERE = f"{JOURNAL} in de toestandsmap van het geheugen (standaard memory/.state)"
 _FIELDS = ("domain", "source", "destination", "source_revision", "destination_revision")
 _HEADING = "# Hernoeming\n\n"
 CLEARED = (_HEADING + "Er is geen hernoeming bezig.\n").encode()
@@ -51,18 +55,18 @@ _PENDING = (
 
 @dataclass(frozen=True)
 class RenameJournal:
-    """The pending-rename intent file; the only code that locates it."""
+    """``renames.md`` in the operational-state directory (``_state``)."""
 
-    root_fd: int
+    state_dir: Path
 
     def read(self) -> bytes | None:
-        with directory(self.root_fd, STATE_DIRECTORY, create=False) as state_fd:
-            return None if state_fd is None else read_file(state_fd, JOURNAL)
+        with open_state(self.state_dir, create=False) as state:
+            return None if state is None else state.read(JOURNAL)
 
     def publish(self, data: bytes, *, expected: bytes | None) -> None:
-        with directory(self.root_fd, STATE_DIRECTORY, create=True) as state_fd:
-            assert state_fd is not None
-            publish(self.root_fd, STATE_DIRECTORY, state_fd, JOURNAL, data, expected=expected)
+        with open_state(self.state_dir, create=True) as state:
+            assert state is not None
+            state.publish(JOURNAL, data, expected=expected)
 
 
 @dataclass(frozen=True)
@@ -78,7 +82,12 @@ class Intent:
         return f"{self.domain}/{self.source}", f"{self.domain}/{self.destination}"
 
     def render(self) -> bytes:
-        fields = "".join(f"- {key}: {getattr(self, key)}\n" for key in _FIELDS)
+        values = {
+            **vars(self),
+            "source": _encode(self.source),
+            "destination": _encode(self.destination),
+        }
+        fields = "".join(f"- {key}: {values[key]}\n" for key in _FIELDS)
         return (_HEADING + _PENDING + fields).encode()
 
 
@@ -90,22 +99,30 @@ class Unresolved:
     intent: Intent | None
 
     def blocks(self, domain: str | None) -> bool:
-        """Whether writes to ``domain`` must wait (None: a write that renames nothing)."""
+        """Whether writes to ``domain`` must wait; None is startup, which only
+        recovers. ``rename`` refuses while any intent is pending."""
         return domain is not None and (self.intent is None or self.intent.domain == domain)
 
 
-class RenameInterruptedError(Exception):
-    """The source changed after the destination was linked: both exist, the
-    intent stays pending for the administrator."""
+class RenamePendingError(Exception):
+    """A rename stays pending for the administrator: another one is unresolved,
+    or the source changed after the destination was linked (both exist)."""
 
-    def __init__(self, intent: Intent) -> None:
-        super().__init__("rename interrupted")
-        self.intent = intent
+    def __init__(self, unresolved: Unresolved) -> None:
+        super().__init__("rename pending")
+        self.unresolved = unresolved
 
 
-def journal_safe(name: str) -> bool:
-    """Whether ``name`` survives a round trip through a journal field."""
-    return name == name.strip() and not any(unicodedata.category(c) == "Cc" for c in name)
+def _encode(name: str) -> str:
+    """A filename as a journal value that round-trips: ``%``, control
+    characters and leading/trailing whitespace become ``%XX``."""
+    lead, end = len(name) - len(name.lstrip()), len(name.rstrip())
+    return "".join(
+        quote(char, safe="")
+        if char == "%" or unicodedata.category(char) == "Cc" or not lead <= index < end
+        else char
+        for index, char in enumerate(name)
+    )
 
 
 def parse_journal(data: bytes | None) -> Intent | Unresolved | None:
@@ -114,11 +131,16 @@ def parse_journal(data: bytes | None) -> Intent | Unresolved | None:
         return None
     try:
         fields = owned_fields(data.decode("utf-8"), _FIELDS)
+        values = {
+            field.key: unquote(field.value, errors="strict")
+            if field.key in {"source", "destination"}
+            else field.value
+            for field in fields
+        }
     except UnicodeDecodeError:
         return Unresolved(None)
     if not fields:
         return None
-    values = {field.key: field.value for field in fields}
     if (
         len(fields) != len(_FIELDS)
         or len(values) != len(_FIELDS)
@@ -151,8 +173,10 @@ def recover(root_fd: int, journal: RenameJournal) -> Unresolved | None:
 
 
 def _settle(dir_fd: int, intent: Intent) -> bool:
-    """Bring the files to the state before or after the rename; False when
-    they are in neither (someone else changed one)."""
+    """Leave exactly one of the two records: finish a rename whose files are
+    both as planned; with only one present there is nothing to do. False when
+    neither or both exist with one changed (only the administrator can tell
+    which is right)."""
     source = read_file(dir_fd, intent.source)
     destination = read_file(dir_fd, intent.destination)
     planned = source is not None and revision(source) == intent.source_revision
@@ -160,7 +184,7 @@ def _settle(dir_fd: int, intent: Intent) -> bool:
     if planned and published:
         remove(dir_fd, intent.source)
         return True
-    return planned and destination is None or source is None and published
+    return (source is None) != (destination is None)
 
 
 def journal_conflicts(journal: RenameJournal) -> frozenset[str]:
@@ -168,11 +192,11 @@ def journal_conflicts(journal: RenameJournal) -> frozenset[str]:
     try:
         state = parse_journal(journal.read())
     except StorageError:
-        return frozenset({"rename_pending:unreadable"})
+        return frozenset({"unreadable_state:renames"})
     if state is None:
         return frozenset()
     intent = state.intent if isinstance(state, Unresolved) else state
-    return frozenset({f"rename_pending:{intent.domain if intent else 'unreadable'}"})
+    return frozenset({f"rename_pending:{intent.domain}" if intent else "corrupt_state:renames"})
 
 
 def rename(
@@ -186,14 +210,14 @@ def rename(
     absent: tuple[str, ...] = (),
 ) -> None:
     """Replace ``source`` (name, planned bytes) by ``destination`` (name, new
-    bytes); call holding the writer lock after ``recover`` returned None.
+    bytes); call holding the writer lock after ``recover``.
 
     ``absent`` names (e.g. the destination's other pin variant) must not
     exist. Raises ``RecordChangedError`` when nothing changed (stale plan or
-    an existing destination), ``StorageError`` when nothing was published (the
-    next ``recover`` undoes a leftover intent), ``PublishUncertainError`` when
-    the destination exists but the rename did not complete (``recover``
-    finishes it) and ``RenameInterruptedError`` when the source changed
+    an existing destination), ``StorageError`` when nothing was published,
+    ``PublishUncertainError`` when the destination exists but the rename did
+    not complete (``recover`` finishes it) and ``RenamePendingError`` when
+    another rename is unresolved (nothing changed) or the source changed
     after the destination was linked.
     """
     (old, old_data), (new, new_data) = source, destination
@@ -202,17 +226,26 @@ def rename(
         read_file(dir_fd, name) is not None for name in (new, *absent)
     ):
         raise RecordChangedError
+    current = journal.read()
+    match parse_journal(current):
+        case None:
+            pass
+        case Intent() as other:
+            raise RenamePendingError(Unresolved(other))
+        case Unresolved() as other:
+            raise RenamePendingError(other)
     intent = Intent(domain, old, new, revision(old_data), revision(new_data))
     pending = intent.render()
-    journal.publish(pending, expected=journal.read())
+    journal.publish(pending, expected=current)
     try:
         create_exclusive(dir_fd, new, new_data)
-    except RecordChangedError:
-        journal.publish(CLEARED, expected=pending)
+    except RecordChangedError, StorageError:
+        with suppress(StorageError, PublishUncertainError, RecordChangedError):
+            journal.publish(CLEARED, expected=pending)
         raise
     try:
         if read_file(dir_fd, old) != old_data:
-            raise RenameInterruptedError(intent)
+            raise RenamePendingError(Unresolved(intent))
         remove(dir_fd, old)
         journal.publish(CLEARED, expected=pending)
     except (StorageError, RecordChangedError) as exc:
@@ -224,16 +257,16 @@ def rename_blocked(unresolved: Unresolved) -> MemoryResult:
     if intent is None:
         return MemoryResult(
             status="conflict",
-            message=f"Het hernoemingsbestand {STATE_DIRECTORY}/{JOURNAL} is onleesbaar; de "
-            "beheerder moet het herstellen of verwijderen. Er is niets veranderd.",
+            message=f"Het hernoemingsbestand {_WHERE} is onleesbaar; de beheerder moet het "
+            "herstellen of verwijderen. Er is niets veranderd.",
         )
     old, new = intent.records
     return MemoryResult(
         status="conflict",
         message=f"Het hernoemen van {old} naar {new} is niet afgerond (beide bestanden kunnen "
         "bestaan) en kon niet automatisch hersteld worden. De beheerder moet zorgen dat alleen "
-        f"het juiste bestand bestaat en daarna {STATE_DIRECTORY}/{JOURNAL} verwijderen; tot dan "
-        f"wordt er in {intent.domain}/ niets opgeslagen.",
+        f"het juiste bestand bestaat en daarna {_WHERE} verwijderen; tot dan wordt er in "
+        f"{intent.domain} niets opgeslagen en niets hernoemd.",
         choices=(old, new),
     )
 
@@ -283,12 +316,7 @@ def _pin(
             data={"pinned": pinned},
         )
     new = PIN + entry.name if pinned else entry.name.removeprefix(PIN)
-    if (
-        not journal_safe(entry.name)
-        or not is_record_name(new)
-        or new.startswith(PIN) != pinned
-        or not found.namespace.accepts(new)
-    ):
+    if not is_record_name(new) or new.startswith(PIN) != pinned or not found.namespace.accepts(new):
         return MemoryResult(
             status="invalid_input",
             message=f"{entry.record} kan zo niet {state} worden; hernoem het met de hand.",

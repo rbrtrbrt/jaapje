@@ -2,7 +2,7 @@
 
 Deployment configures it (``--memory-state-dir`` / ``JAAPJE_MEMORY_STATE_DIR``;
 default ``<memory root>/.state``). Each consumer owns one file in it (notes:
-``notes.md``). It is never scanned or readable as memory, and application
+``notes.md``; renames: ``renames.md``). It is never scanned or readable as memory, and application
 writers publish here only while holding the memory root's writer lock.
 """
 
