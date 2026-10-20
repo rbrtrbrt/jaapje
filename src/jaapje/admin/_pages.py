@@ -108,6 +108,7 @@ _OUTCOMES = {
     "failed": "mislukt",
     "skipped_insufficient_evidence": "overgeslagen: te weinig gesprekken",
     "skipped_no_eligible_candidates": "overgeslagen: geen bruikbare kandidaten",
+    "busy": "uitgesteld: geheugen was even bezig, volgende poging volgt",
 }
 _ANALYSIS_STATES = {
     "idle": "wacht (dagelijks om 03:00)",
