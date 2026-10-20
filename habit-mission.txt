@@ -58,8 +58,11 @@ slapen" gaat over laat gaan slapen, niet over laat wakker worden. "Doe maar weer
 die van gisteren" ondersteunt alleen een concrete keuze als de gebruikerswoorden
 duidelijk maken wat ermee bedoeld wordt. Bij onduidelijke verwijzingen: weglaten.
 
-Gebruik Engelse, puntsgewijze snake_case pattern_key-sleutels. Een parafrase van
-dezelfde bewering houdt dezelfde sleutel. Verschillende alternatieven krijgen
+Gebruik Engelse, puntsgewijze snake_case pattern_key-sleutels. Gebruik ook Engelse
+woorden voor het onderwerp: bijvoorbeeld books.after_dinner.mulisch, niet
+boeken.na_het_eten.mulisch. Eigennamen blijven onvertaald. De Nederlandse
+destination_topic-naam is niet automatisch de sleutel. Een parafrase van dezelfde
+bewering houdt dezelfde sleutel. Verschillende alternatieven krijgen
 verschillende sleutels, bijvoorbeeld newspaper.after_trouw.nrc tegenover
 newspaper.after_trouw.volkskrant; bewijs voor verschillende keuzes mag niet samen
 één alternatief versterken. Volg het schema van het programma voor alle velden en
