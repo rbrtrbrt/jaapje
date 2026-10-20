@@ -183,6 +183,117 @@ goes to Gemini, which already processes the speech live. The log lives on the SS
 SD-card write endurance, not space. Protect the SSD, account, and backups; there is
 no application encryption.
 
+## Issue #52: habit extraction inspection
+
+`task test-habit-analysis` is an explicit network harness, **not** part of `task check`.
+It warns that selected diagnostic log text **and habit memory** are sent to Gemini.
+It prints validated candidates, individual rejection reasons, and the complete
+dry-run `merge_habits` result. It never initializes memory, takes a writer lock,
+publishes a plan or writes a topic/backup/state file.
+
+```bash
+task test-habit-analysis -- \
+  --log-dir tests/fixtures/habit_analysis/logs \
+  --memory-root tests/fixtures/habit_analysis/memory \
+  --since 2026-10-01 --until 2026-10-20 \
+  --mission /path/to/habit-mission.txt
+```
+
+Supply `GEMINI_API_KEY` via the environment or `.env`. The mission defaults to
+`habit-mission.txt` beside `personality.txt`; missing, unreadable and empty files
+fail before network activity, with no hardcoded mission fallback. `--since` /
+`--until` select whole turns by their opening time (inclusive/exclusive local dates,
+Europe/Amsterdam); `--until` also freezes the merge cutoff. `--current-date` is the
+run date only, never evidence. The configured non-Live `--model` defaults to
+`gemini-3.8-flash`; `--timeout` bounds each call (120 s, no retries, no tools).
+`--max-prompt-chars` defaults to 400,000 including immutable instructions, schema,
+mission, all six topic texts and protected line IDs/revisions. Whole turns are
+packed into chunks; an oversized single turn fails explicitly instead of dropping
+evidence. Configure this character budget below the selected model's input limit.
+All chunk calls/schema parsing must succeed before any candidate set escapes.
+Matching keys pool evidence across chunks only when wording, topic, operation,
+target and assessments agree. Compatible NONE reinforcement and UPDATE refinement
+on the same target remain separate observations: only the NONE evidence can
+increase corroboration. Competing UPDATE wordings or incompatible targets reject
+the key. Assessment disagreements reject the key **before** individual semantic
+filtering, so a rejected protected conflict cannot disappear behind a later
+`unrelated` assessment.
+
+The reusable core is `jaapje.habit_extraction`, outside the storage-only memory
+package. The scheduler calls `read_mission(path)` on **every** run, then
+`reconstruct_log(read_transcripts(directory, since=..., until=...))`, and
+`await extract_habits(client, snapshot, log, mission, current_date, config)`.
+`ExtractionFailed(reason)` is a sanitized whole-run failure; `Extraction` contains
+`observations`, candidate `rejections`, `chunks` and `rejection_counts()`.
+Use those observations with `merge_habits(snapshot, observations, cutoff_date)`,
+always the **same snapshot** shown to Gemini. The caller owns/cleans up both
+`client.aio.aclose()` and `client.close()`; both closes must be attempted even if
+the asynchronous close raises. No retries occur inside extraction.
+`EvidenceLog.completed_user_turns` / `source_dates` support scheduler thresholds;
+the harness intentionally does not enforce nightly volume thresholds.
+`allocate_habit_ids(snapshot, count)` returns fresh `h<N>` identities above both
+the snapshot's known IDs and `snapshot.state.id_high_water`. Publication records
+the independent monotonic mark as `- id_high_water: N` in operational `habits.md`,
+even when deleting a line removes its ID from the current identity mapping.
+Existing state without this field derives its initial mark from known IDs.
+
+ASR deltas are joined by ledger run/session/turn identity in sequence order.
+Citations identify the first user delta (`<run_id>.<sequence>`) and dates derive
+from its source-local timestamp, not the model. Interrupted, unfinished and
+sequence-damaged turns are context only. Assistant text is `generated_not_heard`;
+generated arguments and tool results are never user evidence or proof of playback.
+Tool result **bodies are explicitly omitted** (outcome/name remain); articles
+returned by tools are not user utterances. The #49 reader's aggregate
+`skipped_lines` flags malformed/unknown-version/torn input; sequence holes exclude
+affected turns. `TranscriptLog.sequence_gaps` retains window-relevant breaks
+detected before filtering, and `damaged_turns` counts turns excluded for missing
+opening predecessors. Reconstruction carries these diagnostics into `EvidenceLog`
+alongside retained damaged turns; excluded evidence does not erase loss reports.
+The reader does not distinguish malformed categories. No lost text is guessed.
+It materializes a window before the core streams turns into bounded prompts;
+this reuses #49's safe segment/window semantics.
+
+`tests/fixtures/habit_analysis/` is entirely synthetic Dutch data:
+schema-2 `logs/diagnostic-…jsonl` spans October 11, 14 and 18 with 21 completed
+user turns plus interrupted turns. `memory/habits/` supplies Trouw at breakfast,
+an authoritative no-radio-after-20:00 line, rejected button use, and rejected
+calling Wim after lunch with a known key. The log includes Trouw→NRC transitions,
+Mulisch after dinner, back-15-second requests, assistant-only jazz suggestions,
+generated Volkskrant arguments, interrupted Telegraaf input, a button-use
+paraphrase, a changed-key duplicate of calling Wim, and a possible cross-topic
+contradiction of the authoritative radio line. `response.json` is a recorded-shape
+fake response for hermetic tests, including forbidden evidence and invented
+counts/dates which must never enter memory. No real personal data or key is present.
+Inspect real output for omitted useful habits and incorrectly `unrelated`
+paraphrases/contradictions. Semantic recognition remains best-effort; new keys do
+not make it reliable. Deterministic marked-byte/identity/exact-text protection is
+separate from that limitation.
+
+Live synthetic inspection (2026-10-20, `gemini-3.8-flash`, draft #32 mission):
+21 completed user turns / three dates / one chunk produced **3 validated,
+0 rejected, 0 merge-rejected** candidates: back-15-second requests, Mulisch
+after dinner, and UPDATE of breakfast Trouw to Trouw→NRC. The dry run would
+change `bediening`, `boeken`, `kranten`; `published: false`. The UPDATE preserved
+the old count/date (1x, 2026-10-01), as specified; the ADDs pooled three dates.
+The rejected button paraphrase, changed-key phone duplicate and cross-topic
+evening-radio contradiction did **not** appear in the output, nor did jazz,
+generated Volkskrant arguments or interrupted Telegraaf. This absence is
+encouraging, not proof the model recognized every semantic conflict rather than
+merely omitting it. There was no obvious missing unprotected sample habit.
+Mission tuning should inspect whether preserving the transition's condition
+“after Trouw is finished” is better than the shorter returned “daarna NRC”.
+
+Review-fix verification (2026-10-20): lint and strict typecheck passed; the focused
+extraction/harness/transcript/merge/habit suite passed **224 tests**. A throwaway
+real-filesystem extraction→merge→publication→deletion→floor-publication→restart
+run allocated `h1`, then `h2`, persisted `id_high_water: 2`, and offered `h3` next.
+Its damaged input reported one sequence gap and one excluded turn while retaining
+20 complete user turns. A separate real-Gemini harness run with the current #32
+mission and copied synthetic fixtures failed with `extraction_error:ServerError`.
+This was a provider failure, not a successful semantic evaluation; no retry was
+made, and every temporary input/memory file remained byte-identical.
+
+
 ## Health and recovery
 
 `[Health]` log messages contain structured JSON approximately every 30 seconds and

@@ -12,13 +12,18 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
 from ._admin_edit import AdminCommand, EditRecord, MarkLine, RenamePerson, ResetDomain, ResetRecord
 from ._books import UpdateBookProgress
+from ._habit_merge import MAX_TEXT as MAX_HABIT_TEXT
 from ._habit_merge import (
     HabitObservation,
     HabitPlan,
     HabitSnapshot,
+    HabitTarget,
     ProtectedLine,
     Rejection,
     SourceEvent,
+    allocate_habit_ids,
+    habit_protection_reason,
+    habit_targets,
     merge_habits,
     protected_habit_lines,
 )
@@ -32,6 +37,7 @@ from ._store import MemoryCommand, MemoryStore
 from ._worker import MemoryWorker
 
 __all__ = [
+    "MAX_HABIT_TEXT",
     "PERSONALITY_MODES",
     "PREFERENCE_KEYS",
     "ROOT_FILES",
@@ -50,6 +56,7 @@ __all__ = [
     "HabitPlan",
     "HabitPublication",
     "HabitSnapshot",
+    "HabitTarget",
     "JsonScalar",
     "MemoryCommand",
     "MemoryContext",
@@ -66,6 +73,9 @@ __all__ = [
     "ProtectedLine",
     "Rejection",
     "SourceEvent",
+    "allocate_habit_ids",
+    "habit_protection_reason",
+    "habit_targets",
     "load_observations",
     "merge_habits",
     "protected_habit_lines",

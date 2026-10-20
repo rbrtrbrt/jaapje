@@ -700,6 +700,10 @@ class TranscriptLog:
     events: tuple[TranscriptEvent, ...]
     skipped_lines: int
     """Unparseable, truncated, or unknown-version lines: incompleteness, not absence."""
+    sequence_gaps: int | None = None
+    """Window-relevant ledger breaks before filtering; None for caller-built logs."""
+    damaged_turns: int = 0
+    """Window-relevant turns excluded because their opening predecessor is missing."""
 
 
 def read_transcripts(
@@ -720,9 +724,9 @@ def read_transcripts(
     Session records are filtered by their own timestamps. Segments last
     modified more than a day before ``since`` are not opened. Events are
     grouped per run in ``sequence`` order (never wall-clock order); runs are
-    ordered by their first returned event. Remaining sequence gaps mean
-    persistence was incomplete. Raises ``OSError`` when the directory itself
-    cannot be opened.
+    ordered by their first returned event. ``sequence_gaps`` and ``damaged_turns``
+    retain window-relevant loss diagnostics even when affected turns are excluded.
+    Raises ``OSError`` when the directory itself cannot be opened.
     """
     pattern = _SEGMENTS[profile]
     opened_after = None if since is None else since - _LOOKBACK
@@ -744,21 +748,26 @@ def read_transcripts(
                     runs.setdefault(event.run_id, []).append(event)
     finally:
         os.close(descriptor)
-    windowed = (
+    windowed = [
         _window(sorted(events, key=lambda event: event.sequence), since, until)
         for events in runs.values()
-    )
+    ]
     ordered = sorted(
-        (events for events in windowed if events),
+        (log.events for log in windowed if log.events),
         key=lambda events: (events[0].timestamp, events[0].run_id),
     )
-    return TranscriptLog(tuple(event for events in ordered for event in events), skipped)
+    return TranscriptLog(
+        tuple(event for events in ordered for event in events),
+        skipped,
+        sum(log.sequence_gaps or 0 for log in windowed),
+        sum(log.damaged_turns for log in windowed),
+    )
 
 
 def _window(
     events: list[TranscriptEvent], since: datetime | None, until: datetime | None
-) -> list[TranscriptEvent]:
-    """Keep whole turns starting in the window; ``events`` is one run in sequence order."""
+) -> TranscriptLog:
+    """Filter one sequence-ordered run without erasing window-relevant loss."""
 
     def inside(moment: datetime) -> bool:
         return (since is None or moment >= since) and (until is None or moment < until)
@@ -773,16 +782,32 @@ def _window(
         turn = turn_of(event)
         if turn is not None:
             starts.setdefault(turn, event)
+    selected = {turn for turn, start in starts.items() if inside(start.timestamp)}
     kept = {
         turn
-        for turn, start in starts.items()
-        if inside(start.timestamp) and (start.sequence == 1 or start.sequence - 1 in sequences)
+        for turn in selected
+        if (start := starts[turn]).sequence == 1 or start.sequence - 1 in sequences
     }
-    return [
-        event
-        for event in events
-        if (turn := turn_of(event)) in kept or (turn is None and inside(event.timestamp))
-    ]
+    gaps = 0
+    previous = 0
+    for event in events:
+        # A missing opening predecessor is a break even when no earlier record
+        # survived retention. Selection uses original events, not filtered neighbors.
+        if event.sequence != previous + 1 and (
+            turn_of(event) in selected or inside(event.timestamp)
+        ):
+            gaps += 1
+        previous = event.sequence
+    return TranscriptLog(
+        tuple(
+            event
+            for event in events
+            if (turn := turn_of(event)) in kept or (turn is None and inside(event.timestamp))
+        ),
+        0,
+        gaps,
+        len(selected - kept),
+    )
 
 
 def _read_segment(directory_fd: int, name: str, opened_after: datetime | None) -> bytes | None:

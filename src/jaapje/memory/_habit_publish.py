@@ -31,7 +31,7 @@ from ._habit_merge import (
     TopicFile,
     habit_identities,
 )
-from ._habit_state import STATE_NAME, AnalysisState, parse_state, render_state
+from ._habit_state import STATE_NAME, AnalysisState, id_high_water, parse_state, render_state
 from ._habits import iso_date
 from ._layout import HABIT_TOPICS, FixedTopic
 from ._state import open_state
@@ -222,10 +222,26 @@ def _next_state(plan: HabitPlan, texts: dict[str, str]) -> AnalysisState | None:
     """The state to record once ``texts`` are in place; None if unchanged."""
     habits = habit_identities(texts.values())
     current = plan.snapshot.state
-    if habits == dict(current.habits) and dict(plan.floors) == dict(current.floors):
+    # Capture both the previous identities and those actually published, including
+    # legacy state without an explicit mark, before replacing the current mapping.
+    known = (
+        set(current.habits)
+        | set(habits)
+        | set(habit_identities(file.text for file in plan.snapshot.topics))
+    )
+    high_water = id_high_water(known, current.id_high_water)
+    if (
+        habits == dict(current.habits)
+        and dict(plan.floors) == dict(current.floors)
+        and high_water == current.id_high_water
+    ):
         return None
     return AnalysisState(
-        MappingProxyType(habits), plan.floors, current.scope_floors, current.generation,
+        habits=MappingProxyType(habits),
+        floors=plan.floors,
+        scope_floors=current.scope_floors,
+        generation=current.generation,
+        id_high_water=high_water,
     )
 
 
