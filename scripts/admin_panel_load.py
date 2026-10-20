@@ -34,10 +34,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
+from google import genai
+
 from jaapje import audio as audio_module
 from jaapje.admin import AdminPanel
 from jaapje.admin import _pages as pages
 from jaapje.audio import AudioConfig, AudioHAL
+from jaapje.habit_analysis import HabitAnalysis
 from jaapje.health import RuntimeHealth
 from jaapje.memory import MemoryStore, MemoryWorker
 
@@ -118,7 +121,7 @@ def seed_memory(root: Path, records: int) -> list[str]:
 
 
 async def serve_on_loop(
-    snapshot: Callable[[], Mapping[str, object]], memory: MemoryWorker
+    snapshot: Callable[[], Mapping[str, object]], memory: MemoryWorker, analysis: HabitAnalysis
 ) -> asyncio.Server:
     """The rejected design: parse, read and render on the event loop."""
 
@@ -127,7 +130,7 @@ async def serve_on_loop(
             request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
             path = urlsplit(request.split(b" ", 2)[1].decode()).path
             if path == "/":
-                html = pages.dashboard(snapshot())
+                html = pages.dashboard(snapshot(), analysis.snapshot())
             elif path == "/memory":
                 html = pages.memory_index(await memory.admin_overview() or ())
             else:
@@ -163,6 +166,8 @@ async def run_mode(mode: str, seconds: float, clients: int, records: int) -> dic
         hal.set_output_device(0)
         health = RuntimeHealth()
         memory = MemoryWorker(MemoryStore(root))
+        # Learning disabled: the panel's analysis status without any Gemini client.
+        analysis = HabitAnalysis(memory, None, genai.Client)
 
         def snapshot() -> Mapping[str, object]:
             return {
@@ -205,11 +210,11 @@ async def run_mode(mode: str, seconds: float, clients: int, records: int) -> dic
         server: asyncio.Server | None = None
         port = 0
         if mode == "thread":
-            panel = AdminPanel(health, snapshot, memory, loop=loop)
+            panel = AdminPanel(health, snapshot, memory, analysis=analysis, loop=loop)
             assert panel.start("lo", 0)
             port = panel.port
         elif mode == "loop":
-            server = await serve_on_loop(snapshot, memory)
+            server = await serve_on_loop(snapshot, memory, analysis)
             port = server.sockets[0].getsockname()[1]
         await asyncio.sleep(1.0)  # settle and pass the playback prebuffer
         SimulatedPyAudio.streams[0].lateness_ms.clear()

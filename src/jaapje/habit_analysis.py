@@ -110,6 +110,11 @@ class HabitAnalysis:
     def enabled(self) -> bool:
         return self._persistence is not None and self._persistence.learning
 
+    @property
+    def mission(self) -> Path:
+        """The configured mission file every run reads; the admin editor's only target."""
+        return self._mission
+
     async def initialize(self) -> None:
         saved = await self._memory.read_analysis_state()
         self._ready = True

@@ -137,7 +137,9 @@ there are no same-night retries. Existing memory remains readable with
 `--habit-mission` selects the editable mission. The job sends permitted diagnostic
 text and the habit snapshot to Gemini, validates all output, and publishes through
 the serialized memory worker. Three failed nights leave a durable administrator
-health alert; healthy low-evidence skips do not clear it. See
+health alert; healthy low-evidence skips do not clear it. The admin panel's **Missie**
+page edits the mission and its Dashboard shows the analysis status/alert and can start a
+run ([admin panel](docs/admin-panel.md#mission-and-nightly-analysis-56)). See
 [nightly operations and acceptance limits](docs/issue-34-runtime-operations.md#issue-53-supervised-nightly-habit-analysis).
 
 ## Project structure

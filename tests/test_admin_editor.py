@@ -12,8 +12,10 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import pytest
+from google import genai
 
 from jaapje.admin import AdminPanel, _panel
+from jaapje.habit_analysis import HabitAnalysis
 from jaapje.health import RuntimeHealth
 from jaapje.memory import (
     EditRecord,
@@ -496,7 +498,13 @@ def request(
 async def serving(store: MemoryStore) -> AsyncIterator[tuple[AdminPanel, MemoryWorker]]:
     worker = MemoryWorker(store, clock=lambda: NOW)
     health = RuntimeHealth()
-    panel = AdminPanel(health, health.snapshot, worker, loop=asyncio.get_running_loop())
+    panel = AdminPanel(
+        health,
+        health.snapshot,
+        worker,
+        analysis=HabitAnalysis(worker, None, genai.Client),
+        loop=asyncio.get_running_loop(),
+    )
     assert panel.start("lo", 0)
     try:
         yield panel, worker

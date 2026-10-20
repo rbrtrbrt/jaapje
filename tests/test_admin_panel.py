@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from google import genai
 
 from jaapje.admin import MAX_BODY_BYTES, AdminPanel
+from jaapje.habit_analysis import HabitAnalysis
 from jaapje.health import RuntimeHealth
 from jaapje.memory import MemoryStore, MemoryWorker
 
@@ -70,6 +72,11 @@ def fetch(
         connection.close()
 
 
+def disabled(memory: MemoryWorker) -> HabitAnalysis:
+    """Learning off: the panel's analysis section without any Gemini client."""
+    return HabitAnalysis(memory, None, genai.Client)
+
+
 @contextlib.asynccontextmanager
 async def serving(root: Path) -> AsyncIterator[tuple[AdminPanel, RuntimeHealth, MemoryWorker]]:
     """The panel over a real worker; the snapshot mirrors ``agent.health_snapshot``'s shape."""
@@ -79,7 +86,9 @@ async def serving(root: Path) -> AsyncIterator[tuple[AdminPanel, RuntimeHealth, 
     def snapshot() -> Mapping[str, object]:
         return {**health.snapshot(), "memory": memory.snapshot()}
 
-    panel = AdminPanel(health, snapshot, memory, loop=asyncio.get_running_loop())
+    panel = AdminPanel(
+        health, snapshot, memory, analysis=disabled(memory), loop=asyncio.get_running_loop()
+    )
     assert panel.start("lo", 0)
     try:
         yield panel, health, memory
@@ -224,7 +233,13 @@ def test_startup_failure_degrades_health_without_raising(root: Path) -> None:
             taken.listen()
             for interface, port in (("nonexistent0", 0), ("lo", taken.getsockname()[1])):
                 health = RuntimeHealth()
-                panel = AdminPanel(health, health.snapshot, memory, loop=asyncio.get_running_loop())
+                panel = AdminPanel(
+                    health,
+                    health.snapshot,
+                    memory,
+                    analysis=disabled(memory),
+                    loop=asyncio.get_running_loop(),
+                )
                 assert panel.start(interface, port) is False
                 await panel.close()
                 snapshots.append(health.snapshot())
@@ -288,7 +303,13 @@ def test_shutdown_is_bounded_with_stalled_clients(root: Path) -> None:
     async def scenario() -> tuple[float, object, int]:
         health = RuntimeHealth()
         memory = MemoryWorker(MemoryStore(root))
-        panel = AdminPanel(health, health.snapshot, memory, loop=asyncio.get_running_loop())
+        panel = AdminPanel(
+            health,
+            health.snapshot,
+            memory,
+            analysis=disabled(memory),
+            loop=asyncio.get_running_loop(),
+        )
         assert panel.start("lo", 0)
         stalled = [socket.create_connection(("127.0.0.1", panel.port)) for _ in range(3)]
         for connection in stalled[:2]:

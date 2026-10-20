@@ -352,6 +352,10 @@ independently closed with bounded cleanup. Already-started native writes may
 settle; unsettled publication is reported uncertain, never described as absent,
 and `MemoryWorker` prevents racing writers until it settles.
 
+The admin panel (#56) is that integration: its Dashboard button calls `request_run()` on
+the loop and renders `snapshot()`, and its mission editor writes the runner's configured
+mission path ([admin panel](admin-panel.md#mission-and-nightly-analysis-56)).
+
 **Acceptance limit:** automated fixtures and copied synthetic logs are not real
 user-log validation. No real personal log or memory is read or changed by this
 ticket's smoke. Real-log threshold usefulness, Dutch ASR/semantic quality,

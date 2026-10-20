@@ -472,7 +472,7 @@ async def _run(args: argparse.Namespace) -> None:
         if args.no_admin_panel:
             health.admin_panel("disabled")
         else:
-            panel = AdminPanel(health, agent.health_snapshot, memory, loop=loop)
+            panel = AdminPanel(health, agent.health_snapshot, memory, analysis=analysis, loop=loop)
             panel.start(args.admin_interface, args.admin_port)
         health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
         await _run_monitored_session(agent, preflight.convergence, analysis_task)

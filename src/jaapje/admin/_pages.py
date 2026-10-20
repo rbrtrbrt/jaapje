@@ -1,15 +1,20 @@
 """Server-rendered HTML for the panel: no scripts, no external assets.
 
-Every dynamic value is escaped. The Dashboard shows only the health snapshot
-(categories, states and counts by construction, never secrets or memory
-content); the Memory pages show file names and raw record text.
+Every dynamic value is escaped. The Dashboard shows only the health and
+analysis snapshots (categories, states, counts, times and fixed topic names by
+construction, never secrets or memory content); the Memory pages show file
+names and raw record text; the Mission page shows the editable mission and the
+code-owned extraction instructions read-only.
 """
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from html import escape
 from typing import cast
 from urllib.parse import quote
 
+from ..habit_analysis import StartResult
+from ..habit_extraction import INSTRUCTIONS, LOCAL_ZONE
 from ..memory import AdminDomain, MemoryResult, RawRecord
 
 DASHBOARD_REFRESH_SECONDS = 10
@@ -30,7 +35,7 @@ def page(title: str, body: str, *, refresh: int | None = None) -> str:
         '<!doctype html><html lang="nl"><head><meta charset="utf-8">'
         f"<title>Jaapje beheer: {escape(title)}</title>{meta}<style>{_STYLE}</style></head>"
         '<body><nav><a href="/">Dashboard</a><a href="/memory">Geheugen</a>'
-        '<a href="/preferences">Voorkeuren</a></nav>'
+        '<a href="/preferences">Voorkeuren</a><a href="/mission">Missie</a></nav>'
         f"<h1>{escape(title)}</h1>{body}</body></html>"
     )
 
@@ -72,7 +77,7 @@ def _value(value: object) -> str:
     return escape(str(value))
 
 
-def dashboard(snapshot: Mapping[str, object]) -> str:
+def dashboard(snapshot: Mapping[str, object], analysis: Mapping[str, object]) -> str:
     memory = snapshot.get("memory")
     memory_state = (
         cast(Mapping[str, object], memory).get("state")
@@ -90,8 +95,165 @@ def dashboard(snapshot: Mapping[str, object]) -> str:
     )
     return page(
         "Dashboard",
-        f"{summary}<h2>Volledige gezondheidsmomentopname</h2>{_value(snapshot)}",
+        f"{_alert(analysis)}{summary}<h2>Nachtelijke analyse</h2>{analysis_status(analysis)}"
+        f"<h2>Volledige gezondheidsmomentopname</h2>{_value(snapshot)}",
         refresh=DASHBOARD_REFRESH_SECONDS,
+    )
+
+
+_OUTCOMES = {
+    "never": "nog nooit gedraaid",
+    "running": "bezig",
+    "success": "geslaagd",
+    "failed": "mislukt",
+    "skipped_insufficient_evidence": "overgeslagen: te weinig gesprekken",
+    "skipped_no_eligible_candidates": "overgeslagen: geen bruikbare kandidaten",
+}
+_ANALYSIS_STATES = {
+    "idle": "wacht (dagelijks om 03:00)",
+    "running": "bezig",
+    "disabled": "uit: leren staat niet aan",
+    "stopped": "gestopt",
+    "unavailable": "onbeschikbaar: status niet leesbaar of schrijfbaar",
+}
+_RUN_RESULTS: dict[StartResult, str] = {
+    "started": "Analyse gestart. Het Dashboard toont de uitkomst en ververst zichzelf.",
+    "busy": "Er loopt al een analyse; er is geen tweede gestart. Wacht op de uitkomst.",
+    "already_attempted": "Vandaag is al een analyse geprobeerd. Er is één poging per "
+    "kalenderdag (nachtelijk of handmatig) en geen herhaling; er is niets gestart.",
+    "disabled": "Leren staat uit (geen diagnostisch logprofiel of opt-out); er is niets gestart.",
+    "stopped": "Jaapje stopt; er is niets gestart.",
+    "unavailable": "De analysestatus is niet beschikbaar; er is niets gestart. Zie de reden.",
+}
+
+
+def _when(value: object) -> str:
+    if not isinstance(value, str):
+        return "—"
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return escape(value)
+    if moment.tzinfo is None:
+        return escape(value)
+    return escape(moment.astimezone(LOCAL_ZONE).strftime("%Y-%m-%d %H:%M"))
+
+
+def _labelled(labels: Mapping[str, str], value: object) -> str:
+    code = escape(str(value))
+    label = labels.get(str(value))
+    return f"{escape(label)} <code>{code}</code>" if label else f"<code>{code}</code>"
+
+
+def _alert(analysis: Mapping[str, object]) -> str:
+    if not analysis.get("alert"):
+        return ""
+    return (
+        f'<p role="alert" class="bad">Let op: de nachtelijke analyse is '
+        f"{_value(analysis.get('failure_streak'))} keer achter elkaar mislukt (laatste reden "
+        f"<code>{_value(analysis.get('failure_reason'))}</code>, laatste poging "
+        f"{_when(analysis.get('attempt_at'))}, laatste succes "
+        f"{_when(analysis.get('success_at'))}). Dit blijft staan tot een geslaagde analyse; "
+        "Jaapje meldt het nooit aan de gebruiker.</p>"
+    )
+
+
+def analysis_status(analysis: Mapping[str, object], *, run_form: bool = True) -> str:
+    raw_rejections = analysis.get("rejections")
+    rejections = (
+        "<table>"
+        + "".join(
+            f"<tr><th>{_value(pair[0])}</th><td>{_value(pair[1])}</td></tr>"
+            for pair in cast(Sequence[Sequence[object]], raw_rejections)
+        )
+        + "</table>"
+        if isinstance(raw_rejections, list | tuple) and raw_rejections
+        else "—"
+    )
+    rows = (
+        ("Toestand", _labelled(_ANALYSIS_STATES, analysis.get("state"))),
+        ("Laatste poging", _when(analysis.get("attempt_at"))),
+        ("Laatste succes", _when(analysis.get("success_at"))),
+        ("Uitkomst", _labelled(_OUTCOMES, analysis.get("outcome"))),
+        ("Reden (laatste mislukking)", _value(analysis.get("failure_reason"))),
+        ("Mislukkingen op rij", _value(analysis.get("failure_streak"))),
+        ("Afwijzingen per reden", rejections),
+        ("Gepubliceerde onderwerpen", _value(analysis.get("published"))),
+        ("Mislukte onderwerpen", _value(analysis.get("failed"))),
+        ("Onzekere onderwerpen", _value(analysis.get("uncertain"))),
+        (
+            "Bronvenster",
+            f"{_when(analysis.get('window_start'))} tot {_when(analysis.get('attempt_cutoff'))}",
+        ),
+    )
+    table = "<table>" + "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows) + "</table>"
+    if not run_form:
+        return table
+    return (
+        table + '<form method="post" action="/analysis/run">'
+        '<button name="action" value="run">Analyse nu starten</button></form>'
+        "<p>Er is één poging per kalenderdag, ook handmatig: een handmatige run telt als "
+        "de poging van die dag, en een mislukte telt mee voor de melding. De run loopt op "
+        'de achtergrond. Stuur de analyse bij via de <a href="/mission">missie</a>.</p>'
+    )
+
+
+def analysis_run(result: StartResult, analysis: Mapping[str, object]) -> str:
+    return page(
+        "Analyse starten",
+        f'<p role="status" class="{"ok" if result == "started" else "bad"}">'
+        f"{escape(_RUN_RESULTS[result])}</p>{_alert(analysis)}"
+        f"{analysis_status(analysis, run_form=False)}"
+        '<p><a href="/">Naar het Dashboard</a></p>',
+    )
+
+
+def _notice(result: MemoryResult | None) -> str:
+    if result is None:
+        return ""
+    return (
+        f'<p role="status" class="{"ok" if result.status == "ok" else "bad"}">'
+        f"{escape(result.message)}</p>"
+    )
+
+
+def _unsaved(result: MemoryResult | None, submitted: str | None) -> str:
+    if submitted is None or result is None or result.status == "ok":
+        return ""
+    return (
+        "<h2>Niet opgeslagen voorstel</h2><p>Kopieer zo nodig je wijzigingen. "
+        "Hieronder staat opnieuw de actuele versie; er is niets stil overschreven.</p>"
+        f"<pre>{escape(submitted)}</pre>"
+    )
+
+
+def mission(
+    raw: RawRecord, *, result: MemoryResult | None = None, submitted: str | None = None
+) -> str:
+    missing = (
+        '<p class="bad">Het missiebestand ontbreekt: elke analyse mislukt '
+        "(<code>missing_mission</code>) tot hier een missie is opgeslagen.</p>"
+        if raw.status == "missing"
+        else ""
+    )
+    editor = (
+        '<form method="post" action="/mission">'
+        f"{_hidden('revision', raw.revision or '')}"
+        '<label for="text">Missie (platte tekst)</label>'
+        f'<textarea id="text" name="text" rows="30">\n{escape(raw.text)}</textarea>'
+        "<button>Missie opslaan</button></form>"
+    )
+    return page(
+        f"Missie ({raw.path})",
+        f"{_notice(result)}{missing}"
+        "<p>De missie stuurt alleen <em>wat</em> de nachtelijke analyse zoekt. Elke analyse "
+        "leest dit bestand opnieuw. De vaste extractie-instructies, het uitvoerschema, de zes "
+        "onderwerpen, de drempels en alle bevoegdheden staan in de code: ze zijn hier niet "
+        "bewerkbaar en de missie kan ze niet uitbreiden of versoepelen.</p>"
+        f"<p>Actuele revisie <code>{escape(raw.revision or '')}</code></p>"
+        f"{_unsaved(result, submitted)}{editor}"
+        "<details><summary>Vaste extractie-instructies (alleen lezen)</summary>"
+        f"<pre>{escape(INSTRUCTIONS)}</pre></details>",
     )
 
 
@@ -166,19 +328,6 @@ def record(
     raw: RawRecord, *, result: MemoryResult | None = None, submitted: str | None = None
 ) -> str:
     revision = raw.revision or ""
-    notice = (
-        f'<p role="status" class="{"ok" if result.status == "ok" else "bad"}">'
-        f"{escape(result.message)}</p>"
-        if result
-        else ""
-    )
-    unsaved = (
-        "<h2>Niet opgeslagen voorstel</h2><p>Kopieer zo nodig je wijzigingen. "
-        "Hieronder staat opnieuw de actuele versie; er is niets stil overschreven.</p>"
-        f"<pre>{escape(submitted)}</pre>"
-        if submitted is not None and result is not None and result.status != "ok"
-        else ""
-    )
     editor = _form(
         raw.path,
         revision,
@@ -233,12 +382,12 @@ def record(
     )
     return page(
         raw.path,
-        f"{notice}<p>Actuele revisie <code>{escape(revision)}</code></p>"
+        f"{_notice(result)}<p>Actuele revisie <code>{escape(revision)}</code></p>"
         "<p>Gewijzigde en nieuwe niet-lege regels krijgen <code>!!!</code>. "
         "Afwijzen/herstellen verandert alleen de marker. Duplicaten van persoonsattributen "
         "kun je hier met de hand samenvoegen. Wijzigingen gelden bij de volgende lezing/"
         "verbinding, niet met terugwerkende kracht in een lopend gesprek.</p>"
-        f"{unsaved}{editor}{pin}{rename}"
+        f"{_unsaved(result, submitted)}{editor}{pin}{rename}"
         "<h2>Ongefilterde regels</h2><table><tr><th>Regel</th><th>Markdown</th>"
         f"<th>Markering</th></tr>{lines}</table><h2>Reset</h2>{reset}",
     )
@@ -265,6 +414,7 @@ def mutation_result(
     *,
     submitted: str | None = None,
     refresh_failed: bool = False,
+    current: tuple[str, str] = ("/memory", "Actueel overzicht"),
 ) -> str:
     match result.status:
         case "ok":
@@ -296,4 +446,4 @@ def mutation_result(
         body += f"<h2>{proposal}</h2><pre>{escape(submitted)}</pre>"
     if result.record and "/" in result.record:
         body += f'<p><a href="{escape(record_href(result.record))}">Herlaad bestand</a></p>'
-    return page(title, body + '<p><a href="/memory">Actueel overzicht</a></p>')
+    return page(title, body + f'<p><a href="{current[0]}">{escape(current[1])}</a></p>')

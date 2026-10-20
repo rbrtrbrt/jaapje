@@ -14,9 +14,11 @@ import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from ..provenance import CallContext
+from . import _mission
 from ._admin import AdminDomain, RawRecord
 from ._admin_edit import AdminCommand
 from ._analysis_state import AnalysisStatus
@@ -245,6 +247,22 @@ class MemoryWorker:
         except Exception as exc:
             logger.warning("[Geheugen] Beheerlezen mislukt (%s)", type(exc).__name__)
             return RawRecord("unreadable", path, category="lookup_unavailable")
+
+    async def read_mission(self, path: Path) -> RawRecord:
+        """The configured habit mission's text and byte revision (``_mission``).
+        ``path`` is startup configuration, never request data."""
+        try:
+            return await self._submit(lambda _store: _mission.read(path), mutation=False)
+        except _RejectedError as exc:
+            return RawRecord("unreadable", path.name, category=exc.category)
+        except Exception as exc:
+            logger.warning("[Geheugen] Missie lezen mislukt (%s)", type(exc).__name__)
+            return RawRecord("unreadable", path.name, category="mission_unavailable")
+
+    async def save_mission(self, path: Path, revision: str, text: str) -> MemoryResult:
+        """Revision-checked atomic mission save, serialized with every writer;
+        a started save that times out is ``outcome_uncertain`` like any write."""
+        return await self._write(lambda _store: _mission.save(path, revision, text))
 
     async def read_habits(self) -> HabitSnapshot | HabitsUnreadable:
         """``MemoryStore.read_habits`` for the nightly job. Analysis is not a

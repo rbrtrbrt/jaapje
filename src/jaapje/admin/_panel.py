@@ -7,8 +7,10 @@ request; at most ``MAX_CONNECTIONS`` are held. Admitted requests are then
 routed one at a time under a single lock, so panel work is bounded to one
 request in flight and never runs on the event loop that feeds Gemini, nor on
 the PortAudio callback thread. Runtime state is read on the event loop
-(``run_coroutine_threadsafe``) and memory only through ``MemoryWorker``, so
-the panel occupies at most one storage-queue slot. Every request passes
+(``run_coroutine_threadsafe``) and memory and the mission file only through
+``MemoryWorker``, so the panel occupies at most one storage-queue slot. Manual
+analysis runs are admitted by ``HabitAnalysis.request_run`` on the event loop,
+which owns the run; a request never waits for Gemini. Every request passes
 ``_network.admit`` first. See ADR-0003 for the measurements behind this model.
 """
 
@@ -25,6 +27,7 @@ from socketserver import TCPServer
 from typing import Any, cast
 from urllib.parse import parse_qs, unquote
 
+from ..habit_analysis import HabitAnalysis, StartResult
 from ..health import RuntimeHealth
 from ..lifecycle import blocking
 from ..memory import (
@@ -123,11 +126,13 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class AdminPanel:
-    """Dashboard and revision-checked memory editor, in the agent's process.
+    """Dashboard, revision-checked memory and mission editors, in the agent's process.
 
     ``snapshot`` is called on the event loop ``loop``; ``start`` binds the
     named interface's address only and reports its outcome in ``health``
     instead of raising, so a panel failure never stops the voice runtime.
+    ``analysis`` supplies the analysis status, manual-run admission and the
+    configured mission path; no request ever names a mission path.
     """
 
     def __init__(
@@ -136,11 +141,13 @@ class AdminPanel:
         snapshot: Callable[[], Mapping[str, object]],
         memory: MemoryWorker,
         *,
+        analysis: HabitAnalysis,
         loop: asyncio.AbstractEventLoop,
     ) -> None:
         self._health = health
         self._snapshot = snapshot
         self._memory = memory
+        self._analysis = analysis
         self._loop = loop
         self._hostname = socket.gethostname().split(".")[0]
         self._serial = threading.Lock()
@@ -232,8 +239,12 @@ class AdminPanel:
         finally:
             future.cancel()
 
-    async def _current_snapshot(self) -> Mapping[str, object]:
-        return self._snapshot()
+    async def _current_snapshot(self) -> tuple[Mapping[str, object], Mapping[str, object]]:
+        return self._snapshot(), self._analysis.snapshot()
+
+    async def _request_run(self) -> tuple[StartResult, Mapping[str, object]]:
+        # Synchronous admission on the loop; the runner owns the started task.
+        return self._analysis.request_run(), self._analysis.snapshot()
 
     def _route(self, request: Request) -> tuple[HTTPStatus, str]:
         """Called only with an admitted request, one at a time."""
@@ -245,7 +256,9 @@ class AdminPanel:
             )
         path = request.path
         if path == "/":
-            return HTTPStatus.OK, _pages.dashboard(self._on_loop(self._current_snapshot))
+            return HTTPStatus.OK, _pages.dashboard(*self._on_loop(self._current_snapshot))
+        if path == "/mission":
+            return self._mission()
         if path in {"/memory", "/preferences"}:
             domains = self._on_loop(self._memory.admin_overview)
             if domains is None:
@@ -258,6 +271,17 @@ class AdminPanel:
         if path.startswith("/memory/"):
             return self._record(path.removeprefix("/memory/"))
         return HTTPStatus.NOT_FOUND, _pages.message("Niet gevonden", "Deze pagina bestaat niet.")
+
+    def _mission(self) -> tuple[HTTPStatus, str]:
+        mission = self._analysis.mission
+        raw = self._on_loop(lambda: self._memory.read_mission(mission))
+        if raw.status == "unreadable":
+            return HTTPStatus.SERVICE_UNAVAILABLE, _pages.message(
+                "Missie niet leesbaar",
+                f"Lezen mislukt ({raw.category}); herstel het bestand via SSH. "
+                "Zolang mislukt elke analyse.",
+            )
+        return HTTPStatus.OK, _pages.mission(raw)
 
     def _record(self, quoted: str) -> tuple[HTTPStatus, str]:
         try:
@@ -297,6 +321,10 @@ class AdminPanel:
         return HTTPStatus.OK, _pages.reset_domain(current)
 
     def _post(self, request: Request) -> tuple[HTTPStatus, str]:
+        if request.path == "/mission":
+            return self._save_mission(request)
+        if request.path == "/analysis/run":
+            return self._run_analysis(request)
         if not (request.path.startswith("/memory/") or request.path.startswith("/reset/")):
             return HTTPStatus.METHOD_NOT_ALLOWED, _pages.message(
                 "Niet toegestaan", "Dit adres accepteert geen wijzigingen."
@@ -327,12 +355,7 @@ class AdminPanel:
                     command = _record_command(path, fields)
                     operation = partial(self._memory.admin_apply, command)
         except (UnicodeError, ValueError, KeyError) as exc:
-            reason = (
-                str(exc)
-                if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
-                else ("Ongeldig formulier; heropen het bestand en probeer opnieuw.")
-            )
-            return HTTPStatus.BAD_REQUEST, _pages.message("Geweigerd", reason)
+            return _form_refused(exc)
         submitted = fields.get("text") if action == "save" else None
         try:
             result = self._on_loop(operation)
@@ -379,6 +402,56 @@ class AdminPanel:
             return HTTPStatus.OK, _pages.mutation_result(result, refresh_failed=True)
         return HTTPStatus.OK, _pages.memory_index(domains, notice=result.message)
 
+    def _save_mission(self, request: Request) -> tuple[HTTPStatus, str]:
+        try:
+            fields = _form_fields(request)
+            revision, text = fields["revision"], fields["text"]
+            if not revision:
+                raise ValueError("Een revisie is verplicht; heropen de missie.")
+        except (UnicodeError, ValueError, KeyError) as exc:
+            return _form_refused(exc)
+        mission = self._analysis.mission
+        current = ("/mission", "Missie herladen")
+        try:
+            result = self._on_loop(lambda: self._memory.save_mission(mission, revision, text))
+        except TimeoutError:
+            result = MemoryResult(
+                status="outcome_uncertain",
+                record=mission.name,
+                message="De runtime antwoordde niet op tijd. De missie kan al zijn opgeslagen "
+                "of nog worden opgeslagen. Wacht en herlaad de missie voordat je opnieuw "
+                "indient; herhaal niet blind.",
+            )
+        if result.status == "outcome_uncertain":
+            return _result_status(result), _pages.mutation_result(
+                result, submitted=text, current=current
+            )
+        try:
+            raw = self._on_loop(lambda: self._memory.read_mission(mission))
+        except TimeoutError:
+            raw = None
+        if raw is None or raw.status == "unreadable":
+            return _result_status(result), _pages.mutation_result(
+                result, submitted=text, refresh_failed=True, current=current
+            )
+        return _result_status(result), _pages.mission(raw, result=result, submitted=text)
+
+    def _run_analysis(self, request: Request) -> tuple[HTTPStatus, str]:
+        try:
+            if _form_fields(request).get("action") != "run":
+                raise ValueError("Onbekende bewerking; er is niets gestart.")
+        except (UnicodeError, ValueError) as exc:
+            return _form_refused(exc)
+        result, analysis = self._on_loop(self._request_run)
+        match result:
+            case "started":
+                status = HTTPStatus.ACCEPTED
+            case "busy" | "already_attempted" | "disabled":
+                status = HTTPStatus.CONFLICT
+            case "stopped" | "unavailable":
+                status = HTTPStatus.SERVICE_UNAVAILABLE
+        return status, _pages.analysis_run(result, analysis)
+
 
 def _form_fields(request: Request) -> dict[str, str]:
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != (
@@ -396,6 +469,15 @@ def _form_fields(request: Request) -> dict[str, str]:
     if any(len(items) != 1 for items in values.values()):
         raise ValueError("Dubbele formuliervelden zijn niet toegestaan.")
     return {name: items[0] for name, items in values.items()}
+
+
+def _form_refused(exc: Exception) -> tuple[HTTPStatus, str]:
+    reason = (
+        str(exc)
+        if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
+        else "Ongeldig formulier; heropen de pagina en probeer opnieuw."
+    )
+    return HTTPStatus.BAD_REQUEST, _pages.message("Geweigerd", reason)
 
 
 def _record_command(path: str, fields: Mapping[str, str]) -> AdminCommand:

@@ -1,8 +1,9 @@
-# Admin panel (#54–#55)
+# Admin panel (#54–#56)
 
 A web panel served by the voice runtime itself, for the administrator over Tailscale.
-**Dashboard** shows the live `RuntimeHealth` snapshot; **Geheugen** browses and edits every
-memory domain; **Voorkeuren** groups preferences and habits. The PRD's other screens
+**Dashboard** shows the live `RuntimeHealth` snapshot and the nightly analysis status;
+**Geheugen** browses and edits every memory domain; **Voorkeuren** groups preferences and
+habits; **Missie** edits the habit mission. The PRD's other screens
 (Logs, System, Terminal, Audio) are not built yet. Why a stdlib server on its own thread:
 [ADR-0003](adr/0003-admin-panel-stdlib-thread.md).
 
@@ -44,8 +45,9 @@ encrypted at rest. So it must never be reachable outside the tailnet:
   and any method other than GET/HEAD must also carry `Sec-Fetch-Site: same-origin` or an
   `Origin` naming the panel itself, else `403`. Request bodies are capped at 4 MiB (`413`).
   Forms use ordinary POSTs; no JavaScript is needed or permitted by the CSP.
-- Secrets are never shown: the Dashboard renders only the health snapshot (states, counts
-  and fixed categories by construction), and the panel serves nothing outside memory records.
+- Secrets are never shown: the Dashboard renders only the health and analysis snapshots
+  (states, counts, times, topic names and fixed categories by construction), and the panel
+  serves nothing outside memory records and the one configured mission file.
   `.env`, the memory root's `.lock` and any stray file are unreachable.
 
 ## What the Memory browser shows
@@ -118,14 +120,47 @@ last filesystem check. Use the panel or hold that advisory lock for manual maint
 Changes are visible on the next read/connection; an existing conversation's seeded prompt
 is not rewritten retroactively.
 
+## Mission and nightly analysis (#56)
+
+- **Missie** (`/mission`) shows and edits the file the nightly analysis reads: the
+  configured `--habit-mission` / `JAAPJE_HABIT_MISSION` path (default `habit-mission.txt`
+  beside `personality.txt`). The panel takes that path from the runner at startup; no
+  request can name a path. Only this scope guidance is editable. The code-owned extraction
+  instructions are shown read-only (collapsed). They, the schema, topic allowlist,
+  thresholds and permissions live in code and cannot be edited; the mission cannot widen them.
+- Saving carries the byte revision that was read. An intervening change (another tab, an
+  SSH edit before the final check) gives `409` with the current text and the unsaved proposal.
+  Nothing is overwritten. The new file replaces the old atomically (private same-directory
+  temp, fsync, rename, directory fsync). Textarea CRLF is stored as LF; an empty mission is
+  refused because it makes every run fail. A missing mission can be recreated from the
+  page. A symlinked or non-UTF-8 mission is neither served nor written through (`503`; fix
+  it over SSH). I/O runs on the `MemoryWorker` thread, so a timed-out save is
+  **Uitkomst onzeker** and bars further writes until it settles. The mission is outside the
+  memory root and does not take `memory/.lock`. The next run reads the new version; a run
+  that is already going may already have read the old one. With the default path, a saved
+  mission is a local change to a tracked repository file. Point `JAAPJE_HABIT_MISSION`
+  elsewhere to keep it out of `git pull`.
+- The Dashboard's **Nachtelijke analyse** section shows the state, last attempt and last
+  success (local time), outcome, last failure category, consecutive failures, rejection
+  counts by reason, published/failed/uncertain topics and the source window. After three
+  consecutive failed runs a red alert with the sanitized reason stays at the top. It survives
+  restarts and only a successful run clears it; healthy skips do not. The alert appears only
+  in the panel and health. Jaapje never says it to the user.
+- **Analyse nu starten** posts to `/analysis/run`. `HabitAnalysis.request_run()` runs
+  synchronously on the event loop and the runner owns the background task, so the
+  response returns immediately without waiting for Gemini: `202` started, or `409` with a
+  clear reason when a run is already going (`busy`; never a second run), today was already
+  attempted (one attempt per local date, including manual runs and failures, with no
+  retries), or learning is disabled. If the runtime is stopping or the analysis state is
+  unreadable, the response is `503`. Watch the outcome on the Dashboard (refreshes every 10 s).
 
 ## Runtime behaviour
 
 - Each connection gets its own daemon thread (at most 16 open), so a browser's idle
   pre-opened connection never delays a page; a connection that sends nothing is dropped
   after 5 s. Admitted requests are routed one at a time under one lock.
-- Health is read on the event loop and memory through `MemoryWorker`, so the panel holds at
-  most one storage-queue slot and never touches the PortAudio callback.
+- Health is read on the event loop; memory and the mission file go through `MemoryWorker`,
+  so the panel holds at most one storage-queue slot and never touches the PortAudio callback.
 - Request lines (which name memory files) are not logged. The `admin_requests` health
   counter counts requests.
 - Shutdown runs after audio cleanup and before memory storage closes. It unblocks every open
@@ -133,7 +168,8 @@ is not rewritten retroactively.
 
 ## Verification
 
-Automated: `tests/test_admin_panel.py`, `tests/test_admin_editor.py`, plus
+Automated: `tests/test_admin_panel.py`, `tests/test_admin_editor.py`,
+`tests/test_admin_mission.py`, plus
 `scripts/admin_panel_load.py` (simulated audio path; see ADR-0003). The browser check on
 the device is the #54 acceptance step:
 
@@ -174,3 +210,18 @@ Use a tailnet browser and disposable test records (or take a private backup firs
    and the next nightly run's rejection of pre-reset evidence. Cancel once before confirming.
 7. While speaking to Jaapje, perform the edits again and compare the audio health counters
    listed above. Verify the form layout/buttons in the actual tailnet browser (no scripts).
+
+### Mission and analysis device/browser acceptance (#56)
+
+1. Open **Missie**, change one sentence and save. Check the success notice and new revision,
+   and that `habit-mission.txt` (or the configured path) contains the change with LF endings.
+2. Open **Missie** in two tabs; save in the first, then in the stale second. The second must
+   show a conflict, the current text and the unsaved proposal.
+3. On a day without an attempt, click **Analyse nu starten** on the Dashboard: the page
+   returns at once with "Analyse gestart". Click again while it runs: "er is geen tweede
+   gestart". Wait for the Dashboard to show the outcome: success/skip with rejection counts
+   and topics, or a sanitized provider category such as `extraction_provider_error`.
+   Running the analysis consumes that night's attempt. Use a test runtime whose memory/logs
+   you may change; a real run sends permitted diagnostic text to Gemini.
+4. Judging whether the extracted habits are semantically right is human review in the
+   habit topics, not a panel check.
