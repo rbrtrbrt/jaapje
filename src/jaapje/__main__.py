@@ -290,8 +290,12 @@ async def _run_monitored_session(
         while True:
             done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
             if analysis_task is not None and analysis_task in done:
-                analysis_task.result()
-                raise RuntimeError("habit analysis supervisor stopped unexpectedly")
+                # Operator shutdown cancels (or, before it ran, stops) analysis
+                # long before voice closes; keep supervising voice so its errors
+                # stay primary. serve() returns only after request_shutdown().
+                watched.remove(analysis_task)
+                if not analysis_task.cancelled():
+                    analysis_task.result()
             # Inspect hardware first even if voice completion races its result.
             if monitor in done:
                 monitor.result()

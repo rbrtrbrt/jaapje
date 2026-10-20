@@ -303,14 +303,21 @@ Europe/Amsterdam the runner claims the current local date durably. A late
 restart runs one current-date catch-up, never one call per missed night.
 An attempt (including failure or healthy skip) consumes that date; there are no
 same-night automatic retries. A manual run before 03:00 also consumes that date.
+An admission the storage worker refuses before writing (an unsettled write, a
+full queue, or a deadline before the write started) is a non-durable `busy`
+outcome: the date is not consumed, analysis stays available and the timer
+re-admits at its next minute check.
 `--habit-analysis-model` / `JAAPJE_HABIT_ANALYSIS_MODEL` selects the non-Live
 model (default `gemini-3.8-flash`); `--habit-mission` /
 `JAAPJE_HABIT_MISSION` selects the mission, read afresh on every run.
 
 The exclusive source cutoff is the local midnight immediately preceding the
 run, frozen even if extraction crosses another midnight. Interpretation uses
-28 local dates plus uncovered dates since the last successful cutoff (or first
-failed window), bounded by diagnostic retention and the whole-domain reset
+a rolling 28 local dates plus uncovered dates after failures: back to
+`covered_cutoff`, the cutoff of the last healthy run (success or skip), or
+before any healthy run to the first failed window. Admission records the
+window, so failures before the habits read still extend the next one. The
+window is bounded by diagnostic retention and the whole-domain reset
 floor. Per-topic/key reset floors remain enforced in validation/merge; all reset
 generations and all six topic revisions are revalidated at publication.
 Retention clipping, skipped lines, sequence gaps and excluded damaged turns
@@ -323,13 +330,15 @@ last failure reason. Candidate rejection/markers are not run failures.
 The runner uses the same `HabitSnapshot` for extraction, validation, merge and
 publication. All chunks must validate before any publication. Durable
 `habit-analysis.md` in the configured operational state directory is separate
-from `habits.md` (identity/replay/reset state). It stores attempt/success cutoffs,
-window start, observed reset generation, failure streak/category, publication
-results and rejection/loss counts. An admitted interrupted attempt counts once
-and is not retried on same-date restart. Corrupt/unavailable scheduler state
-disables further analysis rather than inventing success. Three failures set a
-persistent `habit_analysis.alert` and degrade runtime health; only actual success
-clears it. Nothing is spoken to the user.
+from `habits.md` (identity/replay/reset state). It stores attempt/success/
+covered cutoffs, window start, observed reset generation, failure streak/category,
+publication results and rejection/loss counts. An admitted interrupted attempt
+counts once and is not retried on same-date restart. Corrupt scheduler state,
+a storage refusal or an uncertain state write disables further analysis rather
+than inventing success. Three completed failures (the running attempt does not
+count yet; an interrupted one does) set a persistent `habit_analysis.alert` and
+degrade runtime health; only actual success clears it. Nothing is spoken to the
+user.
 
 Administrator integration must marshal onto the application event loop.
 `request_run()` immediately returns `started`, `busy`, `already_attempted`,

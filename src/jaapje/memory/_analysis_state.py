@@ -7,11 +7,14 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import cast
 
+from ._habit_publish import STATE_RECORD
+from ._layout import HABIT_TOPICS
 from ._state import open_state
 from ._storage import StorageError
 
 STATE_NAME = "habit-analysis.md"
 _CATEGORY = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+_RECORDS = frozenset(topic.record for topic in HABIT_TOPICS) | {STATE_RECORD}
 OUTCOMES = frozenset(
     {
         "never",
@@ -24,7 +27,9 @@ OUTCOMES = frozenset(
 )
 
 
-def category(value: str | None) -> str | None:
+def analysis_category(value: str | None) -> str | None:
+    """The only sanitizer for persisted/health reasons: a code-defined
+    snake_case category passes, anything else (SDK text, paths) does not."""
     if value is None:
         return None
     return value if _CATEGORY.fullmatch(value) else "analysis_failure"
@@ -37,6 +42,9 @@ class AnalysisStatus:
     attempt_date: date | None = None
     attempt_cutoff: date | None = None
     success_cutoff: date | None = None
+    covered_cutoff: date | None = None
+    """Exclusive end of source days covered by the last healthy run (success
+    or skip); later failed nights leave days from here uncovered."""
     window_start: date | None = None
     generation: int = 0
     failure_streak: int = 0
@@ -59,11 +67,14 @@ class AnalysisStatus:
             "attempt_date",
             "attempt_cutoff",
             "success_cutoff",
+            "covered_cutoff",
             "window_start",
         ):
             value = getattr(self, key)
             result[key] = value.isoformat() if value is not None else None
-        result["alert"] = self.failure_streak >= 3
+        # Admission durably pre-counts the running attempt; it is not yet a
+        # completed failure (an interrupted one becomes ``failed`` on restart).
+        result["alert"] = self.failure_streak - (self.outcome == "running") >= 3
         return result
 
 
@@ -83,7 +94,13 @@ def read_status(path: Path) -> AnalysisStatus:
         if set(fields) != expected:
             raise ValueError
         days: dict[str, date | None] = {}
-        for key in ("attempt_date", "attempt_cutoff", "success_cutoff", "window_start"):
+        for key in (
+            "attempt_date",
+            "attempt_cutoff",
+            "success_cutoff",
+            "covered_cutoff",
+            "window_start",
+        ):
             value = fields[key]
             if value is not None and not isinstance(value, str):
                 raise ValueError
@@ -107,19 +124,17 @@ def read_status(path: Path) -> AnalysisStatus:
             if type(fields[key]) is not int or cast(int, fields[key]) < 0:
                 raise ValueError
         reason = fields["failure_reason"]
-        if reason is not None and (not isinstance(reason, str) or category(reason) != reason):
+        if reason is not None and (
+            not isinstance(reason, str) or analysis_category(reason) != reason
+        ):
             raise ValueError
         if fields["outcome"] not in OUTCOMES or type(fields["retention_gap"]) is not bool:
             raise ValueError
         records: dict[str, tuple[str, ...]] = {}
-        allowed = {
-            f"habits/{name}"
-            for name in ("kranten", "boeken", "radio", "telefoon", "dagritme", "bediening")
-        } | {"state/habits.md"}
         for key in ("published", "failed", "uncertain"):
             values = fields[key]
             if not isinstance(values, list) or any(
-                not isinstance(v, str) or v not in allowed for v in cast(list[object], values)
+                not isinstance(v, str) or v not in _RECORDS for v in cast(list[object], values)
             ):
                 raise ValueError
             records[key] = tuple(cast(list[str], values))
@@ -133,7 +148,7 @@ def read_status(path: Path) -> AnalysisStatus:
             name, count = cast(list[object], row)
             if (
                 not isinstance(name, str)
-                or category(name) != name
+                or analysis_category(name) != name
                 or type(count) is not int
                 or count < 0
             ):
@@ -145,6 +160,7 @@ def read_status(path: Path) -> AnalysisStatus:
             attempt_date=days["attempt_date"],
             attempt_cutoff=days["attempt_cutoff"],
             success_cutoff=days["success_cutoff"],
+            covered_cutoff=days["covered_cutoff"],
             window_start=days["window_start"],
             published=records["published"],
             failed=records["failed"],

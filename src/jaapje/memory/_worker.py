@@ -43,6 +43,10 @@ QUEUE_CAPACITY = 8
 type _Job = tuple[Callable[[MemoryStore], Any], concurrent.futures.Future[Any]]
 type _Channel = Literal["initialize", "write", "read", "lookup"]
 """``read`` is session-context assembly; ``lookup`` is ``readMemory``."""
+type AnalysisWrite = Literal["ok", "busy", "unavailable", "uncertain"]
+"""``busy``: refused before anything was written (an unsettled mutation, a
+full or closing queue, or a deadline before the write started), so a retry
+is safe. ``unavailable``: storage refused it; ``uncertain``: it may persist."""
 
 
 def _utc_now() -> datetime:
@@ -257,17 +261,23 @@ class MemoryWorker:
             logger.warning("[Geheugen] Gewoontes lezen mislukt (%s)", type(exc).__name__)
             return HabitsUnreadable("storage_error")
 
-    async def publish_habits(self, plan: HabitPlan) -> HabitPublication:
+    async def publish_habits(
+        self, plan: HabitPlan, *, abandoned: Callable[[bool], None] | None = None
+    ) -> HabitPublication:
         """``MemoryStore.publish_habits``, serialized with voice writes. Like
         a write, a publication that times out after starting is ``uncertain``
-        and bars further mutations until it settles."""
+        and bars further mutations until it settles. On cancellation
+        ``abandoned`` learns whether this publication had already started."""
         with self._condition:
             busy = self._unsettled > 0
         if busy:
             return HabitPublication("failed", reason="busy")
         try:
             return await self._submit(
-                lambda store: store.publish_habits(plan), mutation=True, timeout=self._habit_timeout
+                lambda store: store.publish_habits(plan),
+                mutation=True,
+                timeout=self._habit_timeout,
+                abandoned=abandoned,
             )
         except _RejectedError as exc:
             return HabitPublication("failed", reason=exc.category)
@@ -283,21 +293,24 @@ class MemoryWorker:
         except Exception:
             return None
 
-    async def write_analysis_state(self, status: AnalysisStatus) -> MemoryResult:
+    async def write_analysis_state(self, status: AnalysisStatus) -> AnalysisWrite:
         """Scheduler state is not a voice write health channel."""
         with self._condition:
             if self._unsettled:
-                return unavailable("busy")
+                return "busy"
         try:
-            return await self._submit(
+            result: MemoryResult = await self._submit(
                 lambda store: store.write_analysis_state(status), mutation=True
             )
-        except _RejectedError as exc:
-            return unavailable(exc.category)
+        except _RejectedError:
+            return "busy"
         except _DeadlineError as exc:
-            return outcome_uncertain() if exc.started else unavailable("timeout")
+            return "uncertain" if exc.started else "busy"
         except Exception:
-            return outcome_uncertain()
+            return "uncertain"
+        if result.status == "ok":
+            return "ok"
+        return "uncertain" if result.status == "outcome_uncertain" else "unavailable"
 
     def instruction_provider(self, base: str) -> Callable[[], Awaitable[str]]:
         """A per-connection ``SystemInstructionProvider``: base personality plus
@@ -351,6 +364,7 @@ class MemoryWorker:
         *,
         mutation: bool,
         timeout: float | None = None,
+        abandoned: Callable[[bool], None] | None = None,
     ) -> T:
         future: concurrent.futures.Future[T] = concurrent.futures.Future()
         with self._condition:
@@ -366,7 +380,9 @@ class MemoryWorker:
                 (waiter,), timeout=self._timeout if timeout is None else timeout
             )
         except BaseException:
-            self._abandon(future, waiter, mutation=mutation)
+            started = self._abandon(future, waiter, mutation=mutation)
+            if abandoned is not None:
+                abandoned(started)
             raise
         if done:
             return waiter.result()

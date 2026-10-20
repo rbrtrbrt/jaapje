@@ -11,7 +11,7 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 
 from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
 from ._admin_edit import AdminCommand, EditRecord, MarkLine, RenamePerson, ResetDomain, ResetRecord
-from ._analysis_state import AnalysisStatus
+from ._analysis_state import AnalysisStatus, analysis_category
 from ._books import UpdateBookProgress
 from ._habit_merge import MAX_TEXT as MAX_HABIT_TEXT
 from ._habit_merge import (
@@ -28,6 +28,7 @@ from ._habit_merge import (
     merge_habits,
     protected_habit_lines,
 )
+from ._habit_publish import STATE_RECORD as HABIT_STATE_RECORD
 from ._habit_publish import HabitPublication, HabitsUnreadable, load_observations
 from ._newspapers import SUPPORTED_NEWSPAPERS, SetNewspaperProgress
 from ._notes import AddNote, RemoveNote
@@ -35,9 +36,10 @@ from ._people import SetPersonFact
 from ._preferences import PERSONALITY_MODES, PREFERENCE_KEYS, SetPreference
 from ._results import JsonScalar, MemoryContext, MemoryResult, MemoryStatus
 from ._store import MemoryCommand, MemoryStore
-from ._worker import MemoryWorker
+from ._worker import AnalysisWrite, MemoryWorker
 
 __all__ = [
+    "HABIT_STATE_RECORD",
     "MAX_HABIT_TEXT",
     "PERSONALITY_MODES",
     "PREFERENCE_KEYS",
@@ -45,6 +47,7 @@ __all__ = [
     "AdminDomain",
     "AdminCommand",
     "AnalysisStatus",
+    "AnalysisWrite",
     "EditRecord",
     "MarkLine",
     "RenamePerson",
@@ -76,6 +79,7 @@ __all__ = [
     "Rejection",
     "SourceEvent",
     "allocate_habit_ids",
+    "analysis_category",
     "habit_protection_reason",
     "habit_targets",
     "load_observations",

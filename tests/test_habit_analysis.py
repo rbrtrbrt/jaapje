@@ -11,7 +11,13 @@ import pytest
 from jaapje.habit_analysis import HabitAnalysis, midnight, next_run
 from jaapje.habit_extraction import LOCAL_ZONE
 from jaapje.health import RuntimeHealth
-from jaapje.memory import AnalysisStatus, HabitPublication, MemoryStore, MemoryWorker
+from jaapje.memory import (
+    AnalysisStatus,
+    HabitPublication,
+    HabitsUnreadable,
+    MemoryStore,
+    MemoryWorker,
+)
 from jaapje.transcript import TranscriptConfig
 
 FIXTURE = Path(__file__).parent / "fixtures" / "habit_analysis"
@@ -26,11 +32,21 @@ class Clock:
 
 
 class Client:
-    def __init__(self, response=None, *, wait=False, fail_close=False, suppress_cancel=False):
+    def __init__(
+        self,
+        response=None,
+        *,
+        wait=False,
+        fail_close=False,
+        suppress_cancel=False,
+        hang_close=False,
+    ):
         self.response = response or (FIXTURE / "response.json").read_text()
         self.wait = wait
         self.fail_close = fail_close
         self.suppress_cancel = suppress_cancel
+        self.hang_close = hang_close
+        self.close_entered = asyncio.Event()
         self.calls = 0
         self.async_closed = False
         self.sync_closed = False
@@ -53,6 +69,9 @@ class Client:
 
     async def aclose(self):
         self.async_closed = True
+        if self.hang_close:
+            self.close_entered.set()
+            await asyncio.Event().wait()
         if self.fail_close:
             raise RuntimeError("PRIVATE close details")
 
@@ -298,7 +317,7 @@ def test_window_extends_uncovered_days_and_respects_retention_and_reset_floor(tm
         try:
             await worker.initialize()
             await worker.write_analysis_state(
-                AnalysisStatus(success_cutoff=date(2026, 1, 1), failure_streak=2)
+                AnalysisStatus(covered_cutoff=date(2026, 1, 1), failure_streak=2)
             )
             runner._persistence = replace(runner._persistence, retention_days=40)
             await runner.initialize()
@@ -362,7 +381,7 @@ def test_partial_publication_counts_once_and_persists_topic_results(tmp_path, mo
             await worker.initialize()
             await runner.initialize()
 
-            async def publish(_plan):
+            async def publish(_plan, *, abandoned):
                 return HabitPublication(
                     "partial",
                     published=("habits/boeken",),
@@ -503,8 +522,6 @@ def test_native_publication_cancel_reports_uncertain_and_worker_settles(tmp_path
 
 
 def test_failed_status_commit_does_not_clear_existing_alert(tmp_path, monkeypatch):
-    from jaapje.memory import MemoryResult
-
     async def run():
         worker, runner, _, _ = setup(tmp_path)
         try:
@@ -517,7 +534,7 @@ def test_failed_status_commit_does_not_clear_existing_alert(tmp_path, monkeypatc
 
             async def write(status):
                 if status.outcome == "success":
-                    return MemoryResult(status="unavailable", message="")
+                    return "unavailable"
                 return await original(status)
 
             monkeypatch.setattr(worker, "write_analysis_state", write)
@@ -528,6 +545,275 @@ def test_failed_status_commit_does_not_clear_existing_alert(tmp_path, monkeypatc
             saved = await worker.read_analysis_state()
             assert saved.failure_streak == 4
             assert saved.outcome == "running"
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_operator_stop_keeps_voice_failure_primary_after_analysis_cancel():
+    from jaapje import __main__ as entry
+
+    class Agent:
+        def __init__(self):
+            self.hal = SimpleNamespace(set_model_audio_observer=lambda _observer: None)
+            self.health = RuntimeHealth()
+            self.stopped = asyncio.Event()
+
+        def request_shutdown(self):
+            self.stopped.set()
+
+        async def run_session(self):
+            await self.stopped.wait()
+            raise RuntimeError("voice close failed")
+
+    class Convergence:
+        emitted_seconds = 0.0
+
+        def observe(self, *_args):
+            pass
+
+        async def run(self):
+            await asyncio.Event().wait()
+
+    async def run():
+        agent = Agent()
+        analysis = asyncio.create_task(asyncio.Event().wait())
+        session = asyncio.create_task(entry._run_monitored_session(agent, Convergence(), analysis))
+        await asyncio.sleep(0)
+        # SIGINT/SIGTERM cancels the analysis timer long before voice closes.
+        analysis.cancel()
+        await asyncio.gather(analysis, return_exceptions=True)
+        await asyncio.sleep(0)
+        agent.request_shutdown()
+        with pytest.raises(RuntimeError, match="voice close failed"):
+            await session
+
+    asyncio.run(run())
+
+
+def test_refused_admission_is_busy_does_not_consume_date_or_disable(tmp_path):
+    async def run():
+        health = RuntimeHealth()
+        worker, runner, client, _ = setup(tmp_path, health=health)
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            # An abandoned write still settling refuses every mutation briefly.
+            worker._unsettled = 1
+            status = await runner.trigger()
+            assert status.outcome == "busy"
+            assert status.attempt_date is None
+            assert client.calls == 0
+            assert runner.snapshot()["state"] == "idle"
+            assert health.snapshot()["habit_analysis"]["state"] == "idle"
+            assert (await worker.read_analysis_state()).attempt_date is None
+            worker._unsettled = 0
+            assert runner.request_run() == "started"
+            await runner._manual
+            assert runner.snapshot()["outcome"] == "success"
+            assert runner.snapshot()["attempt_date"] == "2026-10-20"
+            assert client.calls == 1
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_window_rolls_after_success_and_skips_and_extends_only_across_failures(tmp_path):
+    async def run():
+        worker, runner, client, clock = setup(tmp_path)
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            status = await runner.trigger()
+            assert status.outcome == "success"
+            assert status.covered_cutoff == date(2026, 10, 20)
+            client.response = '{"candidates":[]}'
+            for _ in range(3):
+                clock.now += timedelta(days=1)
+                status = await runner.trigger()
+                assert status.outcome == "skipped_no_eligible_candidates"
+                assert status.window_start == status.attempt_cutoff - timedelta(days=28)
+                assert status.covered_cutoff == status.attempt_cutoff
+            client.response = RuntimeError("PRIVATE")
+            clock.now += timedelta(days=1)
+            status = await runner.trigger()
+            assert status.outcome == "failed"
+            assert status.covered_cutoff == date(2026, 10, 23)
+            # A late restart: every source day since the last healthy run.
+            clock.now = datetime(2026, 12, 10, 3, tzinfo=LOCAL_ZONE)
+            status = await runner.trigger()
+            assert status.window_start == date(2026, 10, 23)
+            assert status.outcome == "skipped_insufficient_evidence"
+            clock.now += timedelta(days=1)
+            status = await runner.trigger()
+            assert status.window_start == date(2026, 11, 13)
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_alert_counts_completed_failures_not_the_running_attempt(tmp_path):
+    async def run():
+        health = RuntimeHealth()
+        client = Client(response=RuntimeError("PRIVATE"), wait=True)
+        worker, runner, _, _ = setup(tmp_path, client=client, health=health)
+        try:
+            await worker.initialize()
+            await worker.write_analysis_state(
+                AnalysisStatus(outcome="failed", failure_streak=2, failure_reason="timeout")
+            )
+            await runner.initialize()
+            task = asyncio.create_task(runner.trigger())
+            await client.entered.wait()
+            assert runner.snapshot()["state"] == "running"
+            assert runner.snapshot()["alert"] is False
+            assert health.snapshot()["habit_analysis"]["alert"] is False
+            saved = await worker.read_analysis_state()
+            assert saved.failure_streak == 3
+            assert saved.snapshot()["alert"] is False
+            client.release.set()
+            status = await task
+            assert status.outcome == "failed"
+            assert runner.snapshot()["alert"] is True
+            # An interrupted third attempt is a completed failure after restart.
+            await worker.write_analysis_state(replace(saved, attempt_date=date(2026, 10, 19)))
+            restarted = HabitAnalysis(
+                worker, runner._persistence, lambda: client, clock=runner._clock
+            )
+            await restarted.initialize()
+            assert restarted.snapshot()["outcome"] == "failed"
+            assert restarted.snapshot()["alert"] is True
+            await restarted.close()
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_failures_before_habit_read_keep_uncovered_window(tmp_path, monkeypatch):
+    async def run():
+        worker, runner, client, clock = setup(tmp_path)
+        original = worker.read_habits
+
+        async def unreadable():
+            return HabitsUnreadable("split_topic")
+
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            monkeypatch.setattr(worker, "read_habits", unreadable)
+            status = await runner.trigger()
+            assert status.failure_reason == "split_topic"
+            assert status.window_start == date(2026, 9, 22)
+            clock.now += timedelta(days=30)
+            status = await runner.trigger()
+            assert status.failure_reason == "split_topic"
+            assert (await worker.read_analysis_state()).window_start == date(2026, 9, 22)
+            monkeypatch.setattr(worker, "read_habits", original)
+            clock.now += timedelta(days=1)
+            status = await runner.trigger()
+            # The October fixture days are still uncovered, not rolled away.
+            assert status.window_start == date(2026, 9, 22)
+            assert status.outcome == "success"
+            assert client.calls == 1
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_shutdown_during_async_close_still_closes_sync_handle(tmp_path):
+    async def run():
+        worker, runner, client, _ = setup(tmp_path, client=Client(hang_close=True))
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            assert runner.request_run() == "started"
+            await client.close_entered.wait()
+            await runner.close()
+            assert client.async_closed and client.sync_closed
+        finally:
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_cancel_while_publication_queued_reports_nothing_uncertain(tmp_path, monkeypatch):
+    import threading
+
+    async def run():
+        worker, runner, _, _ = setup(tmp_path)
+        gate, holding = threading.Event(), threading.Event()
+        reported, started = asyncio.Event(), []
+        original = worker.publish_habits
+        blockers = []
+
+        def hold(_store):
+            holding.set()
+            gate.wait(5)
+
+        async def publish(plan, *, abandoned):
+            blockers.append(asyncio.create_task(worker._submit(hold, mutation=False, timeout=10)))
+            while not holding.is_set():
+                await asyncio.sleep(0.001)
+
+            def report(value):
+                started.append(value)
+                abandoned(value)
+                reported.set()
+
+            return await original(plan, abandoned=report)
+
+        monkeypatch.setattr(worker, "publish_habits", publish)
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            task = asyncio.create_task(runner.trigger())
+            # The worker thread holds the blocker; the publication waits behind it.
+            while not holding.is_set() or worker.snapshot()["queue_depth"] == 0:
+                await asyncio.sleep(0.001)
+            runner.request_shutdown()
+            await reported.wait()
+            gate.set()
+            await runner.close()
+            assert task.cancelled()
+            assert started == [False]
+            assert runner.snapshot()["uncertain"] == ()
+            assert worker.snapshot()["unsettled_writes"] == 0
+            saved = await worker.read_analysis_state()
+            assert saved.failure_reason == "analysis_cancelled"
+            assert saved.uncertain == ()
+            assert "Harry Mulisch" not in (await worker.read_raw("habits/boeken.md")).text
+            await asyncio.gather(*blockers)
+        finally:
+            gate.set()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_slow_log_read_is_timeout_not_unavailable_log(tmp_path, monkeypatch):
+    def slow(*_args, **_kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr("jaapje.habit_analysis.read_transcripts", slow)
+
+    async def run():
+        worker, runner, _, _ = setup(tmp_path)
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            status = await runner.trigger()
+            assert status.outcome == "failed"
+            assert status.failure_reason == "timeout"
         finally:
             await runner.close()
             await worker.close()

@@ -23,7 +23,15 @@ from .habit_extraction import (
 )
 from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
-from .memory import AnalysisStatus, HabitsUnreadable, MemoryWorker, merge_habits
+from .memory import (
+    HABIT_STATE_RECORD,
+    AnalysisStatus,
+    AnalysisWrite,
+    HabitsUnreadable,
+    MemoryWorker,
+    analysis_category,
+    merge_habits,
+)
 from .transcript import TranscriptConfig, read_transcripts
 
 
@@ -46,28 +54,11 @@ def next_run(now: datetime) -> datetime:
 
 
 def _reason(value: str | None) -> str:
-    # The SDK class suffix is not arbitrary exception text; normalize it to a
-    # fixed category rather than persisting provider messages or class names.
+    # The SDK class suffix is not arbitrary exception text, but neither is it
+    # a fixed category: never persist provider class names.
     if value and value.startswith("extraction_error:"):
         return "extraction_provider_error"
-    allowed = {
-        "extraction_timeout",
-        "invalid_configuration",
-        "prompt_budget_exceeded",
-        "malformed_schema",
-        "missing_mission",
-        "state_corrupt",
-        "split_topic",
-        "undecodable",
-        "timeout",
-        "busy",
-        "unavailable",
-        "record_changed",
-        "storage_error",
-        "outcome_uncertain",
-        "analysis_cancelled",
-    }
-    return value if value in allowed else "analysis_failure"
+    return analysis_category(value) or "analysis_failure"
 
 
 type StartResult = Literal[
@@ -104,7 +95,7 @@ class HabitAnalysis:
         self._clock = clock
         self._sleep = sleep
         self._lock = asyncio.Lock()
-        self._status = AnalysisStatus()
+        self._status: AnalysisStatus = AnalysisStatus()
         self._attempt_failure_streak = 0
         self._ready = False
         self._stopping = False
@@ -159,8 +150,24 @@ class HabitAnalysis:
             self._health.habit_analysis(self._status, state=self._state())
 
     async def _persist(self) -> bool:
-        result = await self._memory.write_analysis_state(self._status)
-        if result.status != "ok":
+        return self._committed(await self._memory.write_analysis_state(self._status))
+
+    def _committed(self, written: AnalysisWrite) -> bool:
+        if written == "ok":
+            self._refresh()
+            return True
+        if written == "busy":
+            # Nothing was written, so durable state is intact and analysis stays
+            # available. The run is no better than its durable admission.
+            self._status = replace(
+                self._status,
+                outcome="failed",
+                failure_reason=self._status.failure_reason
+                if self._status.outcome == "failed"
+                else "busy",
+                failure_streak=max(self._status.failure_streak, self._attempt_failure_streak),
+            )
+        else:
             self._state_available = False
             self._status = replace(
                 self._status,
@@ -168,10 +175,8 @@ class HabitAnalysis:
                 failure_reason="analysis_state_unavailable",
                 failure_streak=max(self._status.failure_streak, self._attempt_failure_streak),
             )
-            self._refresh()
-            return False
         self._refresh()
-        return True
+        return False
 
     def request_run(self) -> StartResult:
         if self._stopping:
@@ -215,66 +220,92 @@ class HabitAnalysis:
             self._timer = None
 
     async def trigger(self) -> AnalysisStatus:
-        async with self._lock:
-            if self._stopping or not self.enabled or not self._ready or not self._state_available:
-                return self._status
-            now = self._clock().astimezone(LOCAL_ZONE)
-            today = now.date()
-            if self._status.attempt_date is not None and self._status.attempt_date >= today:
-                return self._status
-            self._active = asyncio.current_task()
-            previous = self._status
-            self._attempt_failure_streak = previous.failure_streak + 1
-            # Pessimistic durable admission: a crash cannot erase a failed night.
-            self._status = replace(
-                previous,
-                attempt_at=now,
-                attempt_date=today,
-                attempt_cutoff=today,
-                outcome="running",
-                failure_streak=previous.failure_streak + 1,
-                failure_reason="analysis_interrupted",
-                published=(),
-                failed=(),
-                uncertain=(),
-                rejections=(),
-            )
-            try:
-                if not await self._persist():
-                    return self._status
-                await self._analyse(today, previous)
-            except asyncio.CancelledError:
-                self._status = replace(
-                    self._status, outcome="failed", failure_reason="analysis_cancelled"
-                )
-                # An already submitted native publication may settle; the worker
-                # bars racing mutations. Never describe that outcome as absent.
-                if self._memory.snapshot()["unsettled_writes"]:
-                    self._status = replace(
-                        self._status, uncertain=self._publishing or ("state/habits.md",)
-                    )
-                await self._persist()
-                raise
-            except MissionError:
-                self._status = replace(
-                    self._status, outcome="failed", failure_reason="missing_mission"
-                )
-                await self._persist()
-            except OSError:
-                self._status = replace(
-                    self._status, outcome="failed", failure_reason="diagnostic_log_unavailable"
-                )
-                await self._persist()
-            except Exception:
-                self._status = replace(
-                    self._status, outcome="failed", failure_reason="analysis_failure"
-                )
-                await self._persist()
-            finally:
-                self._active = None
-                self._publishing = ()
-                self._refresh()
+        try:
+            async with self._lock:
+                return await self._attempt()
+        finally:
+            # After release: health must not keep reporting a finished run.
+            self._refresh()
+
+    async def _attempt(self) -> AnalysisStatus:
+        if self._stopping or not self.enabled or not self._ready or not self._state_available:
             return self._status
+        now = self._clock().astimezone(LOCAL_ZONE)
+        today = now.date()
+        if self._status.attempt_date is not None and self._status.attempt_date >= today:
+            return self._status
+        assert self._persistence is not None
+        self._active = asyncio.current_task()
+        previous = self._status
+        self._attempt_failure_streak = previous.failure_streak + 1
+        # Healthy runs cover their window; only failed nights since the last
+        # one leave source days uncovered (before any healthy run, back to the
+        # first failed window, recorded at its admission).
+        uncovered = (
+            previous.covered_cutoff
+            if previous.covered_cutoff is not None
+            else previous.window_start
+        )
+        rolling = today - timedelta(days=28)
+        requested = min(rolling, uncovered) if uncovered is not None else rolling
+        retention = today - timedelta(days=self._persistence.retention_days)
+        # Pessimistic durable admission: a crash cannot erase a failed night.
+        self._status = replace(
+            previous,
+            attempt_at=now,
+            attempt_date=today,
+            attempt_cutoff=today,
+            window_start=max(requested, retention),
+            retention_gap=requested < retention,
+            outcome="running",
+            failure_streak=previous.failure_streak + 1,
+            failure_reason="analysis_interrupted",
+            published=(),
+            failed=(),
+            uncertain=(),
+            rejections=(),
+        )
+        try:
+            written = await self._memory.write_analysis_state(self._status)
+            if written == "busy":
+                # Refused before anything was written: the date stays
+                # unclaimed; the timer re-admits at its next minute check.
+                self._status = replace(previous, outcome="busy")
+                return self._status
+            if not self._committed(written):
+                return self._status
+            await self._analyse(today, previous)
+        except asyncio.CancelledError:
+            # A submitted native publication may settle; the worker bars
+            # racing mutations. Never describe that outcome as absent.
+            self._status = replace(
+                self._status,
+                outcome="failed",
+                failure_reason="analysis_cancelled",
+                uncertain=self._publishing,
+            )
+            await self._persist()
+            raise
+        except MissionError:
+            self._status = replace(self._status, outcome="failed", failure_reason="missing_mission")
+            await self._persist()
+        except TimeoutError:
+            self._status = replace(self._status, outcome="failed", failure_reason="timeout")
+            await self._persist()
+        except OSError:
+            self._status = replace(
+                self._status, outcome="failed", failure_reason="diagnostic_log_unavailable"
+            )
+            await self._persist()
+        except Exception:
+            self._status = replace(
+                self._status, outcome="failed", failure_reason="analysis_failure"
+            )
+            await self._persist()
+        finally:
+            self._active = None
+            self._publishing = ()
+        return self._status
 
     async def _analyse(self, cutoff: date, previous: AnalysisStatus) -> None:
         snapshot = await self._memory.read_habits()
@@ -284,25 +315,15 @@ class HabitAnalysis:
             )
             await self._persist()
             return
-        assert self._persistence is not None
+        assert self._persistence is not None and self._status.window_start is not None
         persistence = self._persistence
-        rolling = cutoff - timedelta(days=28)
-        uncovered = previous.success_cutoff
-        if uncovered is None and previous.failure_streak:
-            uncovered = previous.window_start or previous.attempt_cutoff
-        requested = min(rolling, uncovered) if uncovered is not None else rolling
-        retention = cutoff - timedelta(days=self._persistence.retention_days)
         domain_floor = snapshot.state.scope_floors.get("habits")
-        floor = domain_floor + timedelta(days=1) if domain_floor is not None else retention
-        start = max(requested, retention, floor)
+        start = self._status.window_start
+        if domain_floor is not None:
+            start = max(start, domain_floor + timedelta(days=1))
         self._status = replace(
-            self._status,
-            generation=snapshot.state.generation,
-            window_start=start,
-            retention_gap=requested < retention,
+            self._status, generation=snapshot.state.generation, window_start=start
         )
-        if not await self._persist():
-            return
         mission, log = await blocking(
             lambda: (
                 read_mission(self._mission),
@@ -321,15 +342,12 @@ class HabitAnalysis:
         )
         self._status = replace(
             self._status,
-            generation=snapshot.state.generation,
-            window_start=start,
-            retention_gap=requested < retention,
             skipped_lines=log.skipped_lines,
             sequence_gaps=log.sequence_gaps,
             damaged_turns=log.damaged_turns,
         )
         if log.completed_user_turns < 10 or len(log.source_dates) < 3:
-            await self._skip("skipped_insufficient_evidence", previous)
+            await self._skip("skipped_insufficient_evidence", previous, cutoff)
             return
         client = self._client_factory()
         cleanup = Cleanup()
@@ -337,9 +355,12 @@ class HabitAnalysis:
             extraction = await extract_habits(client, snapshot, log, mission, cutoff, self._config)
         finally:
             # Both SDK handles are independently attempted, even on cancellation
-            # or a broken async closer. Native close cannot stall the event loop.
-            await cleanup.run("analysis async client", client.aio.aclose())
-            await cleanup.run("analysis sync client", blocking(client.close))
+            # during either stage or a broken async closer. Native close cannot
+            # stall the event loop.
+            try:
+                await cleanup.run("analysis async client", client.aio.aclose())
+            finally:
+                await cleanup.run("analysis sync client", blocking(client.close))
         if cleanup.errors:
             raise ExceptionGroup("analysis client cleanup failed", cleanup.errors)
         current = asyncio.current_task()
@@ -355,30 +376,35 @@ class HabitAnalysis:
         reasons = Counter(extraction.rejection_counts()) + Counter(plan.rejection_counts())
         self._status = replace(self._status, rejections=tuple(sorted(reasons.items())))
         if not plan.accepted:
-            await self._skip("skipped_no_eligible_candidates", previous)
+            await self._skip("skipped_no_eligible_candidates", previous, cutoff)
             return
         if self._stopping:
             raise asyncio.CancelledError
-        self._publishing = tuple(f"habits/{topic}" for topic in sorted(plan.texts)) + (
-            "state/habits.md",
-        )
+        records = tuple(f"habits/{topic}" for topic in sorted(plan.texts)) + (HABIT_STATE_RECORD,)
         # Journal the intent before handing work to a native thread. A crash or
         # shutdown cannot erase uncertainty about topics already being written.
-        self._status = replace(self._status, uncertain=self._publishing)
+        self._status = replace(self._status, uncertain=records)
         if not await self._persist():
             return
         if self._stopping:
             raise asyncio.CancelledError
-        publication = await self._memory.publish_habits(plan)
+
+        def abandoned(started: bool) -> None:
+            if not started:
+                self._publishing = ()  # withdrawn from the queue: nothing written
+
+        self._publishing = records
+        publication = await self._memory.publish_habits(plan, abandoned=abandoned)
         if publication.outcome == "uncertain" and not publication.uncertain:
-            publication = replace(publication, uncertain=self._publishing)
-        self._publishing = ()
+            publication = replace(publication, uncertain=records)
+        self._publishing = publication.uncertain
         success = publication.outcome in {"published", "unchanged"}
         self._status = replace(
             self._status,
             outcome="success" if success else "failed",
             success_at=self._clock() if success else previous.success_at,
             success_cutoff=cutoff if success else previous.success_cutoff,
+            covered_cutoff=cutoff if success else previous.covered_cutoff,
             failure_streak=0 if success else self._status.failure_streak,
             failure_reason=None if success else _reason(publication.reason),
             published=publication.published,
@@ -387,10 +413,11 @@ class HabitAnalysis:
         )
         await self._persist()
 
-    async def _skip(self, outcome: str, previous: AnalysisStatus) -> None:
+    async def _skip(self, outcome: str, previous: AnalysisStatus, cutoff: date) -> None:
         self._status = replace(
             self._status,
             outcome=outcome,
+            covered_cutoff=cutoff,
             failure_streak=previous.failure_streak,
             failure_reason=previous.failure_reason,
         )
