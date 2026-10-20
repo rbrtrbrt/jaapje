@@ -17,8 +17,9 @@ successor, counting only evidence dated after its activation.
 """
 
 import hashlib
+import re
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from types import MappingProxyType
@@ -195,6 +196,94 @@ def protected_habit_lines(snapshot: HabitSnapshot) -> tuple[ProtectedLine, ...]:
     )
 
 
+@dataclass(frozen=True)
+class HabitTarget:
+    """An unmarked machine habit that NONE/UPDATE/CONFLICT may target."""
+
+    habit_id: str
+    topic: str
+    key: str
+    text: str
+    state: HabitState
+    challenges: str | None
+    dates: tuple[date, ...]
+
+
+def habit_targets(snapshot: HabitSnapshot) -> tuple[HabitTarget, ...]:
+    """Every line the merge accepts as a target, in topic and line order."""
+    parsed = {file.topic.name: parse_topic(file.text) for file in snapshot.topics}
+    return tuple(
+        HabitTarget(
+            habit.habit_id,
+            habit.topic,
+            habit.key,
+            habit.text,
+            habit.state,
+            habit.challenges,
+            tuple(sorted(habit.dates)),
+        )
+        for habit in _machine_habits(parsed)
+    )
+
+
+_ALLOCATED = re.compile(r"h([0-9]+)")
+
+
+def allocate_habit_ids(snapshot: HabitSnapshot, count: int) -> tuple[str, ...]:
+    """``count`` fresh ``h<N>`` ids for ADD/CONFLICT ``new_id``s, numbered
+    above every id the topics (marked lines included) or the analysis state
+    know, so a deleted habit's id is never reused."""
+    known = set(habit_identities(file.text for file in snapshot.topics)) | set(
+        snapshot.state.habits
+    )
+    start = max((int(match[1]) for i in known if (match := _ALLOCATED.fullmatch(i))), default=0)
+    return tuple(f"h{number}" for number in range(start + 1, start + 1 + count))
+
+
+def _machine_habits(parsed: Mapping[str, Sequence[HabitLine]]) -> Iterator[_Habit]:
+    """Unmarked lines with usable replay metadata whose id is unique."""
+    ids = Counter(
+        line.metadata.habit_id for lines in parsed.values() for line in lines if line.metadata
+    )
+    for topic, lines in parsed.items():
+        for line in lines:
+            if line.marker is None and line.metadata and ids[line.metadata.habit_id] == 1:
+                habit = _habit(topic, line)
+                if habit is not None:
+                    yield habit
+
+
+def habit_protection_reason(
+    protected: Sequence[ProtectedLine], observation: HabitObservation
+) -> RejectionReason | None:
+    """Shared extraction/merge protection checks; no mutation or evidence counting."""
+    ids = {line.habit_id for line in protected if line.habit_id}
+    if observation.target in ids:
+        return "protected_target"
+    keys = {line.key for line in protected if line.key}
+    if observation.pattern_key in keys or observation.new_id in ids:
+        return "protected_identity"
+    if normalize_text(observation.text) in {normalize_text(p.text) for p in protected}:
+        return "protected_text"
+    relations = observation.relations
+    lines = {line.line_id: line for line in protected}
+    if lines.keys() - relations.keys():
+        return "missing_assessment"
+    if relations.keys() - lines.keys() or not set(relations.values()) <= _RELATIONS:
+        return "inconsistent_assessment"
+    if "uncertain" in relations.values():
+        return "uncertain_assessment"
+    for line_id, relation in relations.items():
+        match lines[line_id].marker, relation:
+            case "authoritative", "same" | "contradicts":
+                return "protected_conflict"
+            case "rejected", "same":
+                return "rejected_match"
+            case _:
+                pass
+    return None
+
+
 def _revision(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
@@ -242,13 +331,9 @@ class _Merge:
         all_lines = [line for lines in self.parsed.values() for line in lines]
         ids = Counter(line.metadata.habit_id for line in all_lines if line.metadata)
         self.known: set[str] = set(ids) | set(snapshot.state.habits)
-        self.habits: dict[str, _Habit] = {}
-        for topic, lines in self.parsed.items():
-            for line in lines:
-                if line.marker is None and line.metadata and ids[line.metadata.habit_id] == 1:
-                    habit = _habit(topic, line)
-                    if habit is not None:
-                        self.habits[habit.habit_id] = habit
+        self.habits: dict[str, _Habit] = {
+            habit.habit_id: habit for habit in _machine_habits(self.parsed)
+        }
         self.texts: set[str] = {
             line.normalized for line in all_lines if line.marker is None and line.normalized
         }
@@ -293,9 +378,7 @@ class _Merge:
             return "invalid"
         if max(events.values()) >= self.cutoff:
             return "future_evidence"
-        if reason := self._protection(observation):
-            return reason
-        if reason := self._assessment(observation.relations):
+        if reason := habit_protection_reason(self.protected, observation):
             return reason
         if reason := self._target(observation):
             return reason
@@ -305,35 +388,6 @@ class _Merge:
             if not events:
                 return "before_floor"
         return events
-
-    def _protection(self, observation: HabitObservation) -> RejectionReason | None:
-        ids = {line.habit_id for line in self.protected if line.habit_id}
-        if observation.target in ids:
-            return "protected_target"
-        keys = {line.key for line in self.protected if line.key}
-        if observation.pattern_key in keys or observation.new_id in ids:
-            return "protected_identity"
-        if normalize_text(observation.text) in {normalize_text(p.text) for p in self.protected}:
-            return "protected_text"
-        return None
-
-    def _assessment(self, relations: Mapping[str, str]) -> RejectionReason | None:
-        lines = {line.line_id: line for line in self.protected}
-        if lines.keys() - relations.keys():
-            return "missing_assessment"
-        if relations.keys() - lines.keys() or not set(relations.values()) <= _RELATIONS:
-            return "inconsistent_assessment"
-        if "uncertain" in relations.values():
-            return "uncertain_assessment"
-        for line_id, relation in relations.items():
-            match lines[line_id].marker, relation:
-                case "authoritative", "same" | "contradicts":
-                    return "protected_conflict"
-                case "rejected", "same":
-                    return "rejected_match"
-                case _:
-                    pass
-        return None
 
     def _target(self, observation: HabitObservation) -> RejectionReason | None:
         if observation.operation == "ADD":
