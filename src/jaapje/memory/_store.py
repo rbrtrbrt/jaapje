@@ -16,6 +16,7 @@ from pathlib import Path
 from ..provenance import CallContext
 from ._admin import AdminDomain, RawRecord, overview, read_raw
 from ._admin_edit import AdminCommand, ResetDomain, apply_admin
+from ._analysis_state import AnalysisStatus, read_status, write_status
 from ._books import NAMESPACE as BOOKS_NAMESPACE
 from ._books import UpdateBookProgress, validate_book_progress, write_book_progress
 from ._calendar import local_date
@@ -206,6 +207,16 @@ class MemoryStore:
         # habits/) before the plan ran.
         failure = self._locked(publish, domain="habits")
         return reports[0] if reports else HabitPublication("failed", reason=failure.status)
+
+    def read_analysis_state(self) -> AnalysisStatus:
+        return read_status(self.state_dir)
+
+    def write_analysis_state(self, status: AnalysisStatus) -> MemoryResult:
+        def write(_root_fd: int) -> MemoryResult:
+            write_status(self.state_dir, status)
+            return MemoryResult(status="ok", message="")
+
+        return self._locked(write, domain=None)
 
     def apply(self, command: MemoryCommand, context: CallContext) -> MemoryResult:
         """Validate the complete request, then publish under the writer lock.

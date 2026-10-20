@@ -128,6 +128,18 @@ only through exported `NRC_USERNAME` and `NRC_PASSWORD` environment variables;
 they are not needed by the voice agent. Never commit credentials or
 browser-authentication state. See [`providers/nrc/README.md`](providers/nrc/README.md).
 
+### Nightly habit learning
+
+The SSD diagnostic profile enables a startup-owned nightly analysis at 03:00
+Europe/Amsterdam, independent of Live reconnects. One late catch-up is allowed;
+there are no same-night retries. Existing memory remains readable with
+`--no-transcripts`. `--habit-analysis-model` selects the non-Live text model and
+`--habit-mission` selects the editable mission. The job sends permitted diagnostic
+text and the habit snapshot to Gemini, validates all output, and publishes through
+the serialized memory worker. Three failed nights leave a durable administrator
+health alert; healthy low-evidence skips do not clear it. See
+[nightly operations and acceptance limits](docs/issue-34-runtime-operations.md#issue-53-supervised-nightly-habit-analysis).
+
 ## Project structure
 
 ```

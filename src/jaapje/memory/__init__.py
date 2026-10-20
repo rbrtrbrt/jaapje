@@ -11,6 +11,7 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 
 from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
 from ._admin_edit import AdminCommand, EditRecord, MarkLine, RenamePerson, ResetDomain, ResetRecord
+from ._analysis_state import AnalysisStatus
 from ._books import UpdateBookProgress
 from ._habit_merge import MAX_TEXT as MAX_HABIT_TEXT
 from ._habit_merge import (
@@ -43,6 +44,7 @@ __all__ = [
     "ROOT_FILES",
     "AdminDomain",
     "AdminCommand",
+    "AnalysisStatus",
     "EditRecord",
     "MarkLine",
     "RenamePerson",

@@ -10,6 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from dotenv import load_dotenv
+from google import genai
 from google.genai import types
 
 from .admin import DEFAULT_INTERFACE, DEFAULT_PORT, AdminPanel
@@ -18,6 +19,9 @@ from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
 from .config import ConfigurationError, GateConfig, HardwareConfig
 from .console import ConsoleSink
+from .habit_analysis import HabitAnalysis
+from .habit_extraction import DEFAULT_MODEL as ANALYSIS_MODEL
+from .habit_extraction import MISSION_PATH, ExtractionConfig
 from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
 from .memory import MemoryStore, MemoryWorker
@@ -160,6 +164,17 @@ async def main_async() -> None:
         help="operational memory state, e.g. note-number allocation (then "
         "JAAPJE_MEMORY_STATE_DIR in .env; default: <memory root>/.state)",
     )
+    parser.add_argument(
+        "--habit-analysis-model",
+        default=os.getenv("JAAPJE_HABIT_ANALYSIS_MODEL", ANALYSIS_MODEL),
+        help="non-Live nightly text model; no automatic fallback or same-night retry",
+    )
+    parser.add_argument(
+        "--habit-mission",
+        type=Path,
+        default=Path(os.getenv("JAAPJE_HABIT_MISSION") or MISSION_PATH),
+        help="editable nightly scope guidance, read afresh every run",
+    )
     persistence = parser.add_mutually_exclusive_group()
     persistence.add_argument(
         "--transcript-dir",
@@ -240,7 +255,11 @@ def transcript_config(args: argparse.Namespace) -> TranscriptConfig | None:
     return None
 
 
-async def _run_monitored_session(agent: JaapjeAgent, convergence: AECConvergenceMonitor) -> None:
+async def _run_monitored_session(
+    agent: JaapjeAgent,
+    convergence: AECConvergenceMonitor,
+    analysis_task: asyncio.Task[None] | None = None,
+) -> None:
     """Own hardware assurance across all provider sessions, including backoff."""
     agent.hal.set_model_audio_observer(convergence.observe)
     agent.health.aec_convergence("monitoring", emitted_seconds=convergence.emitted_seconds)
@@ -266,8 +285,13 @@ async def _run_monitored_session(agent: JaapjeAgent, convergence: AECConvergence
     cleanup = Cleanup()
     try:
         watched = {monitor, voice}
+        if analysis_task is not None:
+            watched.add(analysis_task)
         while True:
             done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+            if analysis_task is not None and analysis_task in done:
+                analysis_task.result()
+                raise RuntimeError("habit analysis supervisor stopped unexpectedly")
             # Inspect hardware first even if voice completion races its result.
             if monitor in done:
                 monitor.result()
@@ -315,6 +339,8 @@ async def _run(args: argparse.Namespace) -> None:
     agent: JaapjeAgent | None = None
     panel: AdminPanel | None = None
     health_task: asyncio.Task[None] | None = None
+    analysis: HabitAnalysis | None = None
+    analysis_task: asyncio.Task[None] | None = None
     primary: BaseException | None = None
     cleanup = Cleanup()
     loop = asyncio.get_running_loop()
@@ -322,6 +348,8 @@ async def _run(args: argparse.Namespace) -> None:
     installed: list[signal.Signals] = []
 
     def stop() -> None:
+        if analysis is not None:
+            analysis.request_shutdown()
         if agent is not None:
             agent.request_shutdown()
         elif current is not None:
@@ -343,7 +371,9 @@ async def _run(args: argparse.Namespace) -> None:
         personality = Path(os.getenv("PERSONALITY_PATH", str(PERSONALITY_PATH))).read_text(
             encoding="utf-8"
         )
-        logger.info("[Jaapje] Gemini model: %s; google-genai: %s", args.model, version("google-genai"))
+        logger.info(
+            "[Jaapje] Gemini model: %s; google-genai: %s", args.model, version("google-genai")
+        )
         hardware_config = HardwareConfig(xvf_host_path=resolve_xvf_host_path(args.xvf_host_path))
         try:
             preflight = preflight_hardware(hardware_config)
@@ -376,6 +406,16 @@ async def _run(args: argparse.Namespace) -> None:
             persistence.profile if persistence else "disabled",
             "enabled" if persistence and persistence.learning else "disabled",
         )
+        analysis = HabitAnalysis(
+            memory,
+            persistence,
+            lambda: genai.Client(api_key=api_key),
+            health=health,
+            mission=args.habit_mission.expanduser(),
+            extraction_config=ExtractionConfig(model=args.habit_analysis_model),
+        )
+        await analysis.initialize()
+        analysis_task = asyncio.create_task(analysis.serve(), name="habit-analysis")
         transcript = ConversationTranscript(writer)
         gate = None
         if not args.no_barge_in_gate:
@@ -431,7 +471,7 @@ async def _run(args: argparse.Namespace) -> None:
             panel = AdminPanel(health, agent.health_snapshot, memory, loop=loop)
             panel.start(args.admin_interface, args.admin_port)
         health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
-        await _run_monitored_session(agent, preflight.convergence)
+        await _run_monitored_session(agent, preflight.convergence, analysis_task)
     except asyncio.CancelledError:
         # SIGINT/SIGTERM before session startup are also operator shutdown.
         pass
@@ -440,6 +480,8 @@ async def _run(args: argparse.Namespace) -> None:
         health.fault("runtime_failure")
         logger.error("[Jaapje] Runtime gestopt (%s)", type(exc).__name__)
     finally:
+        if analysis is not None:
+            await cleanup.run("habit analysis", analysis.close(), timeout=7.0)
         if agent is not None:
             await cleanup.run("agent shutdown", agent.shutdown(), timeout=7.0)
         elif hal is not None:

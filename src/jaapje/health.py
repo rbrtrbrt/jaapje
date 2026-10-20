@@ -4,9 +4,12 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from .capture import CapturedAudio
+
+if TYPE_CHECKING:
+    from .memory import AnalysisStatus
 
 HEALTH_REPORT_INTERVAL_SECONDS = 60.0
 FAULT_RECOVERY_SECONDS = 60.0
@@ -41,6 +44,7 @@ class RuntimeHealth:
         self._aec_emitted_seconds: float | None = None
         self._admin_state: AdminPanelState = "not_started"
         self._admin_reason: str | None = None
+        self._analysis: dict[str, object] = {"state": "not_started", "alert": False}
 
     def connection(self, state: str) -> None:
         if state not in CONNECTION_STATES:
@@ -91,6 +95,12 @@ class RuntimeHealth:
             self._admin_state = state
             self._admin_reason = None if reason is None else _category(reason)
 
+    def habit_analysis(self, status: AnalysisStatus, *, state: str) -> None:
+        if state not in {"idle", "running", "disabled", "stopped", "unavailable"}:
+            raise ValueError("unsupported analysis state")
+        with self._lock:
+            self._analysis = {**status.snapshot(), "state": state}
+
     def snapshot(self, final: bool = False) -> dict[str, object]:
         now = self._clock_ns()
         cutoff = now - int(FAULT_RECOVERY_SECONDS * 1_000_000_000)
@@ -100,7 +110,11 @@ class RuntimeHealth:
                 "connection": self._connection,
                 "state": (
                     "degraded"
-                    if self._faults or self._aec_state == "failed" or self._admin_state == "failed"
+                    if self._faults
+                    or self._aec_state == "failed"
+                    or self._admin_state == "failed"
+                    or self._analysis.get("alert")
+                    or self._analysis.get("state") == "unavailable"
                     else "healthy"
                 ),
                 "final": final,
@@ -114,4 +128,5 @@ class RuntimeHealth:
                     "emitted_seconds": self._aec_emitted_seconds,
                 },
                 "admin_panel": {"state": self._admin_state, "reason": self._admin_reason},
+                "habit_analysis": dict(self._analysis),
             }

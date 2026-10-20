@@ -294,6 +294,77 @@ This was a provider failure, not a successful semantic evaluation; no retry was
 made, and every temporary input/memory file remained byte-identical.
 
 
+## Issue #53: supervised nightly habit analysis
+
+Startup owns one `HabitAnalysis.serve()` task independently of Live reconnects.
+Only the diagnostic SSD profile enables learning; opt-out and the ordinary
+30-day transcript profile leave existing memory reads enabled. At 03:00
+Europe/Amsterdam the runner claims the current local date durably. A late
+restart runs one current-date catch-up, never one call per missed night.
+An attempt (including failure or healthy skip) consumes that date; there are no
+same-night automatic retries. A manual run before 03:00 also consumes that date.
+`--habit-analysis-model` / `JAAPJE_HABIT_ANALYSIS_MODEL` selects the non-Live
+model (default `gemini-3.8-flash`); `--habit-mission` /
+`JAAPJE_HABIT_MISSION` selects the mission, read afresh on every run.
+
+The exclusive source cutoff is the local midnight immediately preceding the
+run, frozen even if extraction crosses another midnight. Interpretation uses
+28 local dates plus uncovered dates since the last successful cutoff (or first
+failed window), bounded by diagnostic retention and the whole-domain reset
+floor. Per-topic/key reset floors remain enforced in validation/merge; all reset
+generations and all six topic revisions are revalidated at publication.
+Retention clipping, skipped lines, sequence gaps and excluded damaged turns
+remain administrator diagnostics, not evidence. Fewer than 10 distinct completed
+user turns or fewer than three source dates yields healthy
+`skipped_insufficient_evidence`; no accepted candidates yields healthy
+`skipped_no_eligible_candidates`. These skips preserve the failure streak and
+last failure reason. Candidate rejection/markers are not run failures.
+
+The runner uses the same `HabitSnapshot` for extraction, validation, merge and
+publication. All chunks must validate before any publication. Durable
+`habit-analysis.md` in the configured operational state directory is separate
+from `habits.md` (identity/replay/reset state). It stores attempt/success cutoffs,
+window start, observed reset generation, failure streak/category, publication
+results and rejection/loss counts. An admitted interrupted attempt counts once
+and is not retried on same-date restart. Corrupt/unavailable scheduler state
+disables further analysis rather than inventing success. Three failures set a
+persistent `habit_analysis.alert` and degrade runtime health; only actual success
+clears it. Nothing is spoken to the user.
+
+Administrator integration must marshal onto the application event loop.
+`request_run()` immediately returns `started`, `busy`, `already_attempted`,
+`disabled`, `stopped` or `unavailable`; the runner owns and supervises the
+resulting manual task. `snapshot()` immediately exposes running and durable
+sanitized status. `await trigger()` is the same serialized runner for direct
+administrator scripts/tests. `initialize()` precedes either entry point.
+Shutdown first calls `request_shutdown()` (closing publication admission),
+then awaits `close()`: analysis is cancelled and both text-client handles are
+independently closed with bounded cleanup. Already-started native writes may
+settle; unsettled publication is reported uncertain, never described as absent,
+and `MemoryWorker` prevents racing writers until it settles.
+
+**Acceptance limit:** automated fixtures and copied synthetic logs are not real
+user-log validation. No real personal log or memory is read or changed by this
+ticket's smoke. Real-log threshold usefulness, Dutch ASR/semantic quality,
+caregiver inspection and live spoken recall/write/reconnect remain human
+acceptance: select permitted real SSD logs, inspect the #32 mission's proposals
+and rejection categories, and confirm the next Live connection recalls only
+active permitted habits. Provider errors are failed runs, not semantic passes.
+Hardware/audio `task check` is reserved for the integration owner, serially.
+
+Administrator-triggered API smoke (2026-10-20) used a temporary copy of the
+21-completed-turn, three-date synthetic diagnostic fixture, copied fixture
+memory, the current reviewed #32 mission copied from the integration checkout,
+and the configured real Gemini key loaded only inside the throwaway process.
+`request_run()` returned `started`; the actual runner completed with **failed /
+`extraction_provider_error`**, streak 1, no published/failed/uncertain topics,
+and no success cutoff. No retry was made. The sanitized runner deliberately
+does not retain the raw provider message/class; this is evidence of the
+administrator/extraction/failure-persistence path, **not** a successful Gemini
+semantic or real-log acceptance. All writes were confined to temporary memory
+and operational state; real memory, real logs and hardware were untouched.
+
+
 ## Health and recovery
 
 `[Health]` log messages contain structured JSON approximately every 30 seconds and

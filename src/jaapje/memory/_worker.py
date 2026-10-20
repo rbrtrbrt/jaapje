@@ -19,6 +19,7 @@ from typing import Any, Literal
 from ..provenance import CallContext
 from ._admin import AdminDomain, RawRecord
 from ._admin_edit import AdminCommand
+from ._analysis_state import AnalysisStatus
 from ._context import UNAVAILABLE_INSTRUCTION
 from ._habit_merge import HabitPlan, HabitSnapshot
 from ._habit_publish import HabitPublication, HabitsUnreadable
@@ -275,6 +276,28 @@ class MemoryWorker:
         except Exception as exc:
             logger.error("[Geheugen] Gewoontes publiceren mislukt (%s)", type(exc).__name__)
             return HabitPublication("uncertain", reason="storage_error")
+
+    async def read_analysis_state(self) -> AnalysisStatus | None:
+        try:
+            return await self._submit(lambda store: store.read_analysis_state(), mutation=False)
+        except Exception:
+            return None
+
+    async def write_analysis_state(self, status: AnalysisStatus) -> MemoryResult:
+        """Scheduler state is not a voice write health channel."""
+        with self._condition:
+            if self._unsettled:
+                return unavailable("busy")
+        try:
+            return await self._submit(
+                lambda store: store.write_analysis_state(status), mutation=True
+            )
+        except _RejectedError as exc:
+            return unavailable(exc.category)
+        except _DeadlineError as exc:
+            return outcome_uncertain() if exc.started else unavailable("timeout")
+        except Exception:
+            return outcome_uncertain()
 
     def instruction_provider(self, base: str) -> Callable[[], Awaitable[str]]:
         """A per-connection ``SystemInstructionProvider``: base personality plus
