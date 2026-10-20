@@ -260,12 +260,40 @@ def reset_domain(domain: AdminDomain) -> str:
     )
 
 
-def mutation_failure(result: MemoryResult, *, submitted: str | None = None) -> str:
-    body = f'<p class="bad">{escape(result.message)}</p>'
-    if result.revision:
-        body += f"<p>Actuele revisie <code>{escape(result.revision)}</code></p>"
-    if submitted is not None:
-        body += f"<h2>Niet opgeslagen voorstel</h2><pre>{escape(submitted)}</pre>"
-    return page(
-        "Wijziging niet opgeslagen", body + '<p><a href="/memory">Actueel overzicht</a></p>'
+def mutation_result(
+    result: MemoryResult,
+    *,
+    submitted: str | None = None,
+    refresh_failed: bool = False,
+) -> str:
+    match result.status:
+        case "ok":
+            title, proposal = "Wijziging opgeslagen", "Ingediend voorstel"
+        case "outcome_uncertain":
+            title, proposal = "Uitkomst onzeker", "Ingediend voorstel — opslag onzeker"
+        case "partial_failure":
+            title, proposal = "Wijziging niet volledig afgerond", "Ingediend voorstel"
+        case _:
+            title, proposal = "Wijziging niet opgeslagen", "Niet opgeslagen voorstel"
+    body = (
+        f'<p role="status" class="{"ok" if result.status == "ok" else "bad"}">'
+        f"{escape(result.message)}</p>"
     )
+    if refresh_failed:
+        body += (
+            "<p>De actuele inhoud kon niet worden herladen. Bovenstaande uitkomst van de "
+            "wijziging blijft gelden. Herlaad de actuele inhoud voordat je een nieuwe "
+            "wijziging indient.</p>"
+        )
+    if result.status == "outcome_uncertain":
+        body += (
+            "<p>Wacht tot de bewerking is afgerond en herlaad de actuele inhoud vóór "
+            "opnieuw indienen. Een timeout draait een gestarte wijziging niet terug.</p>"
+        )
+    if result.revision:
+        body += f"<p>Revisie van de uitkomst <code>{escape(result.revision)}</code></p>"
+    if submitted is not None:
+        body += f"<h2>{proposal}</h2><pre>{escape(submitted)}</pre>"
+    if result.record and "/" in result.record:
+        body += f'<p><a href="{escape(record_href(result.record))}">Herlaad bestand</a></p>'
+    return page(title, body + '<p><a href="/memory">Actueel overzicht</a></p>')

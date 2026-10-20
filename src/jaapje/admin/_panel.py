@@ -18,6 +18,7 @@ import logging
 import socket
 import threading
 from collections.abc import Callable, Coroutine, Mapping
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
@@ -309,21 +310,22 @@ class AdminPanel:
                 if fields.get("confirm") != "reset":
                     raise ValueError("Bevestig de reset; er is niets verwijderd.")
                 domain = unquote(request.path.removeprefix("/reset/"), errors="strict")
-                result = self._on_loop(
-                    lambda: self._memory.admin_apply(ResetDomain(domain, revision))
-                )
-                if result.status == "ok":
-                    return self._overview_result(result)
-                return _result_status(result), _pages.mutation_failure(result)
-            path = unquote(request.path.removeprefix("/memory/"), errors="strict")
-            action = fields["action"]
-            if action in {"pin", "unpin"}:
-                result = self._on_loop(
-                    lambda: self._memory.set_pinned(path, action == "pin", revision=revision)
-                )
+                operation = partial(self._memory.admin_apply, ResetDomain(domain, revision))
+                path = domain
+                action = "reset_domain"
             else:
-                command = _record_command(path, fields)
-                result = self._on_loop(lambda: self._memory.admin_apply(command))
+                path = unquote(request.path.removeprefix("/memory/"), errors="strict")
+                action = fields["action"]
+                if action in {"pin", "unpin"}:
+                    operation = partial(
+                        self._memory.set_pinned,
+                        path,
+                        action == "pin",
+                        revision=revision,
+                    )
+                else:
+                    command = _record_command(path, fields)
+                    operation = partial(self._memory.admin_apply, command)
         except (UnicodeError, ValueError, KeyError) as exc:
             reason = (
                 str(exc)
@@ -331,18 +333,50 @@ class AdminPanel:
                 else ("Ongeldig formulier; heropen het bestand en probeer opnieuw.")
             )
             return HTTPStatus.BAD_REQUEST, _pages.message("Geweigerd", reason)
+        submitted = fields.get("text") if action == "save" else None
+        try:
+            result = self._on_loop(operation)
+        except TimeoutError:
+            # Cancellation cannot roll back a native write already in progress.
+            # Do not offer another write form before the administrator reloads.
+            result = MemoryResult(
+                status="outcome_uncertain",
+                record=path,
+                message="De runtime antwoordde niet op tijd. De wijziging kan al zijn "
+                "uitgevoerd of nog worden afgerond. Wacht en herlaad de actuele inhoud "
+                "voordat je beslist of opnieuw indienen nodig is; herhaal niet blind.",
+            )
+        if result.status == "outcome_uncertain":
+            return _result_status(result), _pages.mutation_result(result, submitted=submitted)
+        if action == "reset_domain":
+            if result.status == "ok":
+                return self._overview_result(result)
+            return _result_status(result), _pages.mutation_result(result)
         if result.status == "ok" and action == "reset":
             return self._overview_result(result)
-        raw = self._on_loop(lambda: self._memory.read_raw(result.record or path))
-        submitted = fields.get("text") if action == "save" else None
+        try:
+            raw = self._on_loop(lambda: self._memory.read_raw(result.record or path))
+        except TimeoutError:
+            return _result_status(result), _pages.mutation_result(
+                result,
+                submitted=submitted,
+                refresh_failed=True,
+            )
         if raw.status == "ok":
             return _result_status(result), _pages.record(raw, result=result, submitted=submitted)
-        return _result_status(result), _pages.mutation_failure(result, submitted=submitted)
+        return _result_status(result), _pages.mutation_result(
+            result,
+            submitted=submitted,
+            refresh_failed=True,
+        )
 
     def _overview_result(self, result: MemoryResult) -> tuple[HTTPStatus, str]:
-        domains = self._on_loop(self._memory.admin_overview)
+        try:
+            domains = self._on_loop(self._memory.admin_overview)
+        except TimeoutError:
+            domains = None
         if domains is None:
-            return HTTPStatus.OK, _pages.message("Reset uitgevoerd", result.message)
+            return HTTPStatus.OK, _pages.mutation_result(result, refresh_failed=True)
         return HTTPStatus.OK, _pages.memory_index(domains, notice=result.message)
 
 

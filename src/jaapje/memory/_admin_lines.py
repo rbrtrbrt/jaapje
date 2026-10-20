@@ -3,6 +3,7 @@
 import re
 from difflib import SequenceMatcher
 
+from ._habits import HabitLine, parse_topic
 from ._markdown import line_prefix
 
 _MARKER = re.compile(r"!!!|xxx(?![0-9a-z])", re.IGNORECASE)
@@ -31,6 +32,83 @@ def mark_line(line: str, action: str) -> str:
     return line[: prefix.body] + "xxx " + line[prefix.body :]
 
 
+def _corresponding(
+    old: list[HabitLine],
+    new: list[HabitLine],
+    *,
+    identities_only: bool = False,
+) -> dict[int, int]:
+    """Match identities first, then unambiguous prose edits, never positions.
+
+    A multi-line replacement can contain insertions or reordered habits. Stable
+    IDs disambiguate even complete rewrites; without one, only a unique best
+    textual match (or a single remaining edit) can inherit rejection.
+    """
+    pairs: dict[int, int] = {}
+    remaining_old = set(range(len(old)))
+    remaining_new = set(range(len(new)))
+    for index, line in enumerate(new):
+        if line.metadata is None:
+            continue
+        matches = [
+            prior
+            for prior in remaining_old
+            if (metadata := old[prior].metadata) is not None
+            and metadata.habit_id == line.metadata.habit_id
+        ]
+        if (
+            len(matches) == 1
+            and sum(
+                item.metadata is not None and item.metadata.habit_id == line.metadata.habit_id
+                for item in new
+            )
+            == 1
+        ):
+            pairs[index] = matches[0]
+            remaining_old.remove(matches[0])
+            remaining_new.remove(index)
+    if identities_only:
+        return pairs
+
+    # Explicit submitted rejections claim their predecessor before unmarked
+    # insertions can do so. Never infer correspondence between different IDs.
+    for rejected in (True, False):
+        scores = {
+            (prior, index): SequenceMatcher(
+                None,
+                old[prior].normalized,
+                new[index].normalized,
+                autojunk=False,
+            ).ratio()
+            for prior in remaining_old
+            for index in remaining_new
+            if old[prior].metadata is None
+            and new[index].metadata is None
+            and (new[index].marker == "rejected") == rejected
+            and (not rejected or old[prior].marker == "rejected")
+        }
+        for (prior, index), score in sorted(scores.items(), key=lambda item: -item[1]):
+            if prior not in remaining_old or index not in remaining_new:
+                continue
+            explicit_pair = rejected and len(scores) == 1
+            if (score < 0.4 and not explicit_pair) or any(
+                other_score >= score and (other_prior == prior or other_index == index)
+                for (other_prior, other_index), other_score in scores.items()
+                if (other_prior, other_index) != (prior, index)
+                and other_prior in remaining_old
+                and other_index in remaining_new
+            ):
+                continue
+            pairs[index] = prior
+            remaining_old.remove(prior)
+            remaining_new.remove(index)
+    if len(remaining_old) == len(remaining_new) == 1:
+        prior, index = next(iter(remaining_old)), next(iter(remaining_new))
+        if old[prior].metadata is None and new[index].metadata is None:
+            pairs[index] = prior
+    return pairs
+
+
 def mark_changed(previous: str, submitted: str) -> str:
     """Keep unchanged physical lines byte-for-byte, including their terminators.
 
@@ -47,6 +125,8 @@ def mark_changed(previous: str, submitted: str) -> str:
         [_body(line) for line in new],
         autojunk=False,
     )
+    parsed_old, parsed_new = list(parse_topic(previous)), list(parse_topic(submitted))
+    identities = _corresponding(parsed_old, parsed_new, identities_only=True)
     for kind, first, last, start, end in matcher.get_opcodes():
         if kind == "equal":
             for index, line in enumerate(old[first:last], start=start):
@@ -54,9 +134,15 @@ def mark_changed(previous: str, submitted: str) -> str:
                     line += "\r\n" if new[index].endswith("\r\n") else "\n"
                 result.append(line)
             continue
-        for index, line in enumerate(new[start:end]):
+        # Limit prose matching to the replacement block; stable IDs also match
+        # moved lines outside it. Equal lines retain their exact original bytes.
+        local = _corresponding(parsed_old[first:last], parsed_new[start:end])
+        for index, line in enumerate(new[start:end], start=start):
             prefix = line_prefix(_body(line))
-            prior = old[first + index] if first + index < last else ""
+            prior_index = identities.get(index)
+            if prior_index is None and index - start in local:
+                prior_index = first + local[index - start]
+            prior = old[prior_index] if prior_index is not None else ""
             if line.endswith("\n"):
                 ending = (
                     "\r\n" if prior.endswith("\r\n") else "\n" if prior.endswith("\n") else newline

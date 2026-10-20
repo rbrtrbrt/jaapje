@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import fcntl
 import http.client
+import threading
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, date, datetime
 from html.parser import HTMLParser
@@ -12,7 +13,7 @@ from urllib.parse import quote, urlencode
 
 import pytest
 
-from jaapje.admin import AdminPanel
+from jaapje.admin import AdminPanel, _panel
 from jaapje.health import RuntimeHealth
 from jaapje.memory import (
     EditRecord,
@@ -152,6 +153,56 @@ def test_noop_save_preserves_all_bytes_and_only_inserted_lines_gain_authority(
     assert parse_topic(path.read_bytes().decode())[2].prefix.marker == "authoritative"
 
 
+@pytest.mark.parametrize("with_ids", [False, True])
+@pytest.mark.parametrize("explicit_rejection", [False, True])
+def test_multiline_edit_keeps_rejection_on_corresponding_habit(
+    store: MemoryStore,
+    with_ids: bool,
+    explicit_rejection: bool,
+) -> None:
+    metadata = " <!-- habit:id=h1; key=old; dates=2026-10-18; state=active -->" if with_ids else ""
+    original = f"# Kranten\r\n- xxx Oud.{metadata}\r\n<!-- bewaar  -->\r\n"
+    submitted = (
+        "# Kranten\n- Nieuw.\n"
+        f"- {'xxx ' if explicit_rejection else ''}Gewijzigd oud.{metadata}\n"
+        "<!-- bewaar  -->\n"
+    )
+    (store.root / HABIT).write_bytes(original.encode())
+    saved = store.admin_apply(EditRecord(HABIT, current_revision(store, HABIT), submitted), NOW)
+    assert saved.status == "ok"
+    data = (store.root / HABIT).read_bytes()
+    lines = parse_topic(data.decode())
+    assert lines[1].marker == "authoritative" and lines[1].live
+    assert lines[2].marker == "rejected" and not lines[2].live
+    assert (
+        data
+        == (
+            "# Kranten\r\n- !!! Nieuw.\r\n"
+            f"- !!! xxx Gewijzigd oud.{metadata}\r\n<!-- bewaar  -->\r\n"
+        ).encode()
+    )
+
+
+def test_multiline_edit_matches_stable_ids_instead_of_positions(store: MemoryStore) -> None:
+    first = " <!-- habit:id=h1; key=first; dates=2026-10-18; state=active -->"
+    second = " <!-- habit:id=h2; key=second; dates=2026-10-18; state=active -->"
+    original = f"# Kranten\n- xxx Oud.{first}\n- Ander.{second}\n"
+    submitted = f"# Kranten\n- Veranderd ander.{second}\n- Nieuw.\n- Veranderd oud.{first}\n"
+    (store.root / HABIT).write_text(original)
+    saved = store.admin_apply(EditRecord(HABIT, current_revision(store, HABIT), submitted), NOW)
+    assert saved.status == "ok"
+    lines = parse_topic((store.root / HABIT).read_text())
+    assert [line.marker for line in lines[1:-1]] == [
+        "authoritative",
+        "authoritative",
+        "rejected",
+    ]
+    assert (store.root / HABIT).read_bytes() == (
+        f"# Kranten\n- !!! Veranderd ander.{second}\n- !!! Nieuw.\n"
+        f"- !!! xxx Veranderd oud.{first}\n"
+    ).encode()
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -279,16 +330,23 @@ def test_habit_reset_recreates_empty_topics_and_blocks_pre_reset_evidence(
         date(2026, 10, 21),
     )
     assert not old.texts  # neither a new id nor a new extraction key escapes the floor
-    if domain_reset:
-        across_topics = merge_habits(
-            current,
-            [observation(current, key="new.radio", topic="radio", habit_id="h5")],
-            date(2026, 10, 21),
-        )
-        assert not across_topics.texts
+    across_topics = merge_habits(
+        current,
+        [observation(current, key="new.routine", topic="dagritme", habit_id="h5")],
+        date(2026, 10, 21),
+    )
+    assert not across_topics.texts  # record resets also block new topic/key/id combinations
     fresh = merge_habits(
         current,
-        [observation(current, key="new.wording", day=date(2026, 10, 21), habit_id="h6")],
+        [
+            observation(
+                current,
+                key="new.routine",
+                topic="dagritme",
+                day=date(2026, 10, 21),
+                habit_id="h6",
+            )
+        ],
         date(2026, 10, 22),
     )
     assert fresh.texts  # the floor is not a permanent ban on new observations
@@ -546,3 +604,151 @@ def test_reset_forms_require_explicit_confirmation_and_reject_cross_site_posts(
             assert status == 200
 
     asyncio.run(scenario())
+
+
+def test_panel_write_deadline_preserves_proposal_and_reports_uncertainty(
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started, release = threading.Event(), threading.Event()
+    apply = store.admin_apply
+
+    def delayed(command, now):
+        started.set()
+        assert release.wait(5)
+        return apply(command, now)
+
+    async def scenario() -> None:
+        async with serving(store) as (panel, worker):
+            _, html, _ = await asyncio.to_thread(request, panel.port, "/memory/" + HABIT)
+            target, fields = Forms(html).action("save")
+            fields["text"] += "- Mijn correctie <blijft>.\n"
+            monkeypatch.setattr(store, "admin_apply", delayed)
+            monkeypatch.setattr(_panel, "RESPONSE_TIMEOUT_SECONDS", 0.05)
+            try:
+                pending = asyncio.create_task(
+                    asyncio.to_thread(request, panel.port, target, fields=fields)
+                )
+                assert await asyncio.to_thread(started.wait, 2)
+                status, uncertain, _ = await pending
+                assert status == 503 and "Uitkomst onzeker" in uncertain
+                assert "Ingediend voorstel — opslag onzeker" in uncertain
+                assert "Mijn correctie &lt;blijft&gt;." in uncertain
+                assert "herlaad de actuele inhoud" in uncertain
+                assert "probeer opnieuw" not in uncertain and "<form" not in uncertain
+                assert "Niet opgeslagen voorstel" not in uncertain
+            finally:
+                release.set()
+            current = await worker.read_raw(HABIT)
+            assert current.status == "ok" and "!!! Mijn correctie <blijft>." in current.text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_panel_refresh_deadline_preserves_known_save_outcome_and_proposal(
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    conflict: bool,
+) -> None:
+    started, release = threading.Event(), threading.Event()
+    read = store.read_raw
+
+    def delayed(path):
+        started.set()
+        assert release.wait(5)
+        return read(path)
+
+    async def scenario() -> None:
+        async with serving(store) as (panel, worker):
+            _, html, _ = await asyncio.to_thread(request, panel.port, "/memory/" + HABIT)
+            target, fields = Forms(html).action("save")
+            fields["text"] += "- Mijn voorstel.\n"
+            if conflict:
+                changed = await worker.admin_apply(
+                    EditRecord(HABIT, fields["revision"], "# Kranten\n- Andere correctie.\n")
+                )
+                assert changed.status == "ok"
+            monkeypatch.setattr(store, "read_raw", delayed)
+            monkeypatch.setattr(_panel, "RESPONSE_TIMEOUT_SECONDS", 0.05)
+            try:
+                pending = asyncio.create_task(
+                    asyncio.to_thread(request, panel.port, target, fields=fields)
+                )
+                assert await asyncio.to_thread(started.wait, 2)
+                status, outcome, _ = await pending
+                assert status == (409 if conflict else 200)
+                assert "niet worden herladen" in outcome and "Mijn voorstel." in outcome
+                assert "herlaad" in outcome.lower() and "<form" not in outcome
+                assert "probeer opnieuw" not in outcome and "Uitkomst onzeker" not in outcome
+                if conflict:
+                    assert "Niet opgeslagen voorstel" in outcome
+                    assert "Dit bestand is gewijzigd of verwijderd" in outcome
+                else:
+                    assert "Wijziging opgeslagen" in outcome and "Opgeslagen." in outcome
+                    assert "Niet opgeslagen voorstel" not in outcome
+            finally:
+                release.set()
+            current = await worker.read_raw(HABIT)
+            assert current.status == "ok"
+            assert ("Mijn voorstel." in current.text) is not conflict
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("domain_reset", [False, True])
+def test_panel_refresh_deadline_does_not_erase_successful_reset(
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    domain_reset: bool,
+) -> None:
+    release = threading.Event()
+    overview = store.admin_overview
+
+    def delayed():
+        assert release.wait(5)
+        return overview()
+
+    async def scenario() -> None:
+        async with serving(store) as (panel, _):
+            path = "/reset/preferences" if domain_reset else "/memory/" + quote(NOTE, safe="/")
+            _, html, _ = await asyncio.to_thread(request, panel.port, path)
+            if domain_reset:
+                target, fields, _ = Forms(html).forms[0]
+            else:
+                target, fields = Forms(html).action("reset")
+            fields["confirm"] = "reset"
+            monkeypatch.setattr(store, "admin_overview", delayed)
+            monkeypatch.setattr(_panel, "RESPONSE_TIMEOUT_SECONDS", 0.05)
+            try:
+                status, outcome, _ = await asyncio.to_thread(
+                    request,
+                    panel.port,
+                    target,
+                    fields=fields,
+                )
+                assert status == 200 and "Wijziging opgeslagen" in outcome
+                assert "niet worden herladen" in outcome and "probeer opnieuw" not in outcome
+                assert "Uitkomst onzeker" not in outcome
+            finally:
+                release.set()
+            if domain_reset:
+                assert (store.root / "preferences/_defaults.md").read_text() == (
+                    "# Standaardinstellingen\n"
+                )
+            else:
+                assert not (store.root / NOTE).exists()
+
+    asyncio.run(scenario())
+
+
+def test_explicit_rejection_does_not_spill_to_similar_inserted_prose(
+    store: MemoryStore,
+) -> None:
+    (store.root / HABIT).write_text("# Kranten\n- xxx Leest Trouw.\n")
+    submitted = "# Kranten\n- Leest Trouw als hij erom vraagt.\n- xxx Radio uitzetten.\n"
+    saved = store.admin_apply(EditRecord(HABIT, current_revision(store, HABIT), submitted), NOW)
+    assert saved.status == "ok"
+    lines = parse_topic((store.root / HABIT).read_text())
+    assert lines[1].marker == "authoritative" and lines[1].live
+    assert lines[2].marker == "rejected" and not lines[2].live

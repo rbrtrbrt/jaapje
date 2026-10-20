@@ -304,6 +304,9 @@ def _habit_floor(state_dir: Path, now: datetime, scope: str, texts: tuple[str, .
         day = now.astimezone(_LOCAL).date()
         scopes = dict(state.scope_floors)
         scopes[scope] = max(scopes.get(scope, day), day)
+        # A candidate's key and destination are model proposals, not durable
+        # identity. Even a record reset must prevent cross-topic resurrection.
+        scopes["habits"] = max(scopes.get("habits", day), day)
         floors = dict(state.floors)
         identities = habit_identities(texts)
         keys = set(identities.values())

@@ -66,11 +66,19 @@ A domain with unsafe entries says so, without serving them.
   that was read. A live write, nightly publication, edit, rename or deletion that intervenes
   causes a conflict (`409`), never a silent overwrite. The page shows the current revision
   and text, and keeps an unsuccessful submitted proposal visible so it can be copied.
+  Write and refresh deadlines are distinct: a timed-out write reports **Uitkomst onzeker**
+  and retains the submitted proposal, without another write form. It may still finish.
+  Wait and reload the current record/overview before deciding whether resubmission is needed.
+  A timed-out refresh never erases a known success/conflict result or its submitted proposal.
 - New or changed nonblank physical lines receive **`!!!`** after whitespace and all nested
   Markdown structural tokens (`> -`, headings, numbered bullets, etc.). Unchanged lines,
   comments, evidence and their original line endings are preserved; browser textarea newline
-  normalization does not rewrite untouched lines. Editing an `xxx` line does not restore it.
-  Markers apply to one physical line, not the paragraph or section underneath.
+  normalization does not rewrite untouched lines. Editing a corresponding `xxx` line does
+  not restore it: stable habit IDs are matched before prose, not by replacement position.
+  Explicit submitted rejections stay attached to their lines; unrelated inserted lines do
+  not inherit rejection merely because they precede an edited rejected line. Without IDs,
+  ambiguous multi-line rewrites cannot establish correspondence; use the per-line controls
+  to reject/restore explicitly. Markers apply to one physical line, not the paragraph below.
 - **Afwijzen xxx** adds a rejection marker to the selected line; **Herstellen** removes
   only the three `xxx` characters. Neither operation rewrites the line's metadata, evidence,
   whitespace or an existing `!!!`. A separator added for a marker can remain after restoring.
@@ -92,9 +100,11 @@ A domain with unsafe entries says so, without serving them.
   Accepted record `.bak` files are removed too. Unexpected files, directories or symlinks
   make a domain reset refuse rather than delete unrecognized material.
 - Habit resets persist observation floors outside discovery before removing conclusions.
-  A following merge cannot use pre-reset evidence to recreate a removed habit, even with
-  a new ID/key; a domain reset covers every habit topic. Old nightly plans are invalidated.
-  New observations after the floor can still be learned. Do not delete the operational
+  A following merge cannot use evidence dated on/before the local reset date to recreate a
+  removed habit, even with a new ID, key **and destination topic**. Record and domain resets
+  both advance the domain-wide observation floor; other topic contents remain unchanged by
+  a record reset. Old nightly plans are invalidated. New observations after the floor can
+  still be learned. Do not delete the operational
   state directory: doing so discards this protection.
   Reset durability is per file, not an all-or-nothing domain transaction. A storage failure
   can leave a partial reset; a habit floor may already be durable while a record remains.
