@@ -260,9 +260,25 @@ class MemoryWorker:
             return RawRecord("unreadable", path.name, category="mission_unavailable")
 
     async def save_mission(self, path: Path, revision: str, text: str) -> MemoryResult:
-        """Revision-checked atomic mission save, serialized with every writer;
-        a started save that times out is ``outcome_uncertain`` like any write."""
-        return await self._write(lambda _store: _mission.save(path, revision, text))
+        """Revision-checked atomic mission save, serialized with every writer.
+        The mission is not memory: it never touches the voice ``write`` health
+        channel. Like a write, a started save that times out is
+        ``outcome_uncertain`` and bars further mutations until it settles."""
+        with self._condition:
+            busy = self._unsettled > 0
+        if busy:
+            return unavailable("busy")
+        try:
+            return await self._submit(
+                lambda _store: _mission.save(path, revision, text), mutation=True
+            )
+        except _RejectedError as exc:
+            return unavailable(exc.category)
+        except _DeadlineError as exc:
+            return outcome_uncertain() if exc.started else unavailable("timeout")
+        except Exception as exc:
+            logger.error("[Geheugen] Missie opslaan mislukt (%s)", type(exc).__name__)
+            return outcome_uncertain()
 
     async def read_habits(self) -> HabitSnapshot | HabitsUnreadable:
         """``MemoryStore.read_habits`` for the nightly job. Analysis is not a

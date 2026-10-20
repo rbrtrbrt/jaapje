@@ -133,9 +133,11 @@ is not rewritten retroactively.
   Nothing is overwritten. The new file replaces the old atomically (private same-directory
   temp, fsync, rename, directory fsync). Textarea CRLF is stored as LF; an empty mission is
   refused because it makes every run fail. A missing mission can be recreated from the
-  page. A symlinked or non-UTF-8 mission is neither served nor written through (`503`; fix
-  it over SSH). I/O runs on the `MemoryWorker` thread, so a timed-out save is
-  **Uitkomst onzeker** and bars further writes until it settles. The mission is outside the
+  page. The editor refuses a symlinked, oversized (> 1 MiB) or non-UTF-8 mission (`503`
+  with the category; fix it over SSH). The nightly reader follows symlinks, so only a
+  non-UTF-8 mission is known to fail every run. I/O runs on the `MemoryWorker` thread, so
+  a timed-out save is **Uitkomst onzeker** and bars further writes until it settles. Mission
+  saves never change memory write health. The mission is outside the
   memory root and does not take `memory/.lock`. The next run reads the new version; a run
   that is already going may already have read the old one. With the default path, a saved
   mission is a local change to a tracked repository file. Point `JAAPJE_HABIT_MISSION`

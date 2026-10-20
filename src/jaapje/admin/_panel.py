@@ -276,10 +276,13 @@ class AdminPanel:
         mission = self._analysis.mission
         raw = self._on_loop(lambda: self._memory.read_mission(mission))
         if raw.status == "unreadable":
+            # The nightly reader follows symlinks and has no size cap, so only an
+            # undecodable file is known to fail every run.
+            consequence = " Zolang mislukt elke analyse." if raw.category == "undecodable" else ""
             return HTTPStatus.SERVICE_UNAVAILABLE, _pages.message(
                 "Missie niet leesbaar",
-                f"Lezen mislukt ({raw.category}); herstel het bestand via SSH. "
-                "Zolang mislukt elke analyse.",
+                f"De editor weigert dit bestand ({raw.category}); herstel of bewerk het "
+                f"via SSH.{consequence}",
             )
         return HTTPStatus.OK, _pages.mission(raw)
 

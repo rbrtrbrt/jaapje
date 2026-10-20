@@ -7,7 +7,9 @@ free for the panel's snapshot, admission and storage calls.
 
 import asyncio
 import contextlib
+import fcntl
 import http.client
+import os
 import re
 import shutil
 from collections.abc import AsyncIterator, Mapping
@@ -20,7 +22,8 @@ from jaapje.admin import AdminPanel
 from jaapje.habit_analysis import HabitAnalysis
 from jaapje.habit_extraction import LOCAL_ZONE
 from jaapje.health import RuntimeHealth
-from jaapje.memory import MemoryStore, MemoryWorker
+from jaapje.memory import MemoryStore, MemoryWorker, SetPreference
+from jaapje.provenance import CallContext
 from jaapje.transcript import TranscriptConfig
 
 FIXTURE = Path(__file__).parent / "fixtures" / "habit_analysis"
@@ -300,3 +303,54 @@ def test_cross_site_mission_and_run_posts_are_refused(tmp_path: Path) -> None:
     assert asyncio.run(scenario()) == [403, 403, 403, 403]
     assert runtime.mission.read_text(encoding="utf-8") == MISSION
     assert runtime.client.calls == 0
+
+
+def test_mission_saves_never_touch_memory_write_health(tmp_path: Path) -> None:
+    runtime = Runtime(tmp_path, Client())
+    context = CallContext(
+        input_at=runtime.clock.now,
+        run_id="run",
+        session_id="session",
+        turn_id="turn",
+        call_id="call",
+        actor="agent",
+    )
+
+    async def failing_voice_write_stays_degraded() -> None:
+        worker = MemoryWorker(runtime.store, clock=runtime.clock)
+        try:
+            await worker.initialize()
+            descriptor = os.open(tmp_path / "memory" / ".lock", os.O_RDWR | os.O_CREAT)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                command = SetPreference(key="book_speed", value="0.9")
+                failed = await worker.apply(command, context)
+            finally:
+                os.close(descriptor)
+            assert failed.status == "unavailable"
+            degraded = worker.snapshot()
+            assert degraded["failures"] == {"write": "write_unavailable"}
+            current = await worker.read_mission(runtime.mission)
+            assert current.revision is not None
+            saved = await worker.save_mission(runtime.mission, current.revision, "Nieuw\n")
+            assert saved.status == "ok"
+            assert worker.snapshot() == degraded  # not cleared, not counted as a write
+        finally:
+            await worker.close()
+
+    async def failing_mission_save_leaves_memory_ready() -> None:
+        worker = MemoryWorker(runtime.store, clock=runtime.clock)
+        try:
+            await worker.initialize()
+            healthy = worker.snapshot()
+            assert healthy["state"] == "ready"
+            absent = tmp_path / "absent" / "habit-mission.txt"
+            assert (await worker.save_mission(absent, "missing", "x\n")).status == "unavailable"
+            stale = await worker.save_mission(runtime.mission, "missing", "x\n")
+            assert stale.status == "conflict"
+            assert worker.snapshot() == healthy
+        finally:
+            await worker.close()
+
+    asyncio.run(failing_voice_write_stays_degraded())
+    asyncio.run(failing_mission_save_leaves_memory_ready())
