@@ -212,8 +212,12 @@ packed into chunks; an oversized single turn fails explicitly instead of droppin
 evidence. Configure this character budget below the selected model's input limit.
 All chunk calls/schema parsing must succeed before any candidate set escapes.
 Matching keys pool evidence across chunks only when wording, topic, operation,
-target and assessments agree. Differing wording rejects the key too: Python
-cannot assume older evidence supports a different newer claim.
+target and assessments agree. Compatible NONE reinforcement and UPDATE refinement
+on the same target remain separate observations: only the NONE evidence can
+increase corroboration. Competing UPDATE wordings or incompatible targets reject
+the key. Assessment disagreements reject the key **before** individual semantic
+filtering, so a rejected protected conflict cannot disappear behind a later
+`unrelated` assessment.
 
 The reusable core is `jaapje.habit_extraction`, outside the storage-only memory
 package. The scheduler calls `read_mission(path)` on **every** run, then
@@ -223,9 +227,15 @@ package. The scheduler calls `read_mission(path)` on **every** run, then
 `observations`, candidate `rejections`, `chunks` and `rejection_counts()`.
 Use those observations with `merge_habits(snapshot, observations, cutoff_date)`,
 always the **same snapshot** shown to Gemini. The caller owns/cleans up both
-`client.aio.aclose()` and `client.close()`. No retries occur inside extraction.
+`client.aio.aclose()` and `client.close()`; both closes must be attempted even if
+the asynchronous close raises. No retries occur inside extraction.
 `EvidenceLog.completed_user_turns` / `source_dates` support scheduler thresholds;
 the harness intentionally does not enforce nightly volume thresholds.
+`allocate_habit_ids(snapshot, count)` returns fresh `h<N>` identities above both
+the snapshot's known IDs and `snapshot.state.id_high_water`. Publication records
+the independent monotonic mark as `- id_high_water: N` in operational `habits.md`,
+even when deleting a line removes its ID from the current identity mapping.
+Existing state without this field derives its initial mark from known IDs.
 
 ASR deltas are joined by ledger run/session/turn identity in sequence order.
 Citations identify the first user delta (`<run_id>.<sequence>`) and dates derive
@@ -235,9 +245,13 @@ generated arguments and tool results are never user evidence or proof of playbac
 Tool result **bodies are explicitly omitted** (outcome/name remain); articles
 returned by tools are not user utterances. The #49 reader's aggregate
 `skipped_lines` flags malformed/unknown-version/torn input; sequence holes exclude
-affected turns. It does not distinguish these categories. No lost text is guessed.
-The reader currently materializes a window before the core streams turns into
-bounded prompts; this reuses #49's safe segment/window semantics.
+affected turns. `TranscriptLog.sequence_gaps` retains window-relevant breaks
+detected before filtering, and `damaged_turns` counts turns excluded for missing
+opening predecessors. Reconstruction carries these diagnostics into `EvidenceLog`
+alongside retained damaged turns; excluded evidence does not erase loss reports.
+The reader does not distinguish malformed categories. No lost text is guessed.
+It materializes a window before the core streams turns into bounded prompts;
+this reuses #49's safe segment/window semantics.
 
 `tests/fixtures/habit_analysis/` is entirely synthetic Dutch data:
 schema-2 `logs/diagnostic-…jsonl` spans October 11, 14 and 18 with 21 completed
@@ -268,6 +282,16 @@ encouraging, not proof the model recognized every semantic conflict rather than
 merely omitting it. There was no obvious missing unprotected sample habit.
 Mission tuning should inspect whether preserving the transition's condition
 “after Trouw is finished” is better than the shorter returned “daarna NRC”.
+
+Review-fix verification (2026-10-20): lint and strict typecheck passed; the focused
+extraction/harness/transcript/merge/habit suite passed **224 tests**. A throwaway
+real-filesystem extraction→merge→publication→deletion→floor-publication→restart
+run allocated `h1`, then `h2`, persisted `id_high_water: 2`, and offered `h3` next.
+Its damaged input reported one sequence gap and one excluded turn while retaining
+20 complete user turns. A separate real-Gemini harness run with the current #32
+mission and copied synthetic fixtures failed with `extraction_error:ServerError`.
+This was a provider failure, not a successful semantic evaluation; no retry was
+made, and every temporary input/memory file remained byte-identical.
 
 
 ## Health and recovery

@@ -89,8 +89,10 @@ async def run(args: argparse.Namespace) -> int:
             ExtractionConfig(args.model, args.timeout, args.max_prompt_chars),
         )
     finally:
-        await client.aio.aclose()
-        client.close()
+        try:
+            await client.aio.aclose()
+        finally:
+            client.close()
     if isinstance(extraction, ExtractionFailed):
         print(f"FAILED: {extraction.reason}", file=sys.stderr)
         return 1

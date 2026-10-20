@@ -147,6 +147,11 @@ def test_local_observation_date_not_run_date(snapshot):
         ({"text_nl": "Leest NRC al een maand geleden."}, "relative_time"),
         ({"text_nl": "Leest al een paar weken NRC."}, "relative_time"),
         ({"text_nl": "Leest sinds kort NRC."}, "relative_time"),
+        ({"text_nl": "Leest sinds een dag NRC."}, "relative_time"),
+        ({"text_nl": "Leest sinds een week NRC."}, "relative_time"),
+        ({"text_nl": "Leest sinds een maand NRC."}, "relative_time"),
+        ({"text_nl": "Luistert al een jaar naar Radio 1."}, "relative_time"),
+        ({"text_nl": "Luistert for a year naar Radio 1."}, "relative_time"),
         ({"text_nl": "Leest NRC drie keer."}, "model_count"),
         ({"text_nl": "Leest sinds 2099-01-01 NRC."}, "unsupported_date"),
         ({"text_nl": "Leest sinds 2026-02-30 NRC."}, "invalid_date"),
@@ -377,3 +382,117 @@ def test_whitespace_only_input_is_not_completed_evidence():
     events = tuple(replace(e, text=" ") if e.actor == "user" else e for e in raw.events[:4])
     log = reconstruct_log(TranscriptLog(events, 0))
     assert log.completed_user_turns == 0
+
+
+@pytest.mark.parametrize(
+    "marker,relation", [("authoritative", "contradicts"), ("rejected", "same")]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rejected_chunk_assessment_cannot_be_lost_before_merge(log, marker, relation, reverse):
+    snapshot = protected_snapshot()
+    protected = protected_habit_lines(snapshot)
+    line = next(line for line in protected if line.marker == marker)
+    relations = tuple((line.line_id, "unrelated") for line in protected)
+    safe = candidate(log, relations=relations)
+    unsafe = replace(
+        safe, relations=tuple((i, relation if i == line.line_id else r) for i, r in relations)
+    )
+    unrelated = replace(safe, pattern_key="radio.evening", destination_topic="radio")
+    batches = [([unsafe], ids(log)), ([safe, unrelated], ids(log))]
+    result = validate_candidates(batches[::-1] if reverse else batches, snapshot, log)
+    assert [o.pattern_key for o in result.observations] == ["radio.evening"]
+    assert result.rejection_counts() == {"inconsistent_assessment": 2}
+    plan = merge_habits(snapshot, result.observations, DAY)
+    assert plan.accepted == ("radio.evening",)
+    assert set(plan.texts) == {"radio"}
+
+
+def test_chunk_reinforcement_and_refinement_keep_separate_evidence(log):
+    snapshot = protected_snapshot()
+    relations = tuple((line.line_id, "unrelated") for line in protected_habit_lines(snapshot))
+    user_ids = [t.entries[0].event_id for t in log.turns if t.is_evidence]
+    reinforcement = candidate(
+        log,
+        pattern_key="newspaper.breakfast",
+        destination_topic="kranten",
+        text_nl="Leest Trouw bij het ontbijt.",
+        operation="NONE",
+        target_habit_id="h1",
+        evidence_event_ids=(user_ids[0],),
+        relations=relations,
+    )
+    refinement = replace(
+        reinforcement,
+        operation="UPDATE",
+        text_nl="Leest Trouw en daarna NRC bij het ontbijt.",
+        evidence_event_ids=(user_ids[-1],),
+    )
+    batches = [([reinforcement], ids(log)), ([refinement], ids(log))]
+    result = validate_candidates(batches, snapshot, log)
+    assert not result.rejections
+    assert {o.operation: tuple(e.event_id for e in o.evidence) for o in result.observations} == {
+        "NONE": reinforcement.evidence_event_ids,
+        "UPDATE": refinement.evidence_event_ids,
+    }
+    plan = merge_habits(snapshot, result.observations, DAY)
+    assert not plan.rejections
+    assert (
+        "Leest Trouw en daarna NRC bij het ontbijt. _(2x, laatst 2026-10-11)_"
+        in plan.texts["kranten"]
+    )
+    assert plan == merge_habits(
+        snapshot, validate_candidates(batches[::-1], snapshot, log).observations, DAY
+    )
+    competing = replace(refinement, text_nl="Leest alleen NRC bij het ontbijt.")
+    inconsistent = validate_candidates(batches + [([competing], ids(log))], snapshot, log)
+    assert not inconsistent.observations
+    assert inconsistent.rejection_counts() == {"inconsistent_chunks": 3}
+
+
+def test_harness_attempts_both_closes_when_async_close_fails(monkeypatch, tmp_path):
+    import jaapje.test_habit_analysis as harness
+
+    mission = tmp_path / "mission.txt"
+    mission.write_text("Zoek alleen gebruikersbewijs.")
+    client = FakeClient(['{"candidates": []}'])
+    closed = []
+
+    async def aclose():
+        closed.append("async")
+        raise RuntimeError("async cleanup failed")
+
+    client.aio.aclose = aclose
+    client.close = lambda: closed.append("sync")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setattr(harness.genai, "Client", lambda **_: client)
+    with pytest.raises(RuntimeError, match="async cleanup failed"):
+        main(
+            [
+                "--mission",
+                str(mission),
+                "--log-dir",
+                str(FIXTURE / "logs"),
+                "--memory-root",
+                str(tmp_path / "absent"),
+                "--until",
+                "2026-10-20",
+            ]
+        )
+    assert closed == ["async", "sync"]
+    assert not (tmp_path / "absent").exists()
+
+
+@pytest.mark.parametrize("since", [None, datetime(2026, 10, 11, 9, tzinfo=UTC)])
+def test_window_loss_diagnostics_reach_extraction_consumer(tmp_path, since):
+    source = next((FIXTURE / "logs").glob("*.jsonl"))
+    records = [json.loads(line) for line in source.read_text().splitlines()]
+    records[0]["timestamp_utc"] = "2026-10-11T08:59:00.000+00:00"
+    records = [record for record in records if record["sequence"] != 2]
+    (tmp_path / source.name).write_text("\n".join(map(json.dumps, records)) + "\n")
+    reconstructed = reconstruct_log(read_transcripts(tmp_path, since=since))
+    assert reconstructed.sequence_gaps == reconstructed.damaged_turns == 1
+    assert reconstructed.skipped_lines == 0  # Actual loss, not a malformed record.
+    assert reconstructed.completed_user_turns == 20
+    assert all(turn.turn_id.rsplit(".", 1)[-1] != "d11t0" for turn in reconstructed.turns)
+    outside = reconstruct_log(read_transcripts(tmp_path, since=datetime(2026, 10, 14, tzinfo=UTC)))
+    assert outside.sequence_gaps == outside.damaged_turns == 0

@@ -20,6 +20,7 @@ from jaapje.memory import (
     MemoryWorker,
     SourceEvent,
     _habit_publish,
+    allocate_habit_ids,
     load_observations,
     merge_habits,
     protected_habit_lines,
@@ -568,6 +569,49 @@ def test_deleting_a_learned_habit_floors_its_pre_reset_evidence(root: Path) -> N
     assert line.metadata is not None and line.metadata.habit_id == "h3"
     assert line.metadata.dates == (CUTOFF,)
     assert later.publication.published == ("habits/radio", "state/habits.md")
+
+
+@pytest.mark.parametrize("legacy_state", [False, True])
+def test_id_allocation_survives_published_deletion_and_restart(
+    root: Path, legacy_state: bool
+) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    learn_habits(root, [], CUTOFF)
+    if legacy_state:
+        state_file(root).write_text("- habit h1: newspaper.morning\n")
+    write_topic(root, "kranten.md", "")
+    deleted = learn_habits(root, [], CUTOFF)
+    assert deleted.publication.outcome == "published"
+    snapshot = read_habits(root)  # A fresh consumer reads persisted state, not the old snapshot.
+    assert not snapshot.state.habits
+    assert snapshot.state.id_high_water == 1
+    assert allocate_habit_ids(snapshot, 2) == ("h2", "h3")
+    add = observe(
+        root,
+        "radio.evening",
+        "Luistert naar Radio 1.",
+        "ADD",
+        [D2],
+        topic_name="radio",
+        new_id=allocate_habit_ids(snapshot, 1)[0],
+    )
+    assert learn_habits(root, [add], CUTOFF).publication.outcome == "published"
+    assert read_habits(root).state.id_high_water == 2
+    assert "- id_high_water: 2\n" in state_file(root).read_text()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "- id_high_water: -1\n",
+        "- id_high_water: nope\n",
+        "- id_high_water: 1\n- id_high_water: 2\n",
+    ],
+)
+def test_corrupt_id_high_water_is_refused(root: Path, entry: str) -> None:
+    state_file(root).parent.mkdir(exist_ok=True)
+    state_file(root).write_text(entry)
+    assert MemoryStore(root).read_habits() == HabitsUnreadable("state_corrupt")
 
 
 def test_removed_metadata_cannot_fabricate_or_receive_evidence(root: Path) -> None:

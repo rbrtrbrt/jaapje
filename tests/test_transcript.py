@@ -993,6 +993,13 @@ def test_turn_whose_start_is_missing_is_excluded(tmp_path: Path) -> None:
     ]
     # A malformed actor (a JSON list) is skipped, never raised.
     assert log.skipped_lines == 1
+    assert log.sequence_gaps == 1
+    assert log.damaged_turns == 1
+
+    # Filtering the session start must not hide the lost opening sequence.
+    window = read_transcripts(tmp_path, since=datetime(2026, 10, 18, 8, 0, 2, tzinfo=UTC))
+    assert [event.sequence for event in window.events] == [5, 6]
+    assert window.sequence_gaps == window.damaged_turns == 1
 
 
 def test_learning_reader_ignores_opt_in_segments_in_the_same_directory(tmp_path: Path) -> None:

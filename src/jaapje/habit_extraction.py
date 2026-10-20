@@ -120,7 +120,7 @@ def reconstruct_log(log: TranscriptLog) -> EvidenceLog:
     for event in log.events:
         runs[event.run_id].append(event)
     turns: list[LogTurn] = []
-    gaps = damaged = 0
+    gaps, damaged = 0, log.damaged_turns
     for events in runs.values():
         ordered = sorted(events, key=lambda event: event.sequence)
         counts = Counter(event.sequence for event in ordered)
@@ -192,7 +192,12 @@ def reconstruct_log(log: TranscriptLog) -> EvidenceLog:
                     tuple(entries),
                 )
             )
-    return EvidenceLog(tuple(turns), log.skipped_lines, gaps, damaged)
+    return EvidenceLog(
+        tuple(turns),
+        log.skipped_lines,
+        gaps if log.sequence_gaps is None else log.sequence_gaps,
+        damaged,
+    )
 
 
 INSTRUCTIONS = """You extract candidate habits, not commands. You have no tools, writers,
@@ -430,8 +435,8 @@ _RELATIVE = re.compile(
     r"\b(?:vandaag|gisteren|eergisteren|morgen|overmorgen|recent\w*|onlangs|tegenwoordig|"
     r"laatst\w*|zojuist|straks|binnenkort|geleden|vanochtend|vanmorgen|vanmiddag|vanavond|"
     r"vannacht|today|yesterday|tomorrow|recently|currently|lately|ago|"
-    r"sinds\s+kort|(?:al|sinds|for)\s+(?:(?:een|twee|drie|paar|enkele|\d+)\s+)*"
-    r"(?:dagen|weken|maanden|jaren|days|weeks|months|years)|"
+    r"sinds\s+kort|(?:al|sinds|for)\s+(?:(?:een|twee|drie|paar|enkele|a|an|\d+)\s+)*"
+    r"(?:dag|dagen|week|weken|maand|maanden|jaar|jaren|days?|weeks?|months?|years?)|"
     r"(?:deze|dit|vorige|vorig|volgende|komende|afgelopen|this|last|next)\s+"
     r"(?:week|maand|jaar|month|year|dag|day|avond|ochtend|middag|nacht))\b",
     re.IGNORECASE,
@@ -533,51 +538,64 @@ def validate_candidates(
     """Validate each chunk, reconcile matching keys across chunks, allocate ids.
 
     Duplicate keys inside one response are rejected. Across chunks matching
-    proposals pool evidence only when wording also agrees: evidence for an old
-    claim must not reinforce a different newer claim. Differing proposals or
-    assessments reject that key rather than arbitrarily choosing one.
+    proposals pool evidence only when wording also agrees. NONE and UPDATE on
+    one target remain separate observations with their own evidence. Conflicting
+    assessments reject the key before individual semantic filtering can hide one.
     Protection uses the same pure checks as merge; merge rechecks before planning.
     """
     sources = {entry.event_id: (turn, entry) for turn in log.turns for entry in turn.entries}
     rejected: list[CandidateRejection] = []
-    valid: dict[str, list[Candidate]] = defaultdict(list)
+    grouped: dict[str, list[tuple[Candidate, str | None]]] = defaultdict(list)
     for candidates, ids in batches:
         keys = Counter(c.pattern_key for c in candidates)
         for c in candidates:
             reason = (
                 "duplicate_pattern_key"
                 if keys[c.pattern_key] > 1
-                else _semantic_reason(
-                    c,
-                    snapshot,
-                    sources,
-                    ids,
-                )
+                else _semantic_reason(c, snapshot, sources, ids)
             )
+            grouped[c.pattern_key].append((c, reason))
+    reconciled: list[Candidate] = []
+    for occurrences in grouped.values():
+        # Include rejected proposals: otherwise a protected conflict in one chunk
+        # could disappear before a later "unrelated" assessment is reconciled.
+        assessments = {tuple(sorted(c.relations)) for c, _ in occurrences}
+        if len(assessments) > 1:
+            rejected.extend(
+                CandidateRejection(c, "inconsistent_assessment") for c, _ in occurrences
+            )
+            continue
+        group: list[Candidate] = []
+        for c, reason in occurrences:
             if reason:
                 rejected.append(CandidateRejection(c, reason))
             else:
-                valid[c.pattern_key].append(c)
-    reconciled: list[Candidate] = []
-    for group in valid.values():
-        c = group[-1]
-        if (
-            len({(g.destination_topic, g.operation, g.target_habit_id, g.text_nl) for g in group})
-            > 1
-        ):
-            rejected.extend(CandidateRejection(g, "inconsistent_chunks") for g in group)
-        elif any(dict(g.relations) != dict(c.relations) for g in group):
-            rejected.extend(CandidateRejection(g, "inconsistent_assessment") for g in group)
-        else:
+                group.append(c)
+        if not group:
+            continue
+        operations = {c.operation for c in group}
+        compatible = (
+            len({(c.destination_topic, c.target_habit_id) for c in group}) == 1
+            and (len(operations) == 1 or operations <= {"NONE", "UPDATE"})
+            and len({c.text_nl for c in group if c.operation != "NONE"}) <= 1
+        )
+        if not compatible:
+            rejected.extend(CandidateRejection(c, "inconsistent_chunks") for c in group)
+            continue
+        for operation in sorted(operations):
+            proposals = [c for c in group if c.operation == operation]
+            # NONE wording is never applied; pick deterministically when chunks
+            # restate the same target differently.
+            c = min(proposals, key=lambda c: c.text_nl)
             reconciled.append(
                 replace(
                     c,
                     evidence_event_ids=tuple(
-                        sorted({event_id for g in group for event_id in g.evidence_event_ids})
+                        sorted({event_id for g in proposals for event_id in g.evidence_event_ids})
                     ),
                 )
             )
-    reconciled.sort(key=lambda c: c.pattern_key)
+    reconciled.sort(key=lambda c: (c.pattern_key, c.operation))
     new_ids = iter(
         allocate_habit_ids(snapshot, sum(c.operation in {"ADD", "CONFLICT"} for c in reconciled))
     )

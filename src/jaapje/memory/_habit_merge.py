@@ -17,7 +17,6 @@ successor, counting only evidence dated after its activation.
 """
 
 import hashlib
-import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -25,7 +24,7 @@ from datetime import date, timedelta
 from types import MappingProxyType
 from typing import Literal, get_args
 
-from ._habit_state import AnalysisState
+from ._habit_state import AnalysisState, id_high_water
 from ._habits import TOKEN, HabitLine, HabitState, iso_date, normalize_text, parse_topic
 from ._layout import HABIT_TOPICS, FixedTopic
 from ._markdown import Marker
@@ -226,9 +225,6 @@ def habit_targets(snapshot: HabitSnapshot) -> tuple[HabitTarget, ...]:
     )
 
 
-_ALLOCATED = re.compile(r"h([0-9]+)")
-
-
 def allocate_habit_ids(snapshot: HabitSnapshot, count: int) -> tuple[str, ...]:
     """``count`` fresh ``h<N>`` ids for ADD/CONFLICT ``new_id``s, numbered
     above every id the topics (marked lines included) or the analysis state
@@ -236,7 +232,7 @@ def allocate_habit_ids(snapshot: HabitSnapshot, count: int) -> tuple[str, ...]:
     known = set(habit_identities(file.text for file in snapshot.topics)) | set(
         snapshot.state.habits
     )
-    start = max((int(match[1]) for i in known if (match := _ALLOCATED.fullmatch(i))), default=0)
+    start = id_high_water(known, snapshot.state.id_high_water)
     return tuple(f"h{number}" for number in range(start + 1, start + 1 + count))
 
 
