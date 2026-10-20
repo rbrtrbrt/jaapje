@@ -92,6 +92,15 @@ Local-playback exception: `InterruptiblePCMBuffer.release_prebuffer()` releases 
 
 **Personality**: Dutch system prompt loaded from `personality.txt` at the repo root at startup (`__main__.py`); `PERSONALITY_PATH` overrides it. `JaapjeAgent` has a hardcoded Dutch default (`agent.py`'s `PERSONALITY_PROMPT`) when constructed directly, but normal startup requires a readable personality file.
 
+**Stored-CD music** — *specified in [issue #60](https://github.com/rbrtrbrt/jaapje/issues/60), not yet built.* For catalog/tag conventions, selection, queues, hi-fi output, recency or playback failures, read that specification. Global wake-word activation and conversation lifecycle are its separate prerequisite in [issue #59](https://github.com/rbrtrbrt/jaapje/issues/59), also not yet integrated.
+
+- **Album** — one cataloged release, potentially spanning several ordered **discs**. A **track** is one numbered recorded audio item, not necessarily a complete composition.
+- **Work** — a named composition with explicitly tagged movement membership/order; it may span several tracks or discs. Untagged tracks remain standalone rather than becoming inferred complete works.
+- **Recording** — a particular recorded performance of a work/track, distinguished by available performer, conductor, ensemble and edition metadata; not the composition itself.
+- **Music selection** — the resolved ordered scope requested now: an album, work recording, track or explicitly requested album remainder.
+- **Listening plan** — the current resolved selection, position and queued selections. Browse results and searches are not listening plans.
+- **Last-played timestamp** — local evidence that recorded music actually began emitting, used for least-recently-played selection; not a detailed listening-event log or learned preference.
+
 **Memory** — *specified in issue #31, not yet built.* Vocabulary, so terms stay consistent once implementation starts:
 
 - **Memory files** — seven hand-editable markdown files under `memory/`: `books.md`, `newspapers.md`, `people.md`, `person-attributes.md`, `preferences.md`, `notes.md`, and `habits.md`. Dutch content, English `snake_case` keys. See ADR-0001 for why this rather than an agent-memory framework.
