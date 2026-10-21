@@ -101,7 +101,7 @@ Book progress lives in `memory/books/<titel>_<schrijver>.md` (one file per book;
 
 The nightly job merges new observations deterministically: one observation day counts once however often it is replayed, a contradicting habit is added as a hidden candidate that replaces the old line only after three separate days (both lines stay in the file), and marked lines are never changed. Before replacing a topic it saves the exact previous text as `<topic>.md.bak` (never read back as memory), and it publishes nothing if any habit file changed since it read them. Deleting a learned line keeps it from being relearned from the same old conversations; that bookkeeping lives in `habits.md` in the operational-state directory (default `memory/.state`), not among your memory files.
 
-`habit-mission.txt`, next to `personality.txt`, supplies editable Dutch scope guidance for habit extraction. It starts broad across the six fixed topics, preserves conditions and names, and prefers underclaiming. The code—not this file—owns the evidence rules, schema, permissions and merge thresholds; changing the mission cannot grant new write access.
+`habit-mission.txt`, next to `personality.txt`, supplies editable English scope guidance for habit extraction (quoted user utterances and example candidate texts stay Dutch; candidate text is always written in Dutch). It starts broad across the six fixed topics, preserves conditions and names, and prefers underclaiming. The code—not this file—owns the evidence rules, schema, permissions and merge thresholds; changing the mission cannot grant new write access.
 
 Every application write holds `memory/.lock` (`flock`). Take it while editing so a voice change cannot interleave, e.g. `flock memory/.lock nano memory/preferences/_defaults.md`; voice writes then report that the memory is busy. An editor that ignores the lock cannot be made transactional: its edit is detected only if it saves before a write's final revision check, and a later save can overwrite a voice change made in between.
 
@@ -181,7 +181,7 @@ recordings/                    # Real-voice wake word clips + noise samples used
 example_code/                  # Vendored Gemini Live API reference examples (not part of the app)
 docs/                          # Spike findings and other engineering notes (see below)
 personality.txt                # Dutch system prompt loaded at startup
-habit-mission.txt              # Editable Dutch mission for nightly habit extraction
+habit-mission.txt              # Editable mission (English) for nightly habit extraction
 ```
 
 ## Documentation
