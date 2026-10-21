@@ -265,8 +265,8 @@ Authenticated evidence now covers the two requested editions, unblocked section 
 
 ## Implementation coverage and priority
 
-The present binding exposes `list_editions`, `list_sections`, `list_articles`, `get`, `play` (download/return local path), and global `search`. It is **not registered as a voice tool**; no row is thereby a shipped voice interaction. The live recon proved useful source data and a download/cache happy path, not the complete catalogue.
+The current provider is registered through the seven-tool interface linked above. Its contract groups these intentions by reading responsibility, not one tool per Dutch command. The provider README records exercised behavior; catalogue coverage alone does not prove every archive edition, utterance or capability.
 
-For implementation, the core user journey is: select a real edition → hear its contents → select an article → validate/download its NRC audio (or explicitly choose authorized-text Gemini synthesis) → play the local copy → pause/seek/resume → return to the same edition. Dynamic sections, honest access/version/availability reporting and exclusion of games/advertisements/duplicate clippings are core correctness, not optional polish.
+The core user journey remains: select a real edition → hear its contents → select an article → validate/download its NRC audio (or explicitly choose authorized-text Gemini synthesis) → play the local copy → pause/seek/resume → return to the same edition. Dynamic sections, honest access/version/availability reporting and exclusion of games/advertisements/duplicate clippings are core correctness, not optional polish.
 
-Queue/history/offline breadth and generated understanding are additional intentions to retain in the design inventory, not permission to imply they already work. Source-based paragraph navigation remains conditional on alignment. Open-ended content questions cannot be enumerated individually; U07 represents their general, evidence-grounded form.
+Queue/history/offline operations and generated understanding share that interface, with explicit unavailable outcomes where needed. Source-based paragraph navigation remains conditional on alignment; native alignment and a configured fidelity checker are not established. Open-ended content questions cannot be enumerated individually; U07 represents their general, evidence-grounded form.

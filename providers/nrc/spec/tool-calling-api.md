@@ -20,6 +20,17 @@ Rejected: one `nrc(action, args)` tool (poor discovery and no useful latency sea
 
 Also considered an eighth tool separating `show` from `open`. Keep seven: operation-level validation can enforce the same no-mutation invariant, and both operations share targets/results. A deployment requiring tool-identity-based read/write permissions should split them, rather than pretending `show` and `open` have identical effects. `history.show` is filtered durable-history retrieval; `status.history` is a local overview, not an alternate mutation path.
 
+### Parameter economy and call planning
+
+Keep the existing seven declarations and canonical schema. Optimize the complete user workflow, not just the number of tool names:
+
+1. **Resolve and act in the same call.** Supply a shared `target` directly to inspect/listen/library instead of first opening an edition, finding IDs and preparing audio. Browse first only when the user wants choices or the target remains ambiguous. A choice the user already made is a stable list ID and ordinal, not a new search.
+2. **Request the answer-shaped projection.** Combine needed metadata/text/audio fields in `inspect.include`, or local state areas in `status.include`; use bounded multi-article/multi-date retrieval instead of one call per item. Request complete body coverage for a summary, focused evidence for a specific question. A result budget or continuation is not permission to silently omit the rest.
+3. **Combine settings that belong to one transition.** `listen` can choose narration, starting position, speed, skip policy and end-of-article behavior together. `control.settings` can change speed, volume and queue policy together. Keep independently managed timers, destructive confirmation and artifact/history deletion as separate operations; do not introduce an arbitrary batch program to make every possible sentence appear to cost one call.
+4. **Reuse evidence, return state, deliver events.** Answer from already-returned immutable evidence when sufficient; a successful control result supplies its actual changed state, so no ceremonial follow-up status call is needed. Ask for a fresh snapshot when the question concerns current position, queue or job state that may have changed. Await host completion events rather than polling accepted jobs. These rules reduce calls without treating old telemetry as current.
+5. **Preserve necessary extra interactions.** Ambiguous dates/articles, incomplete bulk scope, an explicit cost-estimate-before-generation request and destructive confirmation justify another interaction. Do not trade away consent, source completeness or a preserved listening position for a lower call count.
+
+
 ### Responsibility split
 
 - **Conversation LLM:** resolve Dutch phrasing and genuinely ambiguous dates/references; remember which choices it actually spoke; summarize/explain/translate retrieved evidence; label generated answers. It cannot invent article identities, access, source versions or playback positions.
@@ -245,7 +256,7 @@ Playback status always includes current article/edition/occurrence, actual sourc
 
 ## Result, job and failure contracts
 
-Every successful tool result is an unwrapped object, retaining the [RULES](../RULES.md#json-envelope) distinction from an error envelope. Shared fields below augment the tool-specific fields; they are not a new `{result: ...}` nesting inside the provider:
+Every successful tool result is an unwrapped object, retaining the [RULES](../RULES.md#results-and-failures) distinction from an error envelope. Shared fields below augment the tool-specific fields; they are not a new `{result: ...}` nesting inside the provider:
 
 ```json
 {
@@ -293,9 +304,13 @@ Counts are **LLM tool invocations**, not NRC HTTP requests or time-to-first-audi
 | “Open zaterdag en noem de katernen.” | 1 browse open latest_saturday/contents | Resolve actual edition, load dynamic contents/counts. |
 | “Lees alle columns uit de zaterdagkrant.” | 1 listen play query + genre column | Resolve membership, fetch unknown genres, deduplicate, prepare first full local file, start ordered plan. |
 | “Lees het derde van die vijf stukken met Gemini.” | 1 listen using list ID + ordinal + narration | Resolve exact spoken choice, authorized body, exact-model synthesis/cache, decode and play local file. |
+| “Lees het volgende artikel op 1,25× en stop daarna.” | 1 listen neighbor anchored to playing + speed + after_article | Resolve within the listening selection, prepare local audio and apply the complete new-item policy. |
+| “Lees Weekend; stop over twintig minuten vanaf nu.” | 2 calls: listen + control timer | Separate the reading plan from its independent wall-clock deadline; preparation and pauses count toward that deadline. |
 | “Vat dit artikel samen.” | 1 inspect body, then LLM speech | Retrieve complete bounded body/citations; continuation only if too long. No second provider-summary tool. |
 | “Wie schreef dit, uit welke krant, en hoelang duurt het?” | 1 inspect metadata/occurrences/audio | Batch fields and preserve actual vs estimated duration. |
+| “Herhaal de auteur die je net noemde.” | 0 when the retrieved author remains in conversational context | Reuse the same source evidence; no new retrieval or current-state claim. |
 | “Wat speelt, hoelang nog, en wat komt hierna?” | 1 status playback/queue | Local consistent snapshot; no network. |
+| “Langzamer en iets zachter.” | 1 control settings with speed_delta + volume_delta | Apply both settings and return their actual values; no follow-up status call. |
 | Pause → contextual question → resume | 1 inspect + 1 control resume | Host barge-in already paused; optional explicit pause command adds a control call. Unaligned “last paragraph” needs clarification. |
 | “Download dit katern om morgen offline te luisteren.” | 1 library prepare target + narration | Explicit whole-selection preparation, artifact validation, per-item outcomes. |
 | “Hervat waar ik gisteren stopte.” | 1 listen last_listened + position saved | Restore pinned artifact and remaining plan; no extra history lookup. |
