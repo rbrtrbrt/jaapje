@@ -118,8 +118,9 @@ def load_observations(text: str) -> tuple[HabitObservation, ...]:
     """Validated-candidate fixtures: a JSON array of objects with
     ``pattern_key``, ``destination_topic``, ``text_nl``, ``operation``,
     optional ``target_habit_id``/``new_habit_id``, ``evidence`` (list of
-    ``{"event_id", "date": "YYYY-MM-DD"}``) and ``relations`` (protected line
-    id → relation). Raises ``ValueError`` on any other shape."""
+    ``{"event_id", "date": "YYYY-MM-DD"}``), ``relations`` (protected line
+    id → relation), optional ``prompted_evidence_event_ids`` (list) and
+    ``proposal`` (bool). Raises ``ValueError`` on any other shape."""
     items = json.loads(text)
     if not isinstance(items, list):
         raise ValueError("fixture must be a JSON array")
@@ -135,8 +136,12 @@ def _observation(item: object) -> HabitObservation:
         raise ValueError(f"unknown operation: {operation!r}")
     evidence = fields.get("evidence")
     relations = fields.get("relations")
+    prompted = fields.get("prompted_evidence_event_ids", [])
+    proposal = fields.get("proposal", False)
     if not isinstance(evidence, list) or not isinstance(relations, dict):
         raise ValueError("evidence must be a list and relations an object")
+    if not isinstance(prompted, list) or not isinstance(proposal, bool):
+        raise ValueError("prompted evidence must be a list and proposal a boolean")
     return HabitObservation(
         pattern_key=_string(fields, "pattern_key"),
         topic=_string(fields, "destination_topic"),
@@ -149,6 +154,8 @@ def _observation(item: object) -> HabitObservation:
         },
         target=_optional(fields, "target_habit_id"),
         new_id=_optional(fields, "new_habit_id"),
+        prompted=frozenset(str(event) for event in cast(list[object], prompted)),
+        proposal=proposal,
     )
 
 

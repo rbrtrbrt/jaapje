@@ -1,8 +1,9 @@
 """Server-rendered HTML for the panel: no scripts, no external assets.
 
 Every dynamic value is escaped. The Dashboard shows only the health and
-analysis snapshots (categories, states, counts, times and fixed topic names by
-construction, never secrets or memory content); the Memory pages show file
+analysis snapshots and the habit review counts (categories, states, counts,
+times and fixed topic names by construction, never secrets or memory
+content); the Memory pages show file
 names and raw record text; the Mission page shows the editable mission and the
 code-owned extraction instructions read-only.
 """
@@ -15,7 +16,7 @@ from urllib.parse import quote
 
 from ..habit_analysis import StartResult
 from ..habit_extraction import INSTRUCTIONS, LOCAL_ZONE
-from ..memory import AdminDomain, MemoryResult, RawRecord
+from ..memory import AdminDomain, HabitReview, MemoryResult, RawRecord, awaits_review
 
 DASHBOARD_REFRESH_SECONDS = 10
 _STYLE = (
@@ -77,7 +78,9 @@ def _value(value: object) -> str:
     return escape(str(value))
 
 
-def dashboard(snapshot: Mapping[str, object], analysis: Mapping[str, object]) -> str:
+def dashboard(
+    snapshot: Mapping[str, object], analysis: Mapping[str, object], review: HabitReview | None
+) -> str:
     memory = snapshot.get("memory")
     memory_state = (
         cast(Mapping[str, object], memory).get("state")
@@ -95,9 +98,29 @@ def dashboard(snapshot: Mapping[str, object], analysis: Mapping[str, object]) ->
     )
     return page(
         "Dashboard",
-        f"{_alert(analysis)}{summary}<h2>Nachtelijke analyse</h2>{analysis_status(analysis)}"
+        f"{_alert(analysis)}{summary}<h2>Voorstellen van Jaapje</h2>{_review(review)}"
+        f"<h2>Nachtelijke analyse</h2>{analysis_status(analysis)}"
         f"<h2>Volledige gezondheidsmomentopname</h2>{_value(snapshot)}",
         refresh=DASHBOARD_REFRESH_SECONDS,
+    )
+
+
+def _review(review: HabitReview | None) -> str:
+    """Counts and record links only, never habit text."""
+    if review is None:
+        return '<p class="bad">De gewoonten konden nu niet gelezen worden.</p>'
+    waiting = sum(count for _, count in review.proposals)
+    links = "".join(
+        f'<li><a href="{escape(record_href(path))}">{escape(path)}</a>: {count}</li>'
+        for path, count in review.proposals
+    )
+    return (
+        f"<p><strong>{waiting}</strong> voorstel(len) (<code>???</code>) wachten op je "
+        "oordeel. Accepteren = <code>???</code> verwijderen; afwijzen = <code>???</code> "
+        "vervangen door <code>xxx</code>.</p>"
+        + (f"<ul>{links}</ul>" if links else "")
+        + f"<p>{review.tentative} voorlopige gewoonte(n) (<code>~~~</code>): Jaapje gebruikt "
+        "ze pas na bevestiging op 3 verschillende dagen (ter informatie).</p>"
     )
 
 
@@ -343,6 +366,11 @@ def record(
             raw.path,
             revision,
             _hidden("line", str(number))
+            + (
+                '<button name="action" value="accept">Accepteren (verwijder ???/~~~)</button> '
+                if awaits_review(line)
+                else ""
+            )
             + '<button name="action" value="reject">Afwijzen xxx</button> '
             '<button name="action" value="restore">Herstellen (verwijder xxx)</button>',
         )
@@ -384,10 +412,12 @@ def record(
     return page(
         raw.path,
         f"{_notice(result)}<p>Actuele revisie <code>{escape(revision)}</code></p>"
-        "<p>Gewijzigde en nieuwe niet-lege regels krijgen <code>!!!</code>. "
-        "Afwijzen/herstellen verandert alleen de marker. Duplicaten van persoonsattributen "
-        "kun je hier met de hand samenvoegen. Wijzigingen gelden bij de volgende lezing/"
-        "verbinding, niet met terugwerkende kracht in een lopend gesprek.</p>"
+        "<p>Gewijzigde en nieuwe niet-lege regels krijgen <code>!!!</code>, behalve als je "
+        "alleen <code>???</code>/<code>~~~</code> verwijdert (accepteren) of <code>???</code> "
+        "door <code>xxx</code> vervangt (afwijzen). "
+        "Accepteren/afwijzen/herstellen verandert alleen de markering. Duplicaten van "
+        "persoonsattributen kun je hier met de hand samenvoegen. Wijzigingen gelden bij de "
+        "volgende lezing/verbinding, niet met terugwerkende kracht in een lopend gesprek.</p>"
         f"{_unsaved(result, submitted)}{editor}{pin}{rename}"
         "<h2>Ongefilterde regels</h2><table><tr><th>Regel</th><th>Markdown</th>"
         f"<th>Markering</th></tr>{lines}</table><h2>Reset</h2>{reset}",

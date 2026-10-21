@@ -246,6 +246,20 @@ Citations identify the first user delta (`<run_id>.<sequence>`) and dates derive
 from its source-local timestamp, not the model. Interrupted, unfinished and
 sequence-damaged turns are context only. Assistant text is `generated_not_heard`;
 generated arguments and tool results are never user evidence or proof of playback.
+Each turn in the prompt carries `observation_date` and `local_time` (Europe/Amsterdam
+`HH:MM` of its first user input), so daily rhythms can be inferred; the model still
+supplies no timestamps. A user answer (e.g. `ja`/`nee`) to a suggestion in the
+previous turn of the same session is evidence when cited in both `evidence_event_ids`
+and `prompted_evidence_event_ids`; Python rejects the candidate (`unheard_prompt`)
+unless that previous turn completed (not interrupted) with assistant output. The
+schema also requires `sensitive`, `inferred` and `derived_from_line_ids` (habit ids
+or `<topic>@<revision>:<line>` of any nonblank line; unknown → `unknown_line`); a
+sensitive, inferred or `???`-derived candidate becomes a `???` proposal. The flags are
+the model's best-effort judgement; only inheritance from a cited `???` line is
+enforced. Merge: an ADD starts `~~~` (hidden) and goes live at three distinct dates
+of which at least one has unprompted evidence (dates resting only on prompted
+answers are kept in `prompted=`); challengers need the same; a `~~~` line without
+evidence for 60 days before the cutoff is deleted and its key floored.
 Tool result **bodies are explicitly omitted** (outcome/name remain); articles
 returned by tools are not user utterances. The #49 reader's aggregate
 `skipped_lines` flags malformed/unknown-version/torn input; sequence holes exclude
@@ -327,8 +341,9 @@ generations and all six topic revisions are revalidated at publication.
 Retention clipping, skipped lines, sequence gaps and excluded damaged turns
 remain administrator diagnostics, not evidence. Fewer than 10 distinct completed
 user turns or fewer than three source dates yields healthy
-`skipped_insufficient_evidence`; no accepted candidates yields healthy
-`skipped_no_eligible_candidates`. These skips preserve the failure streak and
+`skipped_insufficient_evidence`; no accepted candidates and no expired tentative
+line yields healthy `skipped_no_eligible_candidates` (expiring a `~~~` line alone
+still publishes). These skips preserve the failure streak and
 last failure reason. Candidate rejection/markers are not run failures.
 
 The runner uses the same `HabitSnapshot` for extraction, validation, merge and

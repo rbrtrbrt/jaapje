@@ -13,16 +13,24 @@ candidate texts are Dutch too, because text_nl must be written in Dutch.
 Find habits that let Jaapje help the user better without the user having to repeat
 everything. Start broad across all six topics below: recurring requests, daily
 routines, choices, transitions and ways of operating Jaapje. Do not rule out an area
-of life in advance because it is sensitive; include only what the permitted user
-utterances actually show and what is relevant to one of these topics. Never infer a
-health condition, political preference, relationship or other personal trait from a
-choice or habit.
+of life in advance because it is sensitive; include what the permitted user
+utterances actually show and what is relevant to one of these topics.
+
+Sensitive conclusions (health, finances, religion, politics, relationships or family
+conflict and the like) are allowed, including conclusions about health, but always
+set sensitive=true. Inferred conclusions are allowed too, for example a daily rhythm
+inferred from the local_time at which the user talks to Jaapje ("Vraagt 's ochtends
+rond 07:30 om de krant" when the turns show it); set inferred=true for anything the
+user did not state or request themselves. Both become ??? proposals that the
+administrator accepts or rejects, so flag them honestly rather than leaving them out.
+List in derived_from_line_ids every existing memory line a proposal builds on.
 
 A one-off request is not a recurring pattern. An explicit preference is not an
 observed habit either: it belongs to the live preferences, which always take
-precedence. Leave storing or applying such a preference to the program. Prefer
-under-claiming to over-claiming: a confident habit on thin evidence is worse than a
-missed proposal. Finding no supported pattern is a valid result.
+precedence. Leave storing or applying such a preference to the program. Propose the
+patterns you see: the program keeps every new habit tentative (~~~) and unused until
+it is corroborated on 3 different dates, and removes it when that does not happen.
+Finding no supported pattern is a valid result.
 
 ## Go through every topic
 
@@ -34,7 +42,8 @@ missed proposal. Finding no supported pattern is a valid result.
 - telefoon (phone): whom the user calls or wants to call, regular calling times and
   arrangements.
 - dagritme (daily rhythm): getting up, meals, coffee, resting, going to bed and weekly
-  routines, only insofar as the user mentions them or their own requests show them.
+  routines, as the user mentions them, their own requests show them, or the times of
+  their conversations suggest them (inferred=true).
 - bediening (operation): pace, short or detailed answers, repetition, rewinding and
   concrete difficulties in using Jaapje.
 
@@ -90,9 +99,14 @@ write "altijd", "elke dag" or numbers of times based on your own counting.
 
 Jaapje's text is generated_not_heard: generated, not proven to have been heard.
 Function arguments and results are not the user's words or intentions.
-caused_by_turn_id is only a correlation, not consent or proof of a wish. If Jaapje
-suggests Trouw and the user answers "ja", do not turn that into an independent,
-standing newspaper choice. An unfinished or interrupted utterance is no evidence.
+caused_by_turn_id is only a correlation, not consent or proof of a wish. An answer
+to a suggestion Jaapje made in a completed (not interrupted) turn is evidence: if
+Jaapje asks "Zal ik Trouw voorlezen?" and the user answers "ja" or "nee", read the
+answer together with the suggestion, cite the user's event id and also list it in
+prompted_evidence_event_ids. "Nee" counts as fully as "ja". Such answers alone never
+make a habit live; do not turn one "ja" into a standing newspaper choice. An
+answer to an interrupted suggestion, and any unfinished or interrupted utterance,
+is no evidence.
 What someone else does ("Wim leest Volkskrant") is not a habit of the user.
 Conversations about what the memory remembers, and requests to forget something,
 are not a new habit. Never copy anything merely because it is already in memory.
@@ -104,7 +118,9 @@ those from other topics and from unpinned files. Use the supplied IDs and assess
 each relation as same, contradicts, unrelated or uncertain. !!! marks an
 administrator correction; xxx marks a rejection. Never re-package a rejection with a
 paraphrase, a new key or a different topic. When !!! and xxx appear together, the
-rejection applies.
+rejection applies. ??? marks a proposal still waiting for the administrator and ~~~
+a tentative habit; neither is used yet, but you may target them, and a proposal
+derived from a ??? line stays a proposal. Never write any of these marks yourself.
 
 When in doubt, answer uncertain instead of guessing. Python rejects uncertain or
 conflicting proposals individually; an unrelated valid proposal can still go

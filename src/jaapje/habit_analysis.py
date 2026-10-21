@@ -380,7 +380,8 @@ class HabitAnalysis:
         plan = merge_habits(snapshot, extraction.observations, cutoff)
         reasons = Counter(extraction.rejection_counts()) + Counter(plan.rejection_counts())
         self._status = replace(self._status, rejections=tuple(sorted(reasons.items())))
-        if not plan.accepted:
+        # Expired tentative lines change topics even without an accepted candidate.
+        if not plan.accepted and not plan.texts:
             await self._skip("skipped_no_eligible_candidates", previous, cutoff)
             return
         if self._stopping:

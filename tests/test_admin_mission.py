@@ -283,6 +283,31 @@ def test_failure_alert_persists_across_restart_and_clears_only_on_success(
     assert "<code>success</code>" in recovered
 
 
+def test_dashboard_counts_proposals_per_record_and_tentative_lines(tmp_path: Path) -> None:
+    runtime = Runtime(tmp_path, Client())
+    habits = tmp_path / "memory" / "habits"
+
+    async def scenario() -> str:
+        async with serving(runtime) as (panel, _):
+            (habits / "kranten.md").write_text(
+                "# Kranten\n- ??? Leest Trouw.\n- ??? ~~~ Leest NRC.\n- ~~~ Leest AD.\n"
+            )
+            (habits / "_dagritme.md").write_text(
+                "# Dagritme\n- ??? Slikt pillen.\n- xxx ??? Afgewezen.\n- xxx ~~~ Weg.\n"
+            )
+            status, dashboard = await get(panel, "/")
+            assert status == 200
+            return dashboard
+
+    dashboard = asyncio.run(scenario())
+
+    assert "<strong>3</strong> voorstel(len)" in dashboard
+    assert '<a href="/memory/habits/kranten.md">habits/kranten.md</a>: 2' in dashboard
+    assert '<a href="/memory/habits/_dagritme.md">habits/_dagritme.md</a>: 1' in dashboard
+    assert "2 voorlopige gewoonte(n)" in dashboard
+    assert "Trouw" not in dashboard and "pillen" not in dashboard  # counts, never content
+
+
 def test_cross_site_mission_and_run_posts_are_refused(tmp_path: Path) -> None:
     runtime = Runtime(tmp_path, Client())
 

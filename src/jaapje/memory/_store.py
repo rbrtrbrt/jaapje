@@ -30,6 +30,7 @@ from ._habit_publish import (
     read_snapshot,
 )
 from ._habits import NAMESPACE as HABITS
+from ._habits import HabitReview, review
 from ._index import (
     DomainIndex,
     Found,
@@ -192,6 +193,18 @@ class MemoryStore:
         except StorageError as exc:
             return HabitsUnreadable(exc.category)
 
+    def habit_review(self) -> HabitReview | None:
+        """``???`` proposals per habit record and the ``~~~`` count, for the
+        administrator; None when the habits cannot be read safely."""
+        snapshot = self.read_habits()
+        if isinstance(snapshot, HabitsUnreadable):
+            return None
+        return review(
+            (f"{file.topic.domain}/{file.name}", file.text)
+            for file in snapshot.topics
+            if file.data is not None
+        )
+
     def publish_habits(self, plan: HabitPlan) -> HabitPublication:
         """Publish a ``merge_habits`` plan under the shared writer lock (see
         ``_habit_publish``); a plan that changes nothing takes no lock."""
@@ -277,6 +290,7 @@ class MemoryStore:
         its bytes. ``revision`` (from a read) turns an intervening edit into
         ``conflict``; ``data`` holds ``pinned`` and, after a rename,
         ``previous_record``."""
+
         def pin(root_fd: int) -> MemoryResult:
             result = set_pinned(root_fd, self._renames, NAMESPACES, record, pinned, revision)
             if result.status == "conflict" and result.revision is None:

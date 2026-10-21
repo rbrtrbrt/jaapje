@@ -4,16 +4,24 @@ snapshot, observations and cutoff always give the same plan, whatever order
 the observations arrive in.
 
 An evidence occasion is one distinct source date per habit; dates (and the
-source events that supplied them) live in the line's replay metadata, so
-replaying a day, an overlapping window or a partially published run never
-counts twice. Marked (``!!!``/``xxx``) lines are never rewritten; their
+source events that supplied them, and which dates rest only on answers to
+Jaapje's own suggestions) live in the line's replay metadata, so replaying a
+day, an overlapping window or a partially published run never counts twice.
+Administrator-marked (``!!!``/``xxx``) lines are never rewritten; their
 identities, keys and exact normalized text block candidates in every topic,
 and each candidate's semantic assessment against every marked line is
-checked individually: one doubtful candidate never blocks the others. The
-merge never deletes a line: a CONFLICT adds a pending challenger that, at
-three distinct dates, supersedes its still-active predecessor in the same
-topic replacement; the predecessor's other challengers then challenge the
-successor, counting only evidence dated after its activation.
+checked individually: one doubtful candidate never blocks the others.
+
+An ADD creates a tentative ``~~~`` line, hidden from live context until it
+is corroborated: ``CORROBORATION`` distinct dates, at least one with
+unprompted evidence. A tentative line without new evidence for
+``TENTATIVE_DAYS`` is removed and its key floored. A CONFLICT adds a pending
+challenger that, corroborated the same way, supersedes its still-active
+predecessor in the same topic replacement; the predecessor's other
+challengers then challenge the successor, counting only evidence dated after
+its activation. A proposal observation (sensitive, inferred or derived from a
+proposal) creates, or by UPDATE turns its target into, a ``???`` line that
+only the administrator can accept; ``???`` survives every machine rewrite.
 """
 
 import hashlib
@@ -55,7 +63,10 @@ type RejectionReason = Literal[
 MAX_TEXT = 300
 """Longest accepted habit text, in characters."""
 CORROBORATION = 3
-"""Distinct source dates at which a challenger supersedes its predecessor."""
+"""Distinct source dates at which a tentative line becomes live and a
+challenger supersedes its predecessor (one of them unprompted)."""
+TENTATIVE_DAYS = 60
+"""Days without new evidence after which a tentative line is removed."""
 
 _ORDER = {topic.name: index for index, topic in enumerate(HABIT_TOPICS)}
 _RELATIONS: frozenset[str] = frozenset(get_args(Relation.__value__))
@@ -77,6 +88,8 @@ class HabitObservation:
     target's topic. ``new_id`` is the caller-allocated stable id for a line
     an ADD or CONFLICT creates. ``relations`` maps every ``ProtectedLine``
     id to ``same``, ``contradicts``, ``unrelated`` or ``uncertain``.
+    ``prompted`` names the evidence events that answer a heard Jaapje
+    suggestion; ``proposal`` makes the line a ``???`` proposal.
     """
 
     pattern_key: str
@@ -87,6 +100,8 @@ class HabitObservation:
     relations: Mapping[str, str]
     target: str | None = None
     new_id: str | None = None
+    prompted: frozenset[str] = frozenset()
+    proposal: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,7 +174,8 @@ type _Group = list[tuple[HabitObservation, dict[str, date]]]
 
 @dataclass
 class _Habit:
-    """Working copy of one unmarked machine line (or a line being created)."""
+    """Working copy of one machine line without an administrator marker (or
+    a line being created)."""
 
     topic: str
     habit_id: str
@@ -167,22 +183,29 @@ class _Habit:
     text: str
     dates: set[date]
     events: set[str]
+    prompted: set[date]
+    """Dates whose only evidence so far answers a Jaapje suggestion."""
     state: HabitState
     challenges: str | None
     since: date | None
     """A challenger's evidence counts towards activation only after this date
     (when its target took over from the line it originally challenged)."""
+    proposal: bool
+    """``???``: hidden until the administrator accepts it."""
+    tentative: bool
+    """``~~~``: hidden until corroborated (or accepted early)."""
     extra: tuple[tuple[str, str], ...]
     line: HabitLine | None
     applied: frozenset[str]
     changed: bool = False
+    removed: bool = False
 
 
 def protected_habit_lines(snapshot: HabitSnapshot) -> tuple[ProtectedLine, ...]:
     """Every marked line of every topic, in topic and line order."""
     return tuple(
         ProtectedLine(
-            f"{file.topic.name}@{_revision(file.text)}:{number}",
+            f"{file.topic.name}@{topic_revision(file.text)}:{number}",
             file.topic.name,
             line.marker,
             line.prose,
@@ -197,7 +220,8 @@ def protected_habit_lines(snapshot: HabitSnapshot) -> tuple[ProtectedLine, ...]:
 
 @dataclass(frozen=True)
 class HabitTarget:
-    """An unmarked machine habit that NONE/UPDATE/CONFLICT may target."""
+    """A machine habit without an administrator marker that NONE/UPDATE/
+    CONFLICT may target (``???``/``~~~`` lines included)."""
 
     habit_id: str
     topic: str
@@ -206,6 +230,8 @@ class HabitTarget:
     state: HabitState
     challenges: str | None
     dates: tuple[date, ...]
+    proposal: bool
+    tentative: bool
 
 
 def habit_targets(snapshot: HabitSnapshot) -> tuple[HabitTarget, ...]:
@@ -220,9 +246,28 @@ def habit_targets(snapshot: HabitSnapshot) -> tuple[HabitTarget, ...]:
             habit.state,
             habit.challenges,
             tuple(sorted(habit.dates)),
+            habit.proposal,
+            habit.tentative,
         )
         for habit in _machine_habits(parsed)
     )
+
+
+def habit_line_ids(snapshot: HabitSnapshot) -> dict[str, bool]:
+    """Every id a candidate may cite as a line it derives from → whether
+    that line carries ``???``: each habit id, and ``<topic>@<revision>:<line
+    number>`` for every nonblank line (the ``ProtectedLine`` form)."""
+    lines: dict[str, bool] = {}
+    for file in snapshot.topics:
+        revision = topic_revision(file.text)
+        for number, line in enumerate(parse_topic(file.text), start=1):
+            if not line.raw.strip():
+                continue
+            lines[f"{file.topic.name}@{revision}:{number}"] = line.prefix.proposal
+            if line.metadata is not None:
+                habit_id = line.metadata.habit_id
+                lines[habit_id] = lines.get(habit_id, False) or line.prefix.proposal
+    return lines
 
 
 def allocate_habit_ids(snapshot: HabitSnapshot, count: int) -> tuple[str, ...]:
@@ -280,7 +325,8 @@ def habit_protection_reason(
     return None
 
 
-def _revision(text: str) -> str:
+def topic_revision(text: str) -> str:
+    """The revision in line ids (``<topic>@<revision>:<line number>``)."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
@@ -309,13 +355,13 @@ def _events(value: str) -> set[str] | None:
 
 
 def _clean_text(text: str) -> bool:
-    """A single unmarked line of plain prose that renders back to itself."""
+    """A single line of plain prose without sigils that renders back to itself."""
     if not text or len(text) > MAX_TEXT or "<!--" in text or "-->" in text:
         return False
     if any(character in text for character in "\r\n"):
         return False
     (line,) = parse_topic(f"- {text}")
-    return line.marker is None and line.suffix is None and line.prose == text
+    return not line.prefix.markers and line.suffix is None and line.prose == text
 
 
 class _Merge:
@@ -352,6 +398,7 @@ class _Merge:
         for group in self._compatible(valid):
             self._apply(group)
         self._promote()
+        self._expire()
         return HabitPlan(
             self.snapshot,
             MappingProxyType(self._render()),
@@ -381,11 +428,13 @@ class _Merge:
         target = self.habits.get(observation.target) if observation.target is not None else None
         topic = target.topic if target is not None else observation.topic
         floors = [
-            floor for floor in (
+            floor
+            for floor in (
                 self.floors.get(observation.pattern_key),
                 self.snapshot.state.scope_floors.get(topic),
                 self.snapshot.state.scope_floors.get("habits"),
-            ) if floor is not None
+            )
+            if floor is not None
         ]
         floor = max(floors) if floors else None
         if floor is not None:
@@ -441,34 +490,35 @@ class _Merge:
         for observation, events in group:
             if observation.operation != "UPDATE":
                 merged.update(events)
+        prompted = frozenset(event for observation, _ in group for event in observation.prompted)
         match first.operation:
             case "ADD":
-                self._add(group, merged)
+                self._add(group, merged, prompted)
             case "CONFLICT":
-                self._challenge(group, merged)
+                self._challenge(group, merged, prompted)
             case "NONE" | "UPDATE":
                 assert first.target is not None
                 target = self.habits[first.target]
-                _reinforce(target, merged)
+                _reinforce(target, merged, prompted)
                 updates = [(o, e) for o, e in group if o.operation == "UPDATE"]
                 refused = bool(updates) and not self._update(target, updates)
                 if not refused or len(updates) < len(group):
                     self.accepted.append(first.pattern_key)
 
-    def _add(self, group: _Group, events: dict[str, date]) -> None:
+    def _add(self, group: _Group, events: dict[str, date], prompted: frozenset[str]) -> None:
         first = group[0][0]
         same_key = [habit for habit in self.habits.values() if habit.key == first.pattern_key]
         active = [habit for habit in same_key if habit.state == "active"]
         if len(active) == 1:
-            _reinforce(active[0], events)
+            _reinforce(active[0], events, prompted)
             self.accepted.append(first.pattern_key)
             return
         if same_key:
             self._reject_all(group, "key_in_use")
             return
-        self._create(group, events, first.topic, "active", None)
+        self._create(group, events, prompted, first.topic, "active", None)
 
-    def _challenge(self, group: _Group, events: dict[str, date]) -> None:
+    def _challenge(self, group: _Group, events: dict[str, date], prompted: frozenset[str]) -> None:
         first = group[0][0]
         assert first.target is not None
         challengers = [
@@ -481,20 +531,23 @@ class _Merge:
         if len(challengers) > 1:
             self._reject_all(group, "key_in_use")
         elif challengers:
-            _reinforce(challengers[0], events)
+            _reinforce(challengers[0], events, prompted)
             self.accepted.append(first.pattern_key)
         else:
             topic = self.habits[first.target].topic
-            self._create(group, events, topic, "pending", first.target)
+            self._create(group, events, prompted, topic, "pending", first.target)
 
     def _create(
         self,
         group: _Group,
         events: dict[str, date],
+        prompted: frozenset[str],
         topic: str,
         state: HabitState,
         challenges: str | None,
     ) -> None:
+        """A new line: an ADD starts tentative (``~~~``), a challenger pending;
+        either is a ``???`` proposal when any observation in ``group`` is."""
         first = group[0][0]
         assert first.new_id is not None
         normalized = normalize_text(first.text)
@@ -506,36 +559,45 @@ class _Merge:
             self.known.add(first.new_id)
             self.texts.add(normalized)
             self.habits[first.new_id] = _Habit(
-                topic,
-                first.new_id,
-                first.pattern_key,
-                first.text,
-                set(events.values()),
-                set(events),
-                state,
-                challenges,
-                None,
-                (),
-                None,
-                frozenset(),
+                topic=topic,
+                habit_id=first.new_id,
+                key=first.pattern_key,
+                text=first.text,
+                dates=set(events.values()),
+                events=set(events),
+                prompted=_prompted_days(events, prompted),
+                state=state,
+                challenges=challenges,
+                since=None,
+                proposal=any(observation.proposal for observation, _ in group),
+                tentative=state == "active",
+                extra=(),
+                line=None,
+                applied=frozenset(),
                 changed=True,
             )
             self.accepted.append(first.pattern_key)
 
     def _update(self, target: _Habit, updates: _Group) -> bool:
         """Reword ``target`` (keeping identity and evidence) unless every
-        cited event already reached it: a replay never rewords. False when
-        the new wording is refused."""
+        cited event already reached it: a replay never rewords. A proposal
+        update makes the line a ``???`` proposal again; ``???`` and ``~~~``
+        otherwise stay as they are. False when the new wording is refused."""
         fresh = {event for _, events in updates for event in events} - target.applied
+        if not fresh:
+            return True
         text = updates[0][0].text
         normalized = normalize_text(text)
-        if not fresh or normalized == normalize_text(target.text):
+        proposal = any(observation.proposal for observation, _ in updates)
+        if normalized != normalize_text(target.text):
+            if normalized in self.texts:
+                self._reject_all(updates, "duplicate_text")
+                return False
+            self.texts.add(normalized)
+            target.text = text
+        elif not proposal or target.proposal:
             return True
-        if normalized in self.texts:
-            self._reject_all(updates, "duplicate_text")
-            return False
-        self.texts.add(normalized)
-        target.text = text
+        target.proposal = target.proposal or proposal
         target.events |= fresh
         target.changed = True
         return True
@@ -545,12 +607,16 @@ class _Merge:
             self._reject(observation, reason)
 
     def _promote(self) -> None:
-        """A pending challenger with three distinct counting dates supersedes
-        its active predecessor in the same topic. Among several, the earliest
+        """A tentative (``~~~``) line loses its sigil once corroborated (see
+        ``_corroborated``). A corroborated pending challenger supersedes its
+        active predecessor in the same topic. Among several, the earliest
         third date wins, then more dates, then the most recent date; a full
         tie waits for later evidence. The predecessor's other challengers are
         reclassified against the successor: only their evidence dated after
         its activation counts, and none activates in this run."""
+        for habit in self.habits.values():
+            if habit.tentative and _corroborated(habit):
+                habit.tentative, habit.changed = False, True
         contenders: dict[str, list[_Habit]] = {}
         for habit in self.habits.values():
             if habit.state != "pending" or habit.challenges is None:
@@ -558,7 +624,7 @@ class _Merge:
             target = self.habits.get(habit.challenges)
             if target is None or target.state != "active" or target.topic != habit.topic:
                 continue
-            if len(_counting(habit)) >= CORROBORATION:
+            if _corroborated(habit):
                 contenders.setdefault(habit.challenges, []).append(habit)
         for target_id, items in sorted(contenders.items()):
             items.sort(key=_rank)
@@ -573,6 +639,16 @@ class _Merge:
                     habit.challenges, habit.since = winner.habit_id, activated
                     habit.changed = True
 
+    def _expire(self) -> None:
+        """Remove ``~~~`` lines without evidence for ``TENTATIVE_DAYS`` before
+        the cutoff, flooring their keys like any deleted machine habit so their
+        old evidence cannot bring them back."""
+        last = self.cutoff - timedelta(days=1)
+        for habit in self.habits.values():
+            if habit.tentative and (self.cutoff - max(habit.dates)).days > TENTATIVE_DAYS:
+                habit.removed = habit.changed = True
+                self.floors[habit.key] = max(self.floors.get(habit.key, last), last)
+
     def _render(self) -> dict[str, str]:
         texts: dict[str, str] = {}
         for file in self.snapshot.topics:
@@ -585,9 +661,17 @@ class _Merge:
             ):
                 line = habit.line
                 assert line is not None
-                text = text[: line.start] + _render_line(habit) + text[line.end :]
+                if habit.removed:
+                    newline = text.find("\n", line.end)
+                    text = text[: line.start] + text[len(text) if newline < 0 else newline + 1 :]
+                else:
+                    text = text[: line.start] + _render_line(habit) + text[line.end :]
             created = sorted(
-                (h for h in self.habits.values() if h.line is None and h.topic == topic),
+                (
+                    h
+                    for h in self.habits.values()
+                    if h.line is None and h.topic == topic and not h.removed
+                ),
                 key=lambda h: (min(h.dates), h.key),
             )
             if created:
@@ -616,6 +700,8 @@ def _order(observation: HabitObservation) -> tuple[object, ...]:
         observation.new_id or "",
         observation.text,
         sorted((event.day, event.event_id) for event in observation.evidence),
+        sorted(observation.prompted),
+        observation.proposal,
     )
 
 
@@ -623,6 +709,8 @@ def _well_formed(observation: HabitObservation) -> bool:
     if observation.topic not in _ORDER or not TOKEN.fullmatch(observation.pattern_key):
         return False
     if not _clean_text(observation.text):
+        return False
+    if not observation.prompted <= {event.event_id for event in observation.evidence}:
         return False
     target, new_id = observation.target, observation.new_id
     match observation.operation:
@@ -663,27 +751,39 @@ def _habit(topic: str, line: HabitLine) -> _Habit | None:
     events = _events(extra.get("events", ""))
     challenges = extra.get("challenges")
     since = None if "since" not in extra else iso_date(extra["since"])
+    prompted = _dates(extra.get("prompted", ""))
     if events is None or (challenges is not None and not TOKEN.fullmatch(challenges)):
         return None
     if "since" in extra and since is None:
         return None
+    if prompted is None or not prompted <= set(metadata.dates):
+        return None
     return _Habit(
-        topic,
-        metadata.habit_id,
-        metadata.key,
-        line.prose,
-        set(metadata.dates),
-        events,
-        state,
-        challenges,
-        since,
-        tuple(item for item in metadata.extra if item[0] not in _MERGE_FIELDS),
-        line,
-        frozenset(events),
+        topic=topic,
+        habit_id=metadata.habit_id,
+        key=metadata.key,
+        text=line.prose,
+        dates=set(metadata.dates),
+        events=events,
+        prompted=prompted,
+        state=state,
+        challenges=challenges,
+        since=since,
+        proposal=line.prefix.proposal,
+        tentative=line.prefix.tentative,
+        extra=tuple(item for item in metadata.extra if item[0] not in _MERGE_FIELDS),
+        line=line,
+        applied=frozenset(events),
     )
 
 
-_MERGE_FIELDS = frozenset({"events", "challenges", "since"})
+_MERGE_FIELDS = frozenset({"events", "challenges", "since", "prompted"})
+
+
+def _dates(value: str) -> set[date] | None:
+    items = [iso_date(item.strip()) for item in value.split(",") if item.strip()]
+    valid = {item for item in items if item is not None}
+    return valid if len(valid) == len(items) else None
 
 
 def _counting(habit: _Habit) -> list[date]:
@@ -691,18 +791,40 @@ def _counting(habit: _Habit) -> list[date]:
     return sorted(day for day in habit.dates if habit.since is None or day > habit.since)
 
 
+def _corroborated(habit: _Habit) -> bool:
+    """At least ``CORROBORATION`` counting dates, one of them with unprompted
+    evidence: answers to Jaapje's own suggestions alone never promote."""
+    counting = _counting(habit)
+    return len(counting) >= CORROBORATION and any(day not in habit.prompted for day in counting)
+
+
 def _rank(habit: _Habit) -> tuple[date, int, int, str]:
     counting = _counting(habit)
     return (counting[CORROBORATION - 1], -len(counting), -counting[-1].toordinal(), habit.habit_id)
 
 
-def _reinforce(habit: _Habit, events: dict[str, date]) -> None:
+def _prompted_days(events: Mapping[str, date], prompted: frozenset[str]) -> set[date]:
+    """Dates whose only evidence among ``events`` answers a Jaapje suggestion."""
+    return {day for day in events.values()} - {
+        day for event, day in events.items() if event not in prompted
+    }
+
+
+def _reinforce(habit: _Habit, events: dict[str, date], prompted: frozenset[str]) -> None:
     """Count each previously unseen date once; events on dates already
-    counted add nothing, so a replayed day changes no byte."""
+    counted add nothing, so a replayed day changes no byte. The one exception
+    is monotonic: unprompted evidence on a date known only from prompted
+    answers makes that date unprompted."""
     fresh = {event: day for event, day in events.items() if day not in habit.dates}
-    if fresh:
+    upgraded = {
+        event: day
+        for event, day in events.items()
+        if day in habit.prompted and event not in prompted
+    }
+    if fresh or upgraded:
         habit.dates |= set(fresh.values())
-        habit.events |= set(fresh)
+        habit.events |= set(fresh) | set(upgraded)
+        habit.prompted = (habit.prompted - set(upgraded.values())) | _prompted_days(fresh, prompted)
         habit.changed = True
 
 
@@ -715,12 +837,25 @@ def _render_line(habit: _Habit) -> str:
     ]
     if habit.events:
         fields.append("events=" + ",".join(sorted(habit.events)))
+    if habit.prompted:
+        fields.append("prompted=" + ",".join(day.isoformat() for day in sorted(habit.prompted)))
     if habit.challenges:
         fields.append(f"challenges={habit.challenges}")
     if habit.since:
         fields.append(f"since={habit.since.isoformat()}")
     fields.extend(f"{name}={value}" for name, value in habit.extra)
     fields.append(f"state={habit.state}")
-    prefix = "- " if habit.line is None else habit.line.raw[: habit.line.prefix.text]
     suffix = f"_({len(dates)}x, laatst {dates[-1].isoformat()})_"
-    return f"{prefix}{habit.text} {suffix} <!-- habit:{'; '.join(fields)} -->"
+    return f"{_prefix(habit)}{habit.text} {suffix} <!-- habit:{'; '.join(fields)} -->"
+
+
+def _prefix(habit: _Habit) -> str:
+    """Structure and sigils: an existing line keeps its exact prefix bytes
+    unless its ``???``/``~~~`` sigils change."""
+    sigils = ("??? " if habit.proposal else "") + ("~~~ " if habit.tentative else "")
+    line = habit.line
+    if line is None:
+        return "- " + sigils
+    if (line.prefix.proposal, line.prefix.tentative) == (habit.proposal, habit.tentative):
+        return line.raw[: line.prefix.text]
+    return line.raw[: line.prefix.body] + sigils

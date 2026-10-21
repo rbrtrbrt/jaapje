@@ -135,6 +135,21 @@ a live session can measure (see L2).
   `tests/test_memory_habits.py` (`test_marker_after_any_whitespace_and_structural_tokens`,
   `test_rejection_wins_over_authority`); `tests/test_admin_editor.py`
   (`test_habit_reset_recreates_empty_topics_and_blocks_pre_reset_evidence`).
+- **Sigils `???`/`~~~` and prompted answers (automated):** `tests/test_memory_habits.py`
+  (`test_review_sigils_combine_in_any_order_and_hide_the_line`,
+  `test_rejection_beats_every_sigil`, `test_sigils_count_only_at_the_line_start`);
+  `tests/test_memory_habit_merge.py`
+  (`test_an_add_starts_tentative_and_only_unprompted_evidence_lets_it_go_live`,
+  `test_prompted_answers_alone_never_let_a_challenger_supersede`,
+  `test_a_stale_tentative_line_is_removed_and_its_old_evidence_floored`,
+  `test_a_proposal_stays_hidden_through_promotion_and_updates`);
+  `tests/test_habit_extraction.py` (`test_prompted_answers_need_a_heard_completed_suggestion`,
+  `test_sensitive_inferred_and_derived_candidates_become_proposals`);
+  `tests/test_admin_editor.py` (`test_review_decisions_in_the_editor_never_add_authority`,
+  `test_accept_and_reject_actions_on_a_proposal`); `tests/test_admin_mission.py`
+  (`test_dashboard_counts_proposals_per_record_and_tentative_lines`). Sensitivity and
+  inference flags are the model's best-effort judgement; only `???` inheritance from a cited
+  `???` line is enforced in Python.
 - **Smokes done:** #32/#52 real-Gemini harness runs on the synthetic fixture
   (`tests/fixtures/habit_analysis/`, 21 completed turns, 3 dates): 3 valid candidates;
   the protected paraphrase, changed-key duplicate and cross-topic contradiction did not
@@ -146,12 +161,22 @@ a live session can measure (see L2).
   temporary copy of the synthetic fixture, `--since 2026-10-01 --until 2026-10-20`):**
   the log read was clean (21 completed user turns, 3 source dates, no skipped lines, gaps
   or damaged turns), then extraction failed with `extraction_error:ServerError` after
-  about two minutes. No retry; the copied inputs stayed byte-identical. The current
-  mission's semantic behaviour therefore remains **not observed**.
-- **Remaining (network, no speech):** rerun `task test-habit-analysis` with the current
-  mission once the provider responds; list every missed paraphrase, new-key duplicate and
-  cross-topic contradiction on #57. Semantic protection stays best-effort; report misses,
-  do not claim coverage.
+  about two minutes. No retry; the copied inputs stayed byte-identical.
+- **Sigil mission run (2026-10-21 10:16 CEST, `gemini-3.8-flash`, the `???`/`~~~` mission
+  and schema, temporary copy of the synthetic fixture, same window):** clean log read
+  (21 turns, 3 dates), one chunk, **3 validated, 0 rejected, 0 merge-rejected**: ADDs
+  for Mulisch after dinner, "Vraagt na het uitlezen van Trouw om NRC" (the transition's
+  condition preserved) and 15-second rewinds, each pooling all three dates, so the dry
+  run created them live (no `~~~`). No candidate was flagged sensitive, inferred or
+  prompted, and none cited a derived line (the fixture has no such material). The
+  protected paraphrase, changed-key phone duplicate, cross-topic radio contradiction,
+  jazz suggestion, generated Volkskrant arguments and interrupted Telegraaf did not
+  appear. Inputs stayed byte-identical.
+- **Remaining (network, no speech):** on real logs, check that health/finance-type
+  conclusions arrive flagged `sensitive`, rhythm inferences `inferred`, and `ja`/`nee`
+  answers in `prompted_evidence_event_ids`; list every missed paraphrase, new-key
+  duplicate and cross-topic contradiction. These flags and semantic protection stay
+  best-effort; report misses, do not claim coverage.
 
 ### S5 — Evidence provenance and opt-out
 

@@ -11,6 +11,7 @@ Writes go only through the closed ``MemoryCommand`` union with trusted
 
 from ._admin import ROOT_FILES, AdminDomain, AdminRecord, RawRecord
 from ._admin_edit import AdminCommand, EditRecord, MarkLine, RenamePerson, ResetDomain, ResetRecord
+from ._admin_lines import awaits_review
 from ._analysis_state import AnalysisStatus, analysis_category
 from ._books import UpdateBookProgress
 from ._habit_merge import MAX_TEXT as MAX_HABIT_TEXT
@@ -23,13 +24,16 @@ from ._habit_merge import (
     Rejection,
     SourceEvent,
     allocate_habit_ids,
+    habit_line_ids,
     habit_protection_reason,
     habit_targets,
     merge_habits,
     protected_habit_lines,
+    topic_revision,
 )
 from ._habit_publish import STATE_RECORD as HABIT_STATE_RECORD
 from ._habit_publish import HabitPublication, HabitsUnreadable, load_observations
+from ._habits import HabitReview
 from ._newspapers import SUPPORTED_NEWSPAPERS, SetNewspaperProgress
 from ._notes import AddNote, RemoveNote
 from ._people import SetPersonFact
@@ -60,6 +64,7 @@ __all__ = [
     "HabitObservation",
     "HabitPlan",
     "HabitPublication",
+    "HabitReview",
     "HabitSnapshot",
     "HabitTarget",
     "JsonScalar",
@@ -80,9 +85,12 @@ __all__ = [
     "SourceEvent",
     "allocate_habit_ids",
     "analysis_category",
+    "awaits_review",
+    "habit_line_ids",
     "habit_protection_reason",
     "habit_targets",
     "load_observations",
     "merge_habits",
     "protected_habit_lines",
+    "topic_revision",
 ]

@@ -25,6 +25,7 @@ from ._analysis_state import AnalysisStatus
 from ._context import UNAVAILABLE_INSTRUCTION
 from ._habit_merge import HabitPlan, HabitSnapshot
 from ._habit_publish import HabitPublication, HabitsUnreadable
+from ._habits import HabitReview
 from ._results import (
     MemoryContext,
     MemoryResult,
@@ -247,6 +248,15 @@ class MemoryWorker:
         except Exception as exc:
             logger.warning("[Geheugen] Beheerlezen mislukt (%s)", type(exc).__name__)
             return RawRecord("unreadable", path, category="lookup_unavailable")
+
+    async def habit_review(self) -> HabitReview | None:
+        """The Dashboard's ``???``/``~~~`` summary (see ``MemoryStore.habit_review``),
+        or None when the habits cannot be read."""
+        try:
+            return await self._submit(lambda store: store.habit_review(), mutation=False)
+        except Exception as exc:
+            logger.warning("[Geheugen] Gewoonte-overzicht mislukt (%s)", type(exc).__name__)
+            return None
 
     async def read_mission(self, path: Path) -> RawRecord:
         """The configured habit mission's text and byte revision (``_mission``).

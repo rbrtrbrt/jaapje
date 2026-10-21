@@ -155,6 +155,53 @@ def test_noop_save_preserves_all_bytes_and_only_inserted_lines_gain_authority(
     assert parse_topic(path.read_bytes().decode())[2].prefix.marker == "authoritative"
 
 
+PROPOSAL = (
+    "- ??? ~~~ Slikt 's ochtends pillen. _(1x, laatst 2026-10-18)_ "
+    "<!-- habit:id=h1; key=health.pills; dates=2026-10-18; state=active -->"
+)
+
+
+@pytest.mark.parametrize(
+    ("edited", "expected"),
+    [
+        ("- ~~~ Slikt", "- ~~~ Slikt"),  # accept the proposal, keep it tentative
+        ("- Slikt", "- Slikt"),  # accept both
+        ("-  ~~~ Slikt", "-  ~~~ Slikt"),
+        ("- xxx ~~~ Slikt", "- xxx ~~~ Slikt"),  # reject: ??? replaced by xxx
+        ("- ??? Slikt", "- ??? Slikt"),  # early accept of the tentative line only
+        ("- Slikt soms", "- !!! Slikt soms"),  # a real rewrite gains authority
+        ("- !!! ~~~ Slikt", "- !!! ~~~ Slikt"),
+    ],
+)
+def test_review_decisions_in_the_editor_never_add_authority(
+    store: MemoryStore, edited: str, expected: str
+) -> None:
+    path = store.root / HABIT
+    path.write_text(f"# Kranten\n{PROPOSAL}\n")
+    submitted = f"# Kranten\n{PROPOSAL.replace('- ??? ~~~ Slikt', edited, 1)}\n"
+
+    saved = store.admin_apply(EditRecord(HABIT, current_revision(store, HABIT), submitted), NOW)
+
+    assert saved.status == "ok"
+    assert path.read_text() == f"# Kranten\n{PROPOSAL.replace('- ??? ~~~ Slikt', expected, 1)}\n"
+
+
+def test_accept_and_reject_actions_on_a_proposal(store: MemoryStore) -> None:
+    path = store.root / HABIT
+    path.write_text(f"# Kranten\n{PROPOSAL}\n")
+
+    rejected = store.admin_apply(MarkLine(HABIT, current_revision(store, HABIT), 2, "reject"), NOW)
+    rejected_text = path.read_text()
+    restored = store.admin_apply(MarkLine(HABIT, rejected.revision or "", 2, "restore"), NOW)
+    accepted = store.admin_apply(MarkLine(HABIT, restored.revision or "", 2, "accept"), NOW)
+
+    assert rejected.status == restored.status == accepted.status == "ok"
+    assert rejected_text == f"# Kranten\n{PROPOSAL.replace('???', 'xxx', 1)}\n"
+    assert path.read_text() == f"# Kranten\n{PROPOSAL.replace('??? ~~~', ' ', 1)}\n"
+    (line,) = [line for line in parse_topic(path.read_text()) if line.metadata]
+    assert line.live and not line.prefix.markers
+
+
 @pytest.mark.parametrize("with_ids", [False, True])
 @pytest.mark.parametrize("explicit_rejection", [False, True])
 def test_multiline_edit_keeps_rejection_on_corresponding_habit(
@@ -544,6 +591,11 @@ def test_real_forms_edit_reject_restore_pin_and_rename_and_refresh_context(
             assert "Trouw" not in str((await worker.read(HABIT)).data)
             target, fields = Forms(html).action("restore")
             fields["line"] = "2"
+            status, html, _ = await fetch(target, fields=fields)
+            # A new habit is tentative (~~~): hidden until corroborated or accepted.
+            assert status == 200 and "Trouw" not in str((await worker.read(HABIT)).data)
+            target, fields = Forms(html).action("accept")
+            assert fields["line"] == "2"  # offered only on the ~~~ line
             status, _, _ = await fetch(target, fields=fields)
             assert status == 200 and "Trouw" in str((await worker.read(HABIT)).data)
 

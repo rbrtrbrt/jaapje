@@ -49,7 +49,7 @@ class MarkLine:
     record: str
     revision: str
     line: int
-    action: Literal["reject", "restore"]
+    action: Literal["accept", "reject", "restore"]
 
 
 @dataclass(frozen=True)
@@ -112,8 +112,8 @@ def apply_admin(
         if isinstance(command, EditRecord):
             text = mark_changed(raw.text, command.text)
         else:
-            if command.action not in {"reject", "restore"}:
-                return _invalid("Kies afwijzen of herstellen.")
+            if command.action not in {"accept", "reject", "restore"}:
+                return _invalid("Kies accepteren, afwijzen of herstellen.")
             lines = raw.text.split("\n")
             count = len(lines) - (1 if raw.text.endswith("\n") else 0)
             if not 1 <= command.line <= count:

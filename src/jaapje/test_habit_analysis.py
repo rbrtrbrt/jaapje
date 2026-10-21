@@ -98,7 +98,8 @@ async def run(args: argparse.Namespace) -> int:
         return 1
     print("\nVALIDATED CANDIDATES (operations remain proposals)")
     for observation in extraction.observations:
-        print(json.dumps(asdict(observation), ensure_ascii=False, default=str))
+        fields = asdict(observation) | {"prompted": sorted(observation.prompted)}
+        print(json.dumps(fields, ensure_ascii=False, default=str))
     print("\nREJECTED CANDIDATES")
     for rejection in extraction.rejections:
         print(json.dumps(asdict(rejection), ensure_ascii=False))

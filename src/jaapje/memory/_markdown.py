@@ -14,7 +14,9 @@ type Marker = Literal["authoritative", "rejected"]
 
 _STRUCTURE = re.compile(r"(?:[-*+>]|\d+\.|#{1,6})(?=\s|$)")
 _MARKER_SOURCE = r"(?:!!!|xxx(?![0-9a-z]))"
-_MARKER = re.compile(_MARKER_SOURCE, re.IGNORECASE)
+_SIGIL = re.compile(r"!!!|xxx(?![0-9a-z])|\?\?\?|~~~", re.IGNORECASE)
+"""Every line-start sigil: the administrator's ``!!!``/``xxx`` and the nightly
+habit job's ``???`` (proposal) and ``~~~`` (tentative)."""
 _FIELD = re.compile(
     rf"[ \t]*[-*+][ \t]+(?:{_MARKER_SOURCE}[ \t]*)*(?P<key>[^:]+?)[ \t]*:[ \t]*(?P<value>.*?)[ \t]*",
     re.IGNORECASE,
@@ -39,26 +41,37 @@ def iter_lines(text: str) -> Iterator[tuple[int, str]]:
 class LinePrefix:
     """A line's leading structure; offsets index into that line.
 
-    ``body`` follows whitespace and every structural token (where a marker is
-    inserted); ``text`` follows the markers and their whitespace.
+    ``body`` follows whitespace and every structural token (where a sigil is
+    inserted); ``text`` follows the sigils and their whitespace.
     """
 
     tokens: tuple[str, ...]
     markers: frozenset[str]
+    """Every sigil present: ``!!!``, ``xxx``, ``???`` and/or ``~~~``."""
     body: int
     text: int
 
     @property
     def marker(self) -> Marker | None:
-        """``xxx`` wins when a line carries both markers."""
+        """The administrator's marker; ``xxx`` wins when a line carries both."""
         if "xxx" in self.markers:
             return "rejected"
-        return "authoritative" if self.markers else None
+        return "authoritative" if "!!!" in self.markers else None
+
+    @property
+    def proposal(self) -> bool:
+        """``???``: a habit Jaapje proposes to the administrator."""
+        return "???" in self.markers
+
+    @property
+    def tentative(self) -> bool:
+        """``~~~``: a habit not yet corroborated on enough dates."""
+        return "~~~" in self.markers
 
 
 def line_prefix(line: str) -> LinePrefix:
     """Strip whitespace, then structural tokens (repeatedly, so ``> - !!!``
-    nests), then ``!!!``/``xxx`` markers."""
+    nests), then sigils (any combination, any order)."""
     position = len(line) - len(line.lstrip())
     tokens: list[str] = []
     while match := _STRUCTURE.match(line, position):
@@ -66,7 +79,7 @@ def line_prefix(line: str) -> LinePrefix:
         position = len(line) - len(line[match.end() :].lstrip())
     body = position
     markers: set[str] = set()
-    while match := _MARKER.match(line, position):
+    while match := _SIGIL.match(line, position):
         markers.add(match.group().lower())
         position = len(line) - len(line[match.end() :].lstrip())
     return LinePrefix(tuple(tokens), frozenset(markers), body, position)

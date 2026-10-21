@@ -1,4 +1,4 @@
-"""Habit topic lines: human markers, readable evidence and replay metadata.
+"""Habit topic lines: sigils, readable evidence and replay metadata.
 
 Habit bullets carry a readable evidence suffix and, when machine-written, an
 inline replay-metadata comment (#31 §8–§9)::
@@ -15,11 +15,15 @@ Human-written lines degrade instead of failing: no (valid) suffix means count
 1/date unknown, malformed metadata leaves the prose without machine identity.
 Live context (``usable``) shows only live lines; the raw file is never
 changed here. Only the nightly job writes habits; no live tool does.
+
+Sigils: ``xxx`` (administrator rejection) hides a line whatever else it
+carries; otherwise ``???`` (a proposal awaiting the administrator) and ``~~~``
+(tentative, not yet corroborated) hide it even next to ``!!!``.
 """
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
@@ -99,12 +103,15 @@ class HabitLine:
 
     @property
     def live(self) -> bool:
-        """Usable as context. ``xxx`` never is and ``!!!`` always is (the
-        administrator's word outranks lifecycle state); otherwise a line with
-        a habit comment needs ``state=active``, so a pending, superseded,
+        """Usable as context. ``xxx`` never is, nor are ``???`` proposals and
+        ``~~~`` tentative lines (even with ``!!!``); otherwise ``!!!`` always
+        is (the administrator's word outranks lifecycle state), and a line
+        with a habit comment needs ``state=active``, so a pending, superseded,
         missing or unreadable state never becomes advice."""
-        if self.marker is not None:
-            return self.marker == "authoritative"
+        if self.marker == "rejected" or self.prefix.proposal or self.prefix.tentative:
+            return False
+        if self.marker == "authoritative":
+            return True
         return not self.has_comment or self.state == "active"
 
     @property
@@ -232,6 +239,29 @@ def _shown(line: HabitLine) -> str:
         return line.raw
     before = line.raw[: line.comment_start - line.start]
     return (before + line.raw[line.comment_end - line.start :]).rstrip()
+
+
+@dataclass(frozen=True)
+class HabitReview:
+    """What waits for the administrator (Dashboard): per habit record its
+    ``???`` proposal lines, and the number of ``~~~`` tentative lines. Rejected
+    (``xxx``) lines count as neither."""
+
+    proposals: tuple[tuple[str, int], ...]
+    """(record path, proposal lines) for records with at least one."""
+    tentative: int
+
+
+def review(records: Iterable[tuple[str, str]]) -> HabitReview:
+    """Summarise (record path, text) pairs of habit topics."""
+    proposals: list[tuple[str, int]] = []
+    tentative = 0
+    for path, text in records:
+        lines = [line for line in parse_topic(text) if line.marker != "rejected"]
+        tentative += sum(line.prefix.tentative for line in lines)
+        if count := sum(line.prefix.proposal for line in lines):
+            proposals.append((path, count))
+    return HabitReview(tuple(proposals), tentative)
 
 
 def split_topics(index: Sequence[DomainIndex]) -> list[FixedTopic]:

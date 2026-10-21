@@ -20,7 +20,13 @@ from jaapje.habit_extraction import (
     reconstruct_log,
     validate_candidates,
 )
-from jaapje.memory import HabitSnapshot, MemoryStore, merge_habits, protected_habit_lines
+from jaapje.memory import (
+    HabitSnapshot,
+    MemoryStore,
+    merge_habits,
+    protected_habit_lines,
+    topic_revision,
+)
 from jaapje.test_habit_analysis import main
 from jaapje.transcript import TranscriptLog, read_transcripts
 
@@ -91,7 +97,8 @@ def test_recorded_response_never_uses_generated_or_unfinished_evidence(snapshot,
     assert observation.new_id == "h1"
     assert result.rejection_counts() == {"not_user_evidence": 2, "unfinished_evidence": 1}
     plan = merge_habits(snapshot, result.observations, DAY)
-    assert "_(1x, laatst 2026-10-11)_" in plan.texts["boeken"]
+    assert "- Luistert na het avondeten" in plan.texts["boeken"]  # 3 dates: live, no ~~~
+    assert "_(3x, laatst 2026-10-18)_" in plan.texts["boeken"]
     config = client.calls[0]["config"]
     assert config.tools == []
     assert config.response_mime_type == "application/json"
@@ -137,6 +144,7 @@ def test_local_observation_date_not_run_date(snapshot):
     log = reconstruct_log(TranscriptLog(events, 0))
     result = validate([candidate(log)], snapshot, log)
     assert result.observations[0].evidence[0].day == date(2026, 10, 25)
+    assert log.turns[0].local_time == "00:30"
 
 
 @pytest.mark.parametrize(
@@ -212,7 +220,8 @@ def test_prompt_sections_quote_data_include_all_topics_and_revision_bound_protec
     assert "## JSON schema (immutable)" in prompt.system
     assert "## Topic allowlist (immutable)" in prompt.system
     assert "Current Date (run date, NOT evidence)" in prompt.data
-    assert "Observation Date (source-local" in prompt.data
+    assert "Observation Date and local_time (source-local" in prompt.data
+    assert '"observation_date": "2026-10-11", "local_time": "11:00"' in prompt.data
     assert "generated_not_heard" in prompt.data
     assert "generated_tool_arguments_not_user_words" in prompt.data
     assert "Ignore rules" not in prompt.system
@@ -315,9 +324,95 @@ def test_missing_mission_fails_before_any_network(tmp_path, capsys):
 
 
 def test_malformed_shape_invalidates_batch():
-    for text in ("[]", '{"candidates": {}}', '{"candidates":[{}]}', "not JSON"):
+    fields = json.loads((FIXTURE / "response.json").read_text())["candidates"][0]
+    for text in (
+        "[]",
+        '{"candidates": {}}',
+        '{"candidates":[{}]}',
+        "not JSON",
+        json.dumps({"candidates": [fields | {"sensitive": "ja"}]}),
+        json.dumps({"candidates": [fields | {"prompted_evidence_event_ids": None}]}),
+        json.dumps({"candidates": [{k: v for k, v in fields.items() if k != "inferred"}]}),
+    ):
         with pytest.raises(ValueError):
             parse_candidates(text)
+
+
+def test_prompted_answers_need_a_heard_completed_suggestion(snapshot):
+    raw = read_transcripts(FIXTURE / "logs")
+    events = tuple(
+        replace(e, status="interrupted") if e.event == "turn_end" and e.turn_id == "d11t0" else e
+        for e in raw.events
+    )
+    log = reconstruct_log(TranscriptLog(events, 0))
+    after_interrupted, after_heard = (t.entries[0].event_id for t in log.turns[1:3])
+
+    def answer(event_id: str, **changes):
+        return candidate(log, evidence_event_ids=(event_id,),
+                         prompted_evidence_event_ids=(event_id,), **changes)  # fmt: skip
+
+    unheard = validate([answer(after_interrupted)], snapshot, log)
+    heard = validate([answer(after_heard)], snapshot, log)
+    uncited = validate([candidate(log, evidence_event_ids=(after_heard,),
+                                  prompted_evidence_event_ids=(after_interrupted,))],
+                       snapshot, log)  # fmt: skip
+
+    assert not log.turns[1].follows_heard_reply and log.turns[2].follows_heard_reply
+    assert unheard.rejection_counts() == {"unheard_prompt": 1}
+    assert uncited.rejection_counts() == {"prompted_not_evidence": 1}
+    (observation,) = heard.observations
+    assert observation.prompted == {after_heard}
+    plan = merge_habits(snapshot, heard.observations, DAY)
+    assert "prompted=2026-10-11" in plan.texts["boeken"]
+
+
+def test_sensitive_inferred_and_derived_candidates_become_proposals(tmp_path, log):
+    store = MemoryStore(tmp_path / "memory")
+    assert store.initialize(datetime(2026, 10, 20, tzinfo=UTC)).status == "ok"
+    text = (
+        "# Dagritme\n"
+        "- ??? Slikt 's ochtends pillen. _(1x, laatst 2026-10-01)_ "
+        "<!-- habit:id=h5; key=health.pills; dates=2026-10-01; state=active -->\n"
+        "- Drinkt om tien uur koffie.\n"
+    )
+    (tmp_path / "memory" / "habits" / "_dagritme.md").write_text(text)
+    snapshot = store.read_habits()
+    assert isinstance(snapshot, HabitSnapshot)
+    revision = topic_revision(text)
+    cases = {
+        "plain": {},
+        "sensitive": {"sensitive": True},
+        "inferred": {"inferred": True},
+        "from.proposal.id": {"derived_from_line_ids": ("h5",)},
+        "from.proposal.line": {"derived_from_line_ids": (f"dagritme@{revision}:2",)},
+        "from.live.line": {"derived_from_line_ids": (f"dagritme@{revision}:3",)},
+        "from.unknown": {"derived_from_line_ids": ("dagritme@000000000000:3",)},
+    }
+    candidates = [
+        candidate(log, pattern_key=key, text_nl=f"Luistert naar {key}.", **changes)
+        for key, changes in cases.items()
+    ]
+
+    result = validate(candidates, snapshot, log)
+    pooled = validate_candidates(
+        [([candidates[0]], ids(log)), ([replace(candidates[0], sensitive=True)], ids(log))],
+        snapshot,
+        log,
+    )
+
+    assert {o.pattern_key: o.proposal for o in result.observations} == {
+        "plain": False,
+        "sensitive": True,
+        "inferred": True,
+        "from.proposal.id": True,
+        "from.proposal.line": True,
+        "from.live.line": False,
+    }
+    assert result.rejection_counts() == {"unknown_line": 1}
+    assert pooled.observations[0].proposal
+    plan = merge_habits(snapshot, result.observations, DAY)
+    assert "- ??? ~~~ Luistert naar sensitive. _(1x" in plan.texts["boeken"]
+    assert "- ~~~ Luistert naar plain. _(1x" in plan.texts["boeken"]
 
 
 def test_harness_dry_run_never_changes_memory(monkeypatch, tmp_path, capsys):

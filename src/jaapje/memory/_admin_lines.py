@@ -6,7 +6,8 @@ from difflib import SequenceMatcher
 from ._habits import HabitLine, parse_topic
 from ._markdown import line_prefix
 
-_MARKER = re.compile(r"!!!|xxx(?![0-9a-z])", re.IGNORECASE)
+_MARKER = re.compile(r"!!!|xxx(?![0-9a-z])|\?\?\?|~~~", re.IGNORECASE)
+_REVIEW = frozenset({"???", "~~~"})
 
 
 def _lines(text: str) -> list[str]:
@@ -18,18 +19,43 @@ def _body(line: str) -> str:
     return line.removesuffix("\n").removesuffix("\r")
 
 
+def awaits_review(line: str) -> bool:
+    """A ``???`` proposal or ``~~~`` tentative line the administrator may accept."""
+    return bool(line_prefix(_body(line)).markers & _REVIEW)
+
+
 def mark_line(line: str, action: str) -> str:
-    """Splice marker characters only; whitespace, prose and metadata stay exact."""
+    """Splice marker characters only; whitespace, prose and metadata stay exact.
+
+    ``accept`` deletes ``???`` and ``~~~``; ``reject`` replaces ``???`` by
+    ``xxx`` (or inserts ``xxx``); ``restore`` deletes ``xxx``."""
     prefix = line_prefix(_body(line))
     spans = list(_MARKER.finditer(line, prefix.body, prefix.text))
-    if action == "restore":
+    if action in {"restore", "accept"}:
+        removed = {"xxx"} if action == "restore" else _REVIEW
         for match in reversed(spans):
-            if match.group().lower() == "xxx":
+            if match.group().lower() in removed:
                 line = line[: match.start()] + line[match.end() :]
         return line
     if prefix.marker == "rejected":
         return line
+    if proposal := next((match for match in spans if match.group() == "???"), None):
+        return line[: proposal.start()] + "xxx" + line[proposal.end() :]
     return line[: prefix.body] + "xxx " + line[prefix.body :]
+
+
+def _accepted_or_rejected(prior: str, line: str) -> bool:
+    """The edit only deleted ``???``/``~~~`` (accept), possibly adding ``xxx``
+    (reject): a review decision, not an administrator rewrite."""
+    old, new = line_prefix(prior), line_prefix(line)
+    removed, added = old.markers - new.markers, new.markers - old.markers
+    return (
+        bool(removed)
+        and removed <= _REVIEW
+        and added <= {"xxx"}
+        and prior[: old.body].rstrip() == line[: new.body].rstrip()
+        and prior[old.text :] == line[new.text :]
+    )
 
 
 def _corresponding(
@@ -113,7 +139,9 @@ def mark_changed(previous: str, submitted: str) -> str:
     """Keep unchanged physical lines byte-for-byte, including their terminators.
 
     Browsers normalize textarea line endings. Match logical content instead;
-    changed/new nonblank lines get !!! after their nested structural prefix.
+    changed/new nonblank lines get !!! after their nested structural prefix,
+    except a review decision: deleting ``???``/``~~~`` (accept), optionally
+    adding ``xxx`` (reject), with prose and structure unchanged.
     A changed rejected line stays rejected even if its marker was removed.
     """
     old, new = _lines(previous), _lines(submitted)
@@ -151,7 +179,11 @@ def mark_changed(previous: str, submitted: str) -> str:
             if line_prefix(_body(prior)).marker == "rejected" and prefix.marker != "rejected":
                 line = mark_line(line, "reject")
                 prefix = line_prefix(_body(line))
-            if _body(line).strip() and "!!!" not in prefix.markers:
+            if (
+                _body(line).strip()
+                and "!!!" not in prefix.markers
+                and not _accepted_or_rejected(_body(prior), _body(line))
+            ):
                 line = line[: prefix.body] + "!!! " + line[prefix.body :]
             result.append(line)
     return "".join(result)

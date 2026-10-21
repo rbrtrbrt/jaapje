@@ -416,8 +416,10 @@ def test_volume_threshold_counts_completed_turns_and_distinct_dates(
             LogTurn(
                 str(i),
                 date(2026, 10, 10 + i % dates),
+                "09:00",
                 "completed",
                 (LogEntry(f"user{i}", "user", "Lees Trouw."),),
+                False,
             )
             for i in range(turns)
         ),

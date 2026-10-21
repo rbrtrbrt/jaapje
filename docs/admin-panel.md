@@ -46,16 +46,18 @@ encrypted at rest. So it must never be reachable outside the tailnet:
   `Origin` naming the panel itself, else `403`. Request bodies are capped at 4 MiB (`413`).
   Forms use ordinary POSTs; no JavaScript is needed or permitted by the CSP.
 - Secrets are never shown: the Dashboard renders only the health and analysis snapshots
-  (states, counts, times, topic names and fixed categories by construction), and the panel
-  serves nothing outside memory records and the one configured mission file.
+  (states, counts, times, topic names and fixed categories by construction) and habit
+  review counts with links to the habit files holding `???` proposals (never their text),
+  and the panel serves nothing outside memory records and the one configured mission file.
   `.env`, the memory root's `.lock` and any stray file are unreachable.
 
 ## What the Memory browser shows
 
 `/memory` lists `people/ books/ preferences/ notes/ habits/` records (pinned `_` files as
 `vastgezet`, others `op aanvraag`) plus the root files `person-attributes.md` and
-`newspapers.md`. A record page shows the file's raw, unfiltered Markdown (including `xxx`
-lines that `readMemory` hides), an editor, per-line marker controls and its revision.
+`newspapers.md`. A record page shows the file's raw, unfiltered Markdown (including `xxx`,
+`???` and `~~~` lines that `readMemory` hides), an editor, per-line marker controls and its
+revision.
 Records go through the safe read layer (`_index.lookup`); root files use an explicit allowlist.
 Traversal, dotfiles, temps, `.bak`/`~` backups, symlinks (records, directories, root files)
 and unknown paths are refused with `403`; a missing record is `404`; a storage failure `503`.
@@ -81,10 +83,22 @@ A domain with unsafe entries says so, without serving them.
   not inherit rejection merely because they precede an edited rejected line. Without IDs,
   ambiguous multi-line rewrites cannot establish correspondence; use the per-line controls
   to reject/restore explicitly. Markers apply to one physical line, not the paragraph below.
-- **Afwijzen xxx** adds a rejection marker to the selected line; **Herstellen** removes
-  only the three `xxx` characters. Neither operation rewrites the line's metadata, evidence,
+  A review decision is not an edit: a line whose only change is deleting `???`/`~~~`
+  (accept), optionally adding `xxx` (reject), does not receive `!!!`.
+- **Afwijzen xxx** adds a rejection marker to the selected line, replacing a `???`
+  proposal sigil when there is one; **Herstellen** removes only the three `xxx` characters.
+  **Accepteren** (shown only on `???`/`~~~` lines) deletes `???` and `~~~`, so Jaapje uses
+  the line from the next connection. None of them rewrites the line's metadata, evidence,
   whitespace or an existing `!!!`. A separator added for a marker can remain after restoring.
-  The administrator always sees rejected lines; voice reads still filter them.
+  The administrator always sees rejected, proposed and tentative lines; voice reads still
+  filter them.
+- `???` lines are proposals from the nightly job (sensitive subjects, inferred habits, and
+  habits derived from another `???` line); sensitivity and inference are the model's
+  best-effort judgement, only inheritance from a cited `???` line is enforced by code.
+  `~~~` lines are tentative: the job removes `~~~` once a habit is corroborated on three
+  dates (one with evidence other than answers to Jaapje's suggestions) and deletes a `~~~`
+  line after 60 days without new evidence. The Dashboard lists how many proposals wait in
+  which habit file, and how many tentative lines exist.
 - **Vastzetten / Losmaken** calls the existing revision-checked pin operation: a safe
   no-overwrite rename adds/removes the leading `_`, leaving the contents unchanged.
   Root files have no pin control.
@@ -212,6 +226,10 @@ Use a tailnet browser and disposable test records (or take a private backup firs
    and the next nightly run's rejection of pre-reset evidence. Cancel once before confirming.
 7. While speaking to Jaapje, perform the edits again and compare the audio health counters
    listed above. Verify the form layout/buttons in the actual tailnet browser (no scripts).
+8. Put a disposable `- ??? ~~~ …` line in a habit topic. The Dashboard must count one
+   proposal and one tentative line and link to that topic. Click **Accepteren**: both sigils
+   disappear, no `!!!` is added and the counts drop. On a second `- ??? …` line click
+   **Afwijzen xxx**: `???` becomes `xxx`.
 
 ### Mission and analysis device/browser acceptance (#56)
 

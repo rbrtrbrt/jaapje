@@ -33,6 +33,7 @@ from ..lifecycle import blocking
 from ..memory import (
     AdminCommand,
     EditRecord,
+    HabitReview,
     MarkLine,
     MemoryResult,
     MemoryWorker,
@@ -239,8 +240,10 @@ class AdminPanel:
         finally:
             future.cancel()
 
-    async def _current_snapshot(self) -> tuple[Mapping[str, object], Mapping[str, object]]:
-        return self._snapshot(), self._analysis.snapshot()
+    async def _current_snapshot(
+        self,
+    ) -> tuple[Mapping[str, object], Mapping[str, object], HabitReview | None]:
+        return self._snapshot(), self._analysis.snapshot(), await self._memory.habit_review()
 
     async def _request_run(self) -> tuple[StartResult, Mapping[str, object]]:
         # Synchronous admission on the loop; the runner owns the started task.
@@ -488,7 +491,7 @@ def _record_command(path: str, fields: Mapping[str, str]) -> AdminCommand:
     match fields["action"]:
         case "save":
             return EditRecord(path, revision, fields["text"])
-        case "reject" | "restore" as action:
+        case "accept" | "reject" | "restore" as action:
             return MarkLine(path, revision, int(fields["line"]), action)
         case "rename":
             return RenamePerson(path, revision, fields["attribute"], fields["value"])

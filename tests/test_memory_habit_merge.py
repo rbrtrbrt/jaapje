@@ -4,7 +4,7 @@ import json
 import os
 import random
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 
@@ -98,8 +98,11 @@ def observe(
     new_id: str | None = None,
     events: list[str] | None = None,
     relations: dict[str, str] | None = None,
+    prompted: bool = False,
+    proposal: bool = False,
 ) -> HabitObservation:
-    """A validated observation assessing every protected line as unrelated."""
+    """A validated observation assessing every protected line as unrelated;
+    ``prompted``: every event answers a heard Jaapje suggestion."""
     ids = events or [f"{key}-{day.isoformat()}" for day in days]
     if relations is None:
         snapshot = read_habits(root)
@@ -113,6 +116,8 @@ def observe(
         relations=relations,
         target=target,
         new_id=new_id,
+        prompted=frozenset(ids) if prompted else frozenset(),
+        proposal=proposal,
     )
 
 
@@ -300,6 +305,122 @@ def test_a_challenger_tie_waits_for_later_evidence(root: Path) -> None:
 
     assert tie == ["active", "pending", "pending"]
     assert [state for _, state in states(root)] == ["superseded", "pending", "active"]
+
+
+# --- tentative lines, prompted answers and proposals ----------------------------
+
+
+def test_an_add_starts_tentative_and_only_unprompted_evidence_lets_it_go_live(
+    root: Path,
+) -> None:
+    text = "Luistert 's avonds naar Radio 1."
+
+    def seen(day: date, *, prompted: bool, event: str | None = None) -> HabitObservation:
+        add = day == D1
+        return observe(root, "radio.evening", text, "ADD" if add else "NONE", [day],
+                       topic_name="radio", target=None if add else "h1",
+                       new_id="h1" if add else None, events=[event] if event else None,
+                       prompted=prompted)  # fmt: skip
+
+    learn_habits(root, [seen(D1, prompted=True)], CUTOFF)
+    created = topic(root, "radio.md")
+    learn_habits(root, [seen(D2, prompted=True)], CUTOFF)
+    learn_habits(root, [seen(D3, prompted=True)], CUTOFF)
+    prompted_only = topic(root, "radio.md")
+    replay = learn_habits(root, [seen(D3, prompted=True)], CUTOFF)
+    learn_habits(root, [seen(D3, prompted=False, event="own-words")], CUTOFF)
+    unprompted_replay = learn_habits(root, [seen(D3, prompted=False, event="own-words")], CUTOFF)
+
+    assert f"\n- ~~~ {text} _(1x, laatst 2026-10-11)_ <!--" in created
+    assert usable(created) == "# Radio\n"
+    (tentative,) = [line for line in parse_topic(prompted_only) if line.metadata]
+    assert tentative.prefix.tentative and not tentative.live
+    assert tentative.suffix is not None and tentative.suffix.count == 3
+    assert tentative.metadata is not None
+    assert dict(tentative.metadata.extra)["prompted"] == "2026-10-11,2026-10-12,2026-10-13"
+    assert replay.publication.outcome == "unchanged"
+    assert unprompted_replay.publication.outcome == "unchanged"
+    (line,) = habit_lines(root, "radio.md")
+    assert not line.prefix.markers and line.live
+    assert line.metadata is not None
+    assert dict(line.metadata.extra)["prompted"] == "2026-10-11,2026-10-12"
+    assert usable(topic(root, "radio.md")) == f"# Radio\n- {text} _(3x, laatst 2026-10-13)_\n"
+
+
+def test_prompted_answers_alone_never_let_a_challenger_supersede(root: Path) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    nrc = "Leest 's ochtends NRC."
+    asked = observe(root, "newspaper.nrc", nrc, "CONFLICT", [D1, D2, D3], target="h1",
+                    new_id="h2", prompted=True)  # fmt: skip
+    said = observe(root, "newspaper.nrc", nrc, "CONFLICT", [D2], target="h1", new_id="h3",
+                   events=["own-words"])  # fmt: skip
+
+    learn_habits(root, [asked], CUTOFF)
+    waiting = states(root)
+    learn_habits(root, [said], CUTOFF)
+
+    assert waiting == [("Leest 's ochtends Trouw.", "active"), (nrc, "pending")]
+    assert states(root) == [("Leest 's ochtends Trouw.", "superseded"), (nrc, "active")]
+
+
+def test_a_stale_tentative_line_is_removed_and_its_old_evidence_floored(root: Path) -> None:
+    kept = (
+        "- !!! ~~~ Luistert naar Radio 4. "
+        "<!-- habit:id=h9; key=radio.classic; dates=2026-01-01; state=active -->"
+    )
+    write_topic(root, "radio.md", kept)
+
+    def add(days: list[date], new_id: str) -> HabitObservation:
+        return observe(root, "radio.evening", "Luistert 's avonds.", "ADD", days,
+                       topic_name="radio", new_id=new_id)  # fmt: skip
+
+    learn_habits(root, [add([D1], "h1")], CUTOFF)
+    quiet = learn_habits(root, [], D1 + timedelta(days=60))
+    expiry = D1 + timedelta(days=61)
+    expired = learn_habits(root, [], expiry)
+    resurrect = learn_habits(root, [add([D1, D2], "h2")], expiry)
+
+    assert quiet.publication.outcome == "unchanged"
+    assert expired.publication.published == ("habits/radio", "state/habits.md")
+    assert topic(root, "radio.md") == f"# Radio\n{kept}\n"  # admin-touched lines stay
+    floor = (expiry - timedelta(days=1)).isoformat()
+    assert f"- floor radio.evening: {floor}" in state_file(root).read_text()
+    assert resurrect.plan.rejection_counts() == {"before_floor": 1}
+
+
+def test_a_proposal_stays_hidden_through_promotion_and_updates(root: Path) -> None:
+    write_topic(root, "kranten.md", TROUW)
+    knee, stiff = "Loopt 's ochtends moeizaam door kniepijn.", "Loopt 's ochtends stroef."
+
+    def seen(
+        operation: str, days: list[date], text: str = knee, *, proposal: bool = False
+    ) -> HabitObservation:
+        add = operation == "ADD"
+        return observe(root, "health.knee", text, operation, days, topic_name="dagritme",
+                       target=None if add else "h2", new_id="h2" if add else None,
+                       proposal=proposal)  # fmt: skip
+
+    flag_trouw = observe(root, "newspaper.morning", "Leest 's ochtends Trouw aan tafel.",
+                         "UPDATE", [D4], target="h1", proposal=True)  # fmt: skip
+    learn_habits(root, [seen("ADD", [D1], proposal=True)], CUTOFF)
+    created = topic(root, "_dagritme.md")
+    learn_habits(root, [seen("NONE", [D2, D3])], CUTOFF)
+    (corroborated,) = habit_lines(root, "_dagritme.md")
+    learn_habits(root, [seen("UPDATE", [D4], stiff), flag_trouw], CUTOFF)
+    replay = learn_habits(root, [seen("UPDATE", [D4], stiff), flag_trouw], CUTOFF)
+    (line,) = habit_lines(root, "_dagritme.md")
+    (trouw,) = habit_lines(root, "kranten.md")
+    write_topic(root, "kranten.md", trouw.raw.replace("??? ", "", 1))  # the administrator accepts
+    accepted = learn_habits(root, [flag_trouw], CUTOFF)
+
+    assert f"- ??? ~~~ {knee} _(1x" in created
+    assert corroborated.prefix.proposal and not corroborated.prefix.tentative
+    assert line.prefix.proposal and line.prose == stiff
+    assert trouw.prefix.proposal and trouw.prose == "Leest 's ochtends Trouw aan tafel."
+    assert "Loopt" not in usable(topic(root, "_dagritme.md"))
+    assert "Trouw" not in usable(trouw.raw)
+    assert replay.publication.outcome == "unchanged"
+    assert accepted.publication.outcome == "unchanged"  # a replay never re-proposes
 
 
 # --- protection ----------------------------------------------------------------
@@ -653,7 +774,11 @@ def test_the_worker_publishes_fixture_habits_into_the_next_session(root: Path) -
     fixture = json.dumps([
         {"pattern_key": "routine.nap", "destination_topic": "dagritme",
          "text_nl": "Doet na de lunch een dutje.", "operation": "ADD", "new_habit_id": "h1",
-         "evidence": [{"event_id": "e1", "date": "2026-10-11"}], "relations": {}},
+         "evidence": [{"event_id": f"e{day}", "date": f"2026-10-{day}"} for day in (11, 12, 13)],
+         "relations": {}},
+        {"pattern_key": "routine.walk", "destination_topic": "dagritme",
+         "text_nl": "Wandelt na het ontbijt.", "operation": "ADD", "new_habit_id": "h2",
+         "evidence": [{"event_id": "w1", "date": "2026-10-11"}], "relations": {}},
     ])  # fmt: skip
 
     async def run() -> tuple[HabitPublication, str]:
@@ -672,7 +797,9 @@ def test_the_worker_publishes_fixture_habits_into_the_next_session(root: Path) -
     publication, prompt = asyncio.run(run())
 
     assert publication.published == ("habits/dagritme", "state/habits.md")
-    assert "- Doet na de lunch een dutje. _(1x, laatst 2026-10-11)_" in prompt
+    assert "- Doet na de lunch een dutje. _(3x, laatst 2026-10-13)_" in prompt
+    assert "Wandelt" not in prompt  # one date: still tentative
+    assert "- ~~~ Wandelt na het ontbijt. _(1x, laatst 2026-10-11)_" in topic(root, "_dagritme.md")
     assert "habit:" not in prompt
 
 
