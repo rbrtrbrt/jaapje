@@ -130,7 +130,7 @@ async def serve_on_loop(
             request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
             path = urlsplit(request.split(b" ", 2)[1].decode()).path
             if path == "/":
-                html = pages.dashboard(snapshot(), analysis.snapshot())
+                html = pages.dashboard(snapshot(), analysis.snapshot(), await memory.habit_review())
             elif path == "/memory":
                 html = pages.memory_index(await memory.admin_overview() or ())
             else:

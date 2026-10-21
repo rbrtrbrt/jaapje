@@ -327,6 +327,11 @@ def test_an_add_starts_tentative_and_only_unprompted_evidence_lets_it_go_live(
     learn_habits(root, [seen(D2, prompted=True)], CUTOFF)
     learn_habits(root, [seen(D3, prompted=True)], CUTOFF)
     prompted_only = topic(root, "radio.md")
+    untagged_replay = learn_habits(root, [seen(D2, prompted=False), seen(D3, prompted=False)],
+                                   CUTOFF)  # fmt: skip
+    learn_habits(root, [seen(D2, prompted=True, event="asked-again")], CUTOFF)
+    recorded = topic(root, "radio.md")
+    untagged_again = learn_habits(root, [seen(D2, prompted=False, event="asked-again")], CUTOFF)
     replay = learn_habits(root, [seen(D3, prompted=True)], CUTOFF)
     learn_habits(root, [seen(D3, prompted=False, event="own-words")], CUTOFF)
     unprompted_replay = learn_habits(root, [seen(D3, prompted=False, event="own-words")], CUTOFF)
@@ -339,6 +344,10 @@ def test_an_add_starts_tentative_and_only_unprompted_evidence_lets_it_go_live(
     assert tentative.metadata is not None
     assert dict(tentative.metadata.extra)["prompted"] == "2026-10-11,2026-10-12,2026-10-13"
     assert replay.publication.outcome == "unchanged"
+    # A replay that loses the prompted tag on an event the line holds changes nothing.
+    assert untagged_replay.publication.outcome == "unchanged"
+    assert "asked-again" in recorded and "\n- ~~~ " in recorded
+    assert untagged_again.publication.outcome == "unchanged"
     assert unprompted_replay.publication.outcome == "unchanged"
     (line,) = habit_lines(root, "radio.md")
     assert not line.prefix.markers and line.live
@@ -386,6 +395,38 @@ def test_a_stale_tentative_line_is_removed_and_its_old_evidence_floored(root: Pa
     floor = (expiry - timedelta(days=1)).isoformat()
     assert f"- floor radio.evening: {floor}" in state_file(root).read_text()
     assert resurrect.plan.rejection_counts() == {"before_floor": 1}
+
+
+def test_an_expired_tentative_line_frees_its_challengers(root: Path) -> None:
+    learn_habits(root, [observe(root, "radio.evening", "Luistert 's avonds.", "ADD", [D1],
+                                topic_name="radio", new_id="h1")], CUTOFF)  # fmt: skip
+    learn_habits(root, [observe(root, "radio.morning", "Luistert 's ochtends.", "CONFLICT", [D2],
+                                target="h1", new_id="h2")], CUTOFF)  # fmt: skip
+    expiry = D1 + timedelta(days=61)
+
+    learn_habits(root, [], expiry)
+    (freed,) = habit_lines(root, "radio.md")
+    again = learn_habits(root, [observe(root, "radio.morning", "Luistert 's ochtends.", "NONE",
+                                        [D1 + timedelta(days=30)], target="h2")], expiry)  # fmt: skip
+
+    assert freed.prefix.tentative and freed.state == "active" and freed.metadata is not None
+    assert freed.metadata.habit_id == "h2"
+    assert not {"challenges", "since"} & dict(freed.metadata.extra).keys()
+    assert again.plan.accepted == ("radio.morning",)
+    (line,) = habit_lines(root, "radio.md")
+    assert line.prefix.tentative and line.suffix is not None and line.suffix.count == 2
+
+
+def test_a_challenger_of_a_proposal_is_a_proposal_too(root: Path) -> None:
+    write_topic(root, "kranten.md", TROUW.replace("- ", "- ??? ", 1))
+    nrc = "Leest 's ochtends NRC."
+
+    learn_habits(root, [observe(root, "newspaper.nrc", nrc, "CONFLICT", [D1], target="h1",
+                                new_id="h2")], CUTOFF)  # fmt: skip
+
+    old, challenger = habit_lines(root, "kranten.md")
+    assert old.prefix.proposal and challenger.prefix.proposal
+    assert (challenger.prose, challenger.state) == (nrc, "pending")
 
 
 def test_a_proposal_stays_hidden_through_promotion_and_updates(root: Path) -> None:

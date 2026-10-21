@@ -547,7 +547,9 @@ class _Merge:
         challenges: str | None,
     ) -> None:
         """A new line: an ADD starts tentative (``~~~``), a challenger pending;
-        either is a ``???`` proposal when any observation in ``group`` is."""
+        either is a ``???`` proposal when any observation in ``group`` is, and a
+        challenger also when the line it challenges is (only the administrator
+        decides a proposal)."""
         first = group[0][0]
         assert first.new_id is not None
         normalized = normalize_text(first.text)
@@ -569,7 +571,8 @@ class _Merge:
                 state=state,
                 challenges=challenges,
                 since=None,
-                proposal=any(observation.proposal for observation, _ in group),
+                proposal=any(observation.proposal for observation, _ in group)
+                or (challenges is not None and self.habits[challenges].proposal),
                 tentative=state == "active",
                 extra=(),
                 line=None,
@@ -642,12 +645,21 @@ class _Merge:
     def _expire(self) -> None:
         """Remove ``~~~`` lines without evidence for ``TENTATIVE_DAYS`` before
         the cutoff, flooring their keys like any deleted machine habit so their
-        old evidence cannot bring them back."""
+        old evidence cannot bring them back. A removed line's pending
+        challengers become tentative habits of their own."""
         last = self.cutoff - timedelta(days=1)
-        for habit in self.habits.values():
-            if habit.tentative and (self.cutoff - max(habit.dates)).days > TENTATIVE_DAYS:
-                habit.removed = habit.changed = True
-                self.floors[habit.key] = max(self.floors.get(habit.key, last), last)
+        expired = [
+            habit
+            for habit in self.habits.values()
+            if habit.tentative and (self.cutoff - max(habit.dates)).days > TENTATIVE_DAYS
+        ]
+        for habit in expired:
+            habit.removed = habit.changed = True
+            self.floors[habit.key] = max(self.floors.get(habit.key, last), last)
+            for challenger in self.habits.values():
+                if challenger.state == "pending" and challenger.challenges == habit.habit_id:
+                    challenger.state, challenger.challenges, challenger.since = "active", None, None
+                    challenger.tentative = challenger.changed = True
 
     def _render(self) -> dict[str, str]:
         texts: dict[str, str] = {}
@@ -813,17 +825,20 @@ def _prompted_days(events: Mapping[str, date], prompted: frozenset[str]) -> set[
 def _reinforce(habit: _Habit, events: dict[str, date], prompted: frozenset[str]) -> None:
     """Count each previously unseen date once; events on dates already
     counted add nothing, so a replayed day changes no byte. The one exception
-    is monotonic: unprompted evidence on a date known only from prompted
-    answers makes that date unprompted."""
+    is monotonic: a new event on a date known only from prompted answers is
+    recorded, and when it is unprompted the date becomes unprompted. An event
+    the line already holds never changes its date's status, so a replay that
+    loses the prompted tag cannot promote anything."""
     fresh = {event: day for event, day in events.items() if day not in habit.dates}
-    upgraded = {
+    seen = {
         event: day
         for event, day in events.items()
-        if day in habit.prompted and event not in prompted
+        if day in habit.prompted and event not in habit.events
     }
-    if fresh or upgraded:
+    upgraded = {event: day for event, day in seen.items() if event not in prompted}
+    if fresh or seen:
         habit.dates |= set(fresh.values())
-        habit.events |= set(fresh) | set(upgraded)
+        habit.events |= set(fresh) | set(seen)
         habit.prompted = (habit.prompted - set(upgraded.values())) | _prompted_days(fresh, prompted)
         habit.changed = True
 

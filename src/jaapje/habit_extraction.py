@@ -148,7 +148,9 @@ def reconstruct_log(log: TranscriptLog) -> EvidenceLog:
         for event in ordered:
             if event.turn_id is not None and event.event not in {"session_start", "session_end"}:
                 grouped[(event.session_id, event.turn_id)].append(event)
-        previous: dict[str | None, LogTurn] = {}
+        # Per session: the previous turn and its last sequence. A hole between
+        # the two may hide a dropped turn, so the reply is then not known heard.
+        previous: dict[str | None, tuple[LogTurn, int]] = {}
         for (session, _), group in grouped.items():
             first, last = group[0], group[-1]
             broken = any(first.sequence < b <= last.sequence for b in breaks) or any(
@@ -206,9 +208,11 @@ def reconstruct_log(log: TranscriptLog) -> EvidenceLog:
                 moment.strftime("%H:%M"),
                 status or "unfinished",
                 tuple(entries),
-                prior is not None and prior.heard_reply,
+                prior is not None
+                and prior[0].heard_reply
+                and not any(prior[1] < b <= first.sequence for b in breaks),
             )
-            previous[session] = turn
+            previous[session] = (turn, last.sequence)
             turns.append(turn)
     return EvidenceLog(
         tuple(turns),
@@ -232,14 +236,16 @@ corroboration. Do not echo suggestions into habits. No fabrication, implicit
 attributes, speaker confusion, meta-extraction or contamination from another
 person's details.
 
-PROMPTED ANSWERS: When the previous turn of the same session is status=completed
-(not interrupted) and its generated_not_heard text made a suggestion, the user's
-answer in the next turn (e.g. ja/nee) is evidence of accepting or declining it,
-read together with that suggestion as context. Cite the USER event id, never the
-assistant's, and list it in prompted_evidence_event_ids too (a subset of
-evidence_event_ids). An answer to an interrupted or unfinished suggestion is no
-evidence; Python rejects it. A decline (nee) counts fully as evidence for what it
-shows. Every user event answering a suggestion MUST be listed as prompted.
+PROMPTED ANSWERS: A turn with follows_heard_reply=true directly follows, in the same
+session, a completed (not interrupted) turn with assistant output. If that output's
+generated_not_heard text made a suggestion, the user's answer in this turn (e.g.
+ja/nee) is evidence of accepting or declining it, read together with that suggestion
+as context. Cite the USER event id, never the assistant's, and list it in
+prompted_evidence_event_ids too (a subset of evidence_event_ids). List a prompted id
+ONLY from a turn with follows_heard_reply=true; an answer in any other turn (e.g. to
+an interrupted or unfinished suggestion) is no evidence, and Python rejects the whole
+candidate. A decline (nee) counts fully as evidence for what it shows. Every user
+event answering a heard suggestion MUST be listed as prompted.
 
 TEMPORAL GROUNDING: Observation Date belongs to the source turn; local_time is the
 source-local time of its first user input and may show a daily rhythm. Current Date
@@ -374,6 +380,7 @@ def build_prompts(
                     "turn_id": turn.turn_id,
                     "observation_date": turn.observation_date.isoformat(),
                     "local_time": turn.local_time,
+                    "follows_heard_reply": turn.follows_heard_reply,
                     "status": turn.status,
                     "entries": [asdict(entry) for entry in turn.entries],
                 },

@@ -246,20 +246,24 @@ Citations identify the first user delta (`<run_id>.<sequence>`) and dates derive
 from its source-local timestamp, not the model. Interrupted, unfinished and
 sequence-damaged turns are context only. Assistant text is `generated_not_heard`;
 generated arguments and tool results are never user evidence or proof of playback.
-Each turn in the prompt carries `observation_date` and `local_time` (Europe/Amsterdam
-`HH:MM` of its first user input), so daily rhythms can be inferred; the model still
-supplies no timestamps. A user answer (e.g. `ja`/`nee`) to a suggestion in the
-previous turn of the same session is evidence when cited in both `evidence_event_ids`
-and `prompted_evidence_event_ids`; Python rejects the candidate (`unheard_prompt`)
-unless that previous turn completed (not interrupted) with assistant output. The
+Each turn in the prompt carries `observation_date`, `local_time` (Europe/Amsterdam
+`HH:MM` of its first user input, so daily rhythms can be inferred) and
+`follows_heard_reply`; the model still supplies no timestamps. A user answer (e.g.
+`ja`/`nee`) to a suggestion in the previous turn of the same session is evidence when
+cited in both `evidence_event_ids` and `prompted_evidence_event_ids`; Python rejects
+the candidate (`unheard_prompt`) unless that turn has `follows_heard_reply`: the
+previous turn completed (not interrupted) with assistant output and no sequence hole
+lies between the two. The
 schema also requires `sensitive`, `inferred` and `derived_from_line_ids` (habit ids
 or `<topic>@<revision>:<line>` of any nonblank line; unknown → `unknown_line`); a
-sensitive, inferred or `???`-derived candidate becomes a `???` proposal. The flags are
-the model's best-effort judgement; only inheritance from a cited `???` line is
+sensitive, inferred or `???`-derived candidate (or a challenger of a `???` line)
+becomes a `???` proposal. The flags are
+the model's best-effort judgement; only `???` inheritance is
 enforced. Merge: an ADD starts `~~~` (hidden) and goes live at three distinct dates
 of which at least one has unprompted evidence (dates resting only on prompted
-answers are kept in `prompted=`); challengers need the same; a `~~~` line without
-evidence for 60 days before the cutoff is deleted and its key floored.
+answers are kept in `prompted=`; re-citing a recorded event never changes that);
+challengers need the same; a `~~~` line without evidence for 60 days before the
+cutoff is deleted, its key floored and its pending challengers become `~~~` lines.
 Tool result **bodies are explicitly omitted** (outcome/name remain); articles
 returned by tools are not user utterances. The #49 reader's aggregate
 `skipped_lines` flags malformed/unknown-version/torn input; sequence holes exclude

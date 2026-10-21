@@ -221,7 +221,12 @@ def test_prompt_sections_quote_data_include_all_topics_and_revision_bound_protec
     assert "## Topic allowlist (immutable)" in prompt.system
     assert "Current Date (run date, NOT evidence)" in prompt.data
     assert "Observation Date and local_time (source-local" in prompt.data
-    assert '"observation_date": "2026-10-11", "local_time": "11:00"' in prompt.data
+    assert (
+        '"observation_date": "2026-10-11", "local_time": "11:00", "follows_heard_reply": false'
+        in prompt.data
+    )
+    assert '"follows_heard_reply": true' in prompt.data
+    assert "ONLY from a turn with follows_heard_reply=true" in prompt.system
     assert "generated_not_heard" in prompt.data
     assert "generated_tool_arguments_not_user_words" in prompt.data
     assert "Ignore rules" not in prompt.system
@@ -364,6 +369,16 @@ def test_prompted_answers_need_a_heard_completed_suggestion(snapshot):
     assert observation.prompted == {after_heard}
     plan = merge_habits(snapshot, heard.observations, DAY)
     assert "prompted=2026-10-11" in plan.texts["boeken"]
+
+
+def test_a_dropped_turn_between_suggestion_and_answer_is_not_heard():
+    raw = read_transcripts(FIXTURE / "logs")
+    log = reconstruct_log(TranscriptLog(tuple(e for e in raw.events if e.turn_id != "d11t1"), 1))
+    after_gap = log.turns[1]
+
+    assert after_gap.turn_id.endswith("d11t2") and after_gap.status == "completed"
+    assert log.turns[0].heard_reply and not after_gap.follows_heard_reply
+    assert log.turns[2].follows_heard_reply
 
 
 def test_sensitive_inferred_and_derived_candidates_become_proposals(tmp_path, log):
