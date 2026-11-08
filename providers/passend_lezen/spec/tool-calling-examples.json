@@ -1,0 +1,4953 @@
+{
+  "status": "DESIGN ONLY. Input fixtures and normative scenarios; not observed provider results, runtime tests or registered tools.",
+  "schema": "tool-calling-schema.json",
+  "notes": [
+    "Valid means structurally valid input; target resolution, entitlement, consent and capability may legitimately return clarification/unavailable/error.",
+    "All entity/profile/operation/confirmation IDs and query labels are illustrative. No private subscriber text or authenticated links.",
+    "Stateful scenarios are requirements for a later implementation, not mocked claims of successful integration.",
+    "Intent support planned denotes proposed behavior, not implemented runtime; conditional/unavailable stays explicit."
+  ],
+  "valid_calls": [
+    {
+      "name": "find_filtered_books",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "catalogue",
+              "match": "all",
+              "search": {
+                "title": "Voorbeeldtitel",
+                "author": "Voorbeeldschrijver",
+                "text": "familie"
+              },
+              "filters": {
+                "languages": [
+                  "Nederlands"
+                ],
+                "genres": [
+                  "Thriller"
+                ],
+                "subjects": [
+                  "Geschiedenis"
+                ],
+                "audiences": [
+                  "Volwassenen"
+                ],
+                "interpretations": [
+                  "Vlaams"
+                ],
+                "voice_types": [
+                  "Vrouw"
+                ],
+                "available_since": "quarter",
+                "publication_year": {
+                  "min": 2010,
+                  "max": 2026
+                },
+                "in_production": false,
+                "archive": false
+              },
+              "order": "title_asc"
+            }
+          },
+          "include": [
+            "metadata",
+            "description",
+            "counts",
+            "facets"
+          ],
+          "limit": 5
+        }
+      }
+    },
+    {
+      "name": "short_books_series",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "catalogue",
+              "match": "all",
+              "filters": {
+                "series": "Voorbeeldreeks",
+                "duration": {
+                  "max_source_seconds": 14400,
+                  "allow_estimates": false
+                }
+              },
+              "order": "duration_asc"
+            }
+          },
+          "include": [
+            "metadata",
+            "availability",
+            "duration"
+          ]
+        }
+      }
+    },
+    {
+      "name": "show_book_variants",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "catalogue",
+              "search": {
+                "title": "Voorbeeldtitel"
+              }
+            }
+          },
+          "view": "formats",
+          "include": [
+            "metadata",
+            "description"
+          ]
+        }
+      }
+    },
+    {
+      "name": "browse_more",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "cursor": "cursor_books",
+          "limit": 5
+        }
+      }
+    },
+    {
+      "name": "repeat_spoken_list",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "list_id": "list_books"
+        }
+      }
+    },
+    {
+      "name": "browse_back",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "back"
+        }
+      }
+    },
+    {
+      "name": "inspect_book",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "include": [
+            "metadata",
+            "description",
+            "contents",
+            "loan",
+            "assets",
+            "history",
+            "access"
+          ],
+          "freshness": "refresh"
+        }
+      }
+    },
+    {
+      "name": "compare_book_variants",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_variant_one",
+              "book_variant_two"
+            ]
+          },
+          "include": [
+            "metadata",
+            "description",
+            "access"
+          ]
+        }
+      }
+    },
+    {
+      "name": "source_sample",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "mode": "sample",
+          "narration": {
+            "kind": "recorded"
+          },
+          "position": {
+            "kind": "start"
+          }
+        }
+      }
+    },
+    {
+      "name": "borrow_only",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "borrow",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "borrow_prepare",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "prepare",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "format": "audio",
+          "acquire": {
+            "borrow_if_needed": true
+          }
+        }
+      }
+    },
+    {
+      "name": "borrow_choice_play",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "list_id": "list_books",
+            "ordinals": [
+              2
+            ]
+          },
+          "mode": "play",
+          "acquire": {
+            "borrow_if_needed": true
+          },
+          "speed": 1.25,
+          "position": {
+            "kind": "start"
+          }
+        }
+      }
+    },
+    {
+      "name": "shelf_due",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "shelf",
+              "match": "all",
+              "filters": {
+                "due_before": "2026-10-31"
+              },
+              "order": "due_date_asc"
+            }
+          },
+          "include": [
+            "metadata",
+            "loan",
+            "counts"
+          ]
+        }
+      }
+    },
+    {
+      "name": "renew_book",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "renew",
+          "target": {
+            "ids": [
+              "loan_example"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "return_book",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "return",
+          "target": {
+            "ids": [
+              "loan_example"
+            ]
+          },
+          "expected_collection_revision": 4
+        }
+      }
+    },
+    {
+      "name": "return_completed_books",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "return",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "shelf",
+              "match": "all",
+              "filters": {
+                "listening": "completed"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "confirm_returns",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "confirmation_id": "confirm_returns_example"
+        }
+      }
+    },
+    {
+      "name": "wish_add",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "wish_add",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "wish_remove",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "wish_remove",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "borrow_wish",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "borrow",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "wishes",
+              "search": {
+                "title": "Voorbeeldtitel"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "reserve_book",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "reserve",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "cancel_reservation",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "cancel_reservation",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "remote_loan_history",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "loan_history",
+              "match": "all"
+            }
+          },
+          "include": [
+            "metadata",
+            "loan"
+          ]
+        }
+      }
+    },
+    {
+      "name": "prepare_batch",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "prepare",
+          "target": {
+            "ids": [
+              "book_example",
+              "book_other"
+            ]
+          },
+          "format": "audio"
+        }
+      }
+    },
+    {
+      "name": "cancel_one_job",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "cancel_job",
+          "job_id": "job_example"
+        }
+      }
+    },
+    {
+      "name": "cancel_all_preparations",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "cancel_job",
+          "scope": "all_preparations"
+        }
+      }
+    },
+    {
+      "name": "preparation_status",
+      "call": {
+        "tool": "pl_status",
+        "arguments": {
+          "include": [
+            "jobs",
+            "assets",
+            "storage",
+            "access"
+          ],
+          "job_id": "job_example"
+        }
+      }
+    },
+    {
+      "name": "offline_books",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "offline",
+              "match": "all"
+            }
+          },
+          "access": "local_only",
+          "include": [
+            "metadata",
+            "availability"
+          ]
+        }
+      }
+    },
+    {
+      "name": "delete_one_copy",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "delete",
+          "target": {
+            "ids": [
+              "artifact_example"
+            ]
+          },
+          "format": "audio"
+        }
+      }
+    },
+    {
+      "name": "delete_completed_copies",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "delete",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "offline",
+              "match": "all",
+              "filters": {
+                "listening": "completed"
+              }
+            }
+          },
+          "format": "audio"
+        }
+      }
+    },
+    {
+      "name": "confirm_local_deletion",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "confirmation_id": "confirm_delete_example"
+        }
+      }
+    },
+    {
+      "name": "refresh_copy",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "refresh",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "format": "audio",
+          "narration": {
+            "kind": "recorded"
+          }
+        }
+      }
+    },
+    {
+      "name": "listen_book",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "catalogue",
+              "search": {
+                "title": "Voorbeeldtitel",
+                "author": "Voorbeeldschrijver"
+              }
+            }
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "resume_current",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "resume",
+          "position": {
+            "kind": "interruption"
+          }
+        }
+      }
+    },
+    {
+      "name": "resume_last_after_restart",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "context": "last_listened"
+          },
+          "mode": "play",
+          "position": {
+            "kind": "saved"
+          },
+          "access": "local_only",
+          "reuse": "require_cached"
+        }
+      }
+    },
+    {
+      "name": "restart_current",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "restart"
+        }
+      }
+    },
+    {
+      "name": "pause",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "pause",
+          "expected_playback_revision": 8
+        }
+      }
+    },
+    {
+      "name": "stop_clear",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "stop",
+          "clear_queue": true
+        }
+      }
+    },
+    {
+      "name": "seek_back",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "relative_seconds": -30
+        }
+      }
+    },
+    {
+      "name": "seek_absolute",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "seconds",
+            "value": 1800
+          }
+        }
+      }
+    },
+    {
+      "name": "seek_percent",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "percent",
+            "value": 25
+          }
+        }
+      }
+    },
+    {
+      "name": "replay_excerpt",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "replay",
+          "seconds": 15
+        }
+      }
+    },
+    {
+      "name": "next_chapter",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "step": {
+            "direction": "next",
+            "unit": "chapter"
+          }
+        }
+      }
+    },
+    {
+      "name": "chapter_start",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "step": {
+            "direction": "start",
+            "unit": "chapter"
+          }
+        }
+      }
+    },
+    {
+      "name": "seek_hierarchy",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "path",
+            "segments": [
+              "Deel 2",
+              "Hoofdstuk 3"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "show_current_contents",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "context": "playing"
+          },
+          "view": "contents",
+          "access": "local_only",
+          "include": [
+            "metadata",
+            "duration"
+          ]
+        }
+      }
+    },
+    {
+      "name": "seek_print_page",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "page",
+            "label": "42"
+          }
+        }
+      }
+    },
+    {
+      "name": "skip_front_matter",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "node_first_chapter"
+            ]
+          },
+          "mode": "play",
+          "position": {
+            "kind": "start"
+          }
+        }
+      }
+    },
+    {
+      "name": "navigation_seconds",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "settings",
+          "navigation_unit": "seconds",
+          "step_seconds": 30
+        }
+      }
+    },
+    {
+      "name": "faster_quieter",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "settings",
+          "speed_delta": 0.1,
+          "volume_delta": -0.1
+        }
+      }
+    },
+    {
+      "name": "remember_book_speed",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "settings",
+          "speed": 1.25,
+          "scope": "book_default"
+        }
+      }
+    },
+    {
+      "name": "sleep_timer",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "timer",
+          "timer": {
+            "kind": "after",
+            "seconds": 1200,
+            "from": "now"
+          }
+        }
+      }
+    },
+    {
+      "name": "end_chapter_timer",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "timer",
+          "timer": {
+            "kind": "boundary",
+            "unit": "chapter"
+          }
+        }
+      }
+    },
+    {
+      "name": "bookmark_here",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "bookmark",
+          "target": {
+            "context": "interruption"
+          },
+          "name": "Mooi stukje"
+        }
+      }
+    },
+    {
+      "name": "restore_named_bookmark",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "bookmark_name": "Mooi stukje",
+            "owner_id": "book_example"
+          },
+          "mode": "play",
+          "position": {
+            "kind": "saved"
+          }
+        }
+      }
+    },
+    {
+      "name": "rename_named_bookmark",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "rename_bookmark",
+          "target": {
+            "bookmark_name": "Mooi stukje",
+            "owner_id": "book_example"
+          },
+          "name": "Citaat voor morgen"
+        }
+      }
+    },
+    {
+      "name": "delete_bookmark",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "delete_bookmark",
+          "target": {
+            "bookmark_id": "bookmark_example"
+          }
+        }
+      }
+    },
+    {
+      "name": "append_book",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "mode": "append"
+        }
+      }
+    },
+    {
+      "name": "play_next_slot",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "mode": "next"
+        }
+      }
+    },
+    {
+      "name": "skip_queue_item",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "skip"
+        }
+      }
+    },
+    {
+      "name": "remove_queued_items",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "queue_remove",
+          "queue_item_ids": [
+            "queue_item_one",
+            "queue_item_two"
+          ]
+        }
+      }
+    },
+    {
+      "name": "clear_queue",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "queue_clear"
+        }
+      }
+    },
+    {
+      "name": "mark_completed",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "mark",
+          "target": {
+            "context": "playing"
+          },
+          "state": "completed"
+        }
+      }
+    },
+    {
+      "name": "mark_unfinished_keep_position",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "mark",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "state": "not_completed"
+        }
+      }
+    },
+    {
+      "name": "mark_unheard_clear_position",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "mark",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "state": "unheard"
+        }
+      }
+    },
+    {
+      "name": "playback_snapshot",
+      "call": {
+        "tool": "pl_status",
+        "arguments": {
+          "include": [
+            "playback",
+            "queue",
+            "history",
+            "assets",
+            "capabilities"
+          ]
+        }
+      }
+    },
+    {
+      "name": "undo_seek",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "undo_seek"
+        }
+      }
+    },
+    {
+      "name": "seek_phrase",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "phrase",
+            "text": "Voorbeeldzin om terug te vinden"
+          }
+        }
+      }
+    },
+    {
+      "name": "newspaper_catalogue",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "catalogue",
+              "unit": "publication",
+              "match": "all"
+            }
+          },
+          "view": "formats",
+          "include": [
+            "metadata",
+            "availability",
+            "capabilities"
+          ]
+        }
+      }
+    },
+    {
+      "name": "subscribe_trouw_ekt",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "subscribe",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "catalogue",
+              "unit": "publication",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "subscribe_trouw_spoken",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "subscribe",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "catalogue",
+              "unit": "publication",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "spoken"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "subscriptions",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "subscriptions",
+              "unit": "publication",
+              "match": "all"
+            }
+          },
+          "include": [
+            "metadata",
+            "availability"
+          ]
+        }
+      }
+    },
+    {
+      "name": "unsubscribe_exact_form",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "unsubscribe",
+          "target": {
+            "ids": [
+              "subscription_trouw_ekt"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "latest_trouw",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "mode": "play",
+          "narration": {
+            "kind": "tts",
+            "profile_id": "configured_tts_profile",
+            "parts": [
+              "headline",
+              "byline",
+              "lead",
+              "body",
+              "headings"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "subscribe_and_read_trouw",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "mode": "play",
+          "acquire": {
+            "subscribe_if_needed": true
+          }
+        }
+      }
+    },
+    {
+      "name": "trouw_today",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "today"
+              }
+            }
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "trouw_saturday",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest_saturday"
+              }
+            }
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "trouw_previous_edition",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "neighbor": {
+              "unit": "edition",
+              "direction": "previous",
+              "anchor": "playing"
+            }
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "available_editions",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "all_available"
+              },
+              "match": "all"
+            }
+          },
+          "view": "editions",
+          "include": [
+            "metadata",
+            "availability",
+            "counts"
+          ],
+          "limit": 20
+        }
+      }
+    },
+    {
+      "name": "refresh_newspaper_index",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "range",
+                "from": "2026-10-20",
+                "through": "2026-10-21"
+              },
+              "match": "all"
+            }
+          },
+          "view": "editions",
+          "freshness": "refresh"
+        }
+      }
+    },
+    {
+      "name": "nrc_then_trouw",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "sequence": [
+              {
+                "query": {
+                  "kind": "newspapers",
+                  "collection": "editions",
+                  "unit": "edition",
+                  "publications": [
+                    "NRC"
+                  ],
+                  "format": "ekt",
+                  "edition": {
+                    "mode": "exact",
+                    "dates": [
+                      "2026-10-21"
+                    ]
+                  }
+                }
+              },
+              {
+                "query": {
+                  "kind": "newspapers",
+                  "collection": "editions",
+                  "unit": "edition",
+                  "publications": [
+                    "Trouw"
+                  ],
+                  "format": "ekt",
+                  "edition": {
+                    "mode": "exact",
+                    "dates": [
+                      "2026-10-21"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "prepare_newspaper_text",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "prepare",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "format": "text"
+        }
+      }
+    },
+    {
+      "name": "prepare_newspaper_offline_audio",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "prepare",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "format": "both",
+          "narration": {
+            "kind": "tts",
+            "generation": "allow_authorized"
+          }
+        }
+      }
+    },
+    {
+      "name": "newspaper_contents",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "open",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "view": "contents",
+          "include": [
+            "metadata",
+            "counts"
+          ]
+        }
+      }
+    },
+    {
+      "name": "opinion_sleep",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "article",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              },
+              "match": "all",
+              "filters": {
+                "groups": [
+                  {
+                    "label": "Opinie",
+                    "match": "prefix"
+                  }
+                ]
+              }
+            }
+          },
+          "mode": "play",
+          "timer": {
+            "kind": "after",
+            "seconds": 1200,
+            "from": "now"
+          }
+        }
+      }
+    },
+    {
+      "name": "read_spoken_choice",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "list_id": "list_articles",
+            "ordinals": [
+              3
+            ]
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "next_article",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "neighbor": {
+              "unit": "article",
+              "direction": "next",
+              "anchor": "playing"
+            }
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "read_headlines_only",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "mode": "play",
+          "narration": {
+            "kind": "tts",
+            "parts": [
+              "headline"
+            ],
+            "voice_id": "configured_dutch_voice"
+          }
+        }
+      }
+    },
+    {
+      "name": "news_without_sport_or_colophon",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "article",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              },
+              "match": "all",
+              "filters": {
+                "exclude_groups": [
+                  {
+                    "label": "Sport",
+                    "match": "prefix"
+                  },
+                  {
+                    "label": "Colofon",
+                    "match": "prefix"
+                  }
+                ],
+                "exclude_item_types": [
+                  "Opinie"
+                ]
+              }
+            }
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "search_newspaper_text",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "article",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              },
+              "match": "all",
+              "filters": {
+                "text": {
+                  "query": "klimaat",
+                  "in": "full_text"
+                }
+              }
+            }
+          },
+          "view": "articles",
+          "include": [
+            "metadata",
+            "counts"
+          ]
+        }
+      }
+    },
+    {
+      "name": "columns_by_author",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "article",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              },
+              "match": "all",
+              "filters": {
+                "authors": [
+                  "Voorbeeldcolumnist"
+                ],
+                "item_types": [
+                  "Column"
+                ]
+              }
+            }
+          },
+          "view": "articles"
+        }
+      }
+    },
+    {
+      "name": "read_unheard",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "article",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              },
+              "match": "all",
+              "filters": {
+                "listening": "unheard"
+              }
+            }
+          },
+          "mode": "play",
+          "skip": [
+            "completed"
+          ]
+        }
+      }
+    },
+    {
+      "name": "article_paragraph",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "step": {
+            "direction": "previous",
+            "unit": "paragraph"
+          }
+        }
+      }
+    },
+    {
+      "name": "seek_versioned_block",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "block",
+            "version_id": "article_version_example",
+            "block_id": "block_example"
+          }
+        }
+      }
+    },
+    {
+      "name": "read_captions",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "article_example"
+            ]
+          },
+          "mode": "play",
+          "narration": {
+            "kind": "tts",
+            "parts": [
+              "headline",
+              "body",
+              "captions",
+              "credits"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "summarize_playing_article",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "context": "playing"
+          },
+          "include": [
+            "metadata",
+            "body"
+          ],
+          "max_chars": 60000
+        }
+      }
+    },
+    {
+      "name": "explain_article_with_evidence",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "context": "playing"
+          },
+          "include": [
+            "metadata",
+            "evidence"
+          ],
+          "question": "Waarom noemt de auteur dit een risico?",
+          "locate": {
+            "context": "interruption"
+          }
+        }
+      }
+    },
+    {
+      "name": "quote_source_blocks",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "ids": [
+              "article_example"
+            ]
+          },
+          "include": [
+            "evidence"
+          ],
+          "locate": {
+            "version_id": "article_version_example",
+            "block_ids": [
+              "block_example"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "compare_newspapers",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "sequence": [
+              {
+                "query": {
+                  "kind": "newspapers",
+                  "collection": "editions",
+                  "unit": "article",
+                  "publications": [
+                    "NRC"
+                  ],
+                  "format": "ekt",
+                  "edition": {
+                    "mode": "latest"
+                  },
+                  "match": "all",
+                  "filters": {
+                    "text": {
+                      "query": "begroting",
+                      "in": "headlines"
+                    }
+                  }
+                }
+              },
+              {
+                "query": {
+                  "kind": "newspapers",
+                  "collection": "editions",
+                  "unit": "article",
+                  "publications": [
+                    "Trouw"
+                  ],
+                  "format": "ekt",
+                  "edition": {
+                    "mode": "latest"
+                  },
+                  "match": "all",
+                  "filters": {
+                    "text": {
+                      "query": "begroting",
+                      "in": "headlines"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "include": [
+            "metadata",
+            "body",
+            "evidence"
+          ],
+          "max_chars": 60000
+        }
+      }
+    },
+    {
+      "name": "inspect_more_text",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "cursor": "cursor_text",
+          "max_chars": 60000
+        }
+      }
+    },
+    {
+      "name": "cross_day_articles",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "article",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "2026-10-20",
+                  "2026-10-21"
+                ]
+              },
+              "match": "all",
+              "filters": {
+                "text": {
+                  "query": "begroting",
+                  "in": "full_text"
+                }
+              }
+            }
+          },
+          "view": "articles"
+        }
+      }
+    },
+    {
+      "name": "old_article",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "article",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "before",
+                "date": "2026-10-01"
+              },
+              "filters": {
+                "text": {
+                  "query": "Voorbeeldtitel",
+                  "in": "headlines"
+                }
+              }
+            }
+          },
+          "mode": "play"
+        }
+      }
+    },
+    {
+      "name": "reconcile_remote_write",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "reconcile",
+          "operation_id": "operation_uncertain_borrow"
+        }
+      }
+    },
+    {
+      "name": "access_check",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "include": [
+            "access",
+            "assets"
+          ],
+          "freshness": "refresh"
+        }
+      }
+    },
+    {
+      "name": "capabilities_and_cached_access",
+      "call": {
+        "tool": "pl_status",
+        "arguments": {
+          "include": [
+            "capabilities",
+            "access",
+            "lending",
+            "storage"
+          ]
+        }
+      }
+    },
+    {
+      "name": "history_bookmarks",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "show",
+          "view": "bookmarks",
+          "limit": 20
+        }
+      }
+    },
+    {
+      "name": "history_more",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "show",
+          "cursor": "cursor_history",
+          "limit": 20
+        }
+      }
+    },
+    {
+      "name": "forget_book_history",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "forget",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "confirm_forget",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "confirmation_id": "confirmation_history"
+        }
+      }
+    },
+    {
+      "name": "default_status",
+      "call": {
+        "tool": "pl_status",
+        "arguments": {}
+      }
+    },
+    {
+      "name": "status_more",
+      "call": {
+        "tool": "pl_status",
+        "arguments": {
+          "cursor": "cursor_status",
+          "limit": 20
+        }
+      }
+    },
+    {
+      "name": "estimate_narration",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "estimate",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "format": "audio",
+          "narration": {
+            "kind": "tts",
+            "profile_id": "configured_tts_profile"
+          }
+        }
+      }
+    },
+    {
+      "name": "book_body_unavailable",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "include": [
+            "body",
+            "access"
+          ]
+        }
+      }
+    },
+    {
+      "name": "offline_latest_cached_trouw",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "offline",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "mode": "play",
+          "access": "local_only",
+          "reuse": "require_cached"
+        }
+      }
+    }
+  ],
+  "invalid_calls": [
+    {
+      "name": "unknown_tool",
+      "call": {
+        "tool": "pl_download",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      },
+      "reason": "No separate download tool or alias."
+    },
+    {
+      "name": "raw_reader_url",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "url": "https://apps.dedicon.nl/private-example"
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "URLs are not target selectors."
+    },
+    {
+      "name": "mixed_target_selectors",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ],
+            "context": "playing"
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Exactly one target variant."
+    },
+    {
+      "name": "nested_sequences",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "sequence": [
+              {
+                "sequence": [
+                  {
+                    "ids": [
+                      "book_example"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "One composition level only."
+    },
+    {
+      "name": "empty_target_ids",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": []
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "No empty entity selection."
+    },
+    {
+      "name": "duplicate_target_ids",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example",
+              "book_example"
+            ]
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Explicit IDs are unique."
+    },
+    {
+      "name": "ordinal_zero",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "list_id": "list_books",
+            "ordinals": [
+              0
+            ]
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Spoken ordinals start at one."
+    },
+    {
+      "name": "book_with_newspaper_fields",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "catalogue",
+              "format": "ekt"
+            }
+          }
+        }
+      },
+      "reason": "Book and newspaper queries are discriminated."
+    },
+    {
+      "name": "missing_newspaper_unit",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "publications": [
+                "Trouw"
+              ]
+            }
+          }
+        }
+      },
+      "reason": "Newspaper root type must be explicit."
+    },
+    {
+      "name": "wrong_collection_unit",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "publication",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          }
+        }
+      },
+      "reason": "Edition collection cannot resolve publication roots."
+    },
+    {
+      "name": "content_missing_format",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Direct content actions pin the reading format."
+    },
+    {
+      "name": "content_missing_date",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt"
+            }
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Direct content actions pin an edition selector."
+    },
+    {
+      "name": "invalid_calendar_date",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "exact",
+                "dates": [
+                  "2026-02-30"
+                ]
+              }
+            }
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Actual ISO dates are checked with FormatChecker."
+    },
+    {
+      "name": "latest_with_exact_date",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest",
+                "dates": [
+                  "2026-10-21"
+                ]
+              }
+            }
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Edition selector variants do not mix."
+    },
+    {
+      "name": "group_root_with_article_predicate",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "group",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              },
+              "filters": {
+                "text": {
+                  "query": "klimaat",
+                  "in": "full_text"
+                }
+              }
+            }
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Article predicates cannot broaden via group expansion."
+    },
+    {
+      "name": "edition_root_with_group_predicate",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              },
+              "filters": {
+                "groups": [
+                  {
+                    "label": "Opinie",
+                    "match": "prefix"
+                  }
+                ]
+              }
+            }
+          },
+          "mode": "play"
+        }
+      },
+      "reason": "Group filtering requires group/article roots."
+    },
+    {
+      "name": "unknown_filter",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "catalogue",
+              "filters": {
+                "best_books": true
+              }
+            }
+          }
+        }
+      },
+      "reason": "No invented filtering capabilities."
+    },
+    {
+      "name": "empty_filters",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "catalogue",
+              "filters": {}
+            }
+          }
+        }
+      },
+      "reason": "Omit filters rather than supplying an empty object."
+    },
+    {
+      "name": "cursor_and_new_query",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "show",
+          "cursor": "cursor_books",
+          "target": {
+            "query": {
+              "kind": "books",
+              "collection": "catalogue",
+              "match": "all"
+            }
+          }
+        }
+      },
+      "reason": "Continuations bind the original query."
+    },
+    {
+      "name": "back_with_query",
+      "call": {
+        "tool": "pl_browse",
+        "arguments": {
+          "action": "back",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      },
+      "reason": "Back has no scope override."
+    },
+    {
+      "name": "question_without_evidence",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "context": "playing"
+          },
+          "include": [
+            "metadata"
+          ],
+          "question": "Waarom?"
+        }
+      },
+      "reason": "Question-ranked retrieval requires evidence projection."
+    },
+    {
+      "name": "too_small_text_budget",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "target": {
+            "context": "playing"
+          },
+          "include": [
+            "body"
+          ],
+          "max_chars": 999
+        }
+      },
+      "reason": "Text budget minimum is 1000 characters."
+    },
+    {
+      "name": "inspect_cursor_new_target",
+      "call": {
+        "tool": "pl_inspect",
+        "arguments": {
+          "cursor": "cursor_text",
+          "target": {
+            "context": "playing"
+          }
+        }
+      },
+      "reason": "Body continuation cannot change its source."
+    },
+    {
+      "name": "recorded_with_voice",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "mode": "play",
+          "narration": {
+            "kind": "recorded",
+            "voice_id": "other_voice"
+          }
+        }
+      },
+      "reason": "Recorded voice cannot be replaced by a setting."
+    },
+    {
+      "name": "sample_with_borrow",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "mode": "sample",
+          "acquire": {
+            "borrow_if_needed": true
+          }
+        }
+      },
+      "reason": "Source sample cannot acquire a loan."
+    },
+    {
+      "name": "sample_with_tts",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "mode": "sample",
+          "narration": {
+            "kind": "tts"
+          }
+        }
+      },
+      "reason": "Paid TTS is not a source preview."
+    },
+    {
+      "name": "sample_with_saved_position",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "mode": "sample",
+          "position": {
+            "kind": "saved"
+          }
+        }
+      },
+      "reason": "Source sample accepts only start."
+    },
+    {
+      "name": "speed_out_of_range",
+      "call": {
+        "tool": "pl_listen",
+        "arguments": {
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "mode": "play",
+          "speed": 3
+        }
+      },
+      "reason": "Playback speed is bounded."
+    },
+    {
+      "name": "percent_out_of_range",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "position": {
+            "kind": "percent",
+            "value": 101
+          }
+        }
+      },
+      "reason": "Percent position is bounded."
+    },
+    {
+      "name": "seek_two_methods",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "relative_seconds": -30,
+          "position": {
+            "kind": "start"
+          }
+        }
+      },
+      "reason": "Seek uses exactly one method."
+    },
+    {
+      "name": "zero_seek",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "seek",
+          "relative_seconds": 0
+        }
+      },
+      "reason": "A relative seek must actually move."
+    },
+    {
+      "name": "pause_with_speed",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "pause",
+          "speed": 1.2
+        }
+      },
+      "reason": "Commands accept only their own fields."
+    },
+    {
+      "name": "settings_no_change",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "settings",
+          "scope": "book_default"
+        }
+      },
+      "reason": "Settings scope alone is not a change."
+    },
+    {
+      "name": "absolute_and_relative_speed",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "settings",
+          "speed": 1.2,
+          "speed_delta": 0.1
+        }
+      },
+      "reason": "Conflicting absolute/relative settings."
+    },
+    {
+      "name": "step_seconds_without_unit",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "settings",
+          "step_seconds": 30
+        }
+      },
+      "reason": "Second-based steps require navigation_unit seconds."
+    },
+    {
+      "name": "negative_timer",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "timer",
+          "timer": {
+            "kind": "after",
+            "seconds": -1
+          }
+        }
+      },
+      "reason": "Sleep timer must be positive."
+    },
+    {
+      "name": "off_timer_with_duration",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "timer",
+          "timer": {
+            "kind": "off",
+            "seconds": 60
+          }
+        }
+      },
+      "reason": "Timer variants are closed."
+    },
+    {
+      "name": "cancel_one_and_all",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "cancel_job",
+          "job_id": "job_one",
+          "scope": "all_preparations"
+        }
+      },
+      "reason": "Cancel an exact job or a frozen all-preparations scope, not both."
+    },
+    {
+      "name": "empty_queue_removal",
+      "call": {
+        "tool": "pl_control",
+        "arguments": {
+          "command": "queue_remove",
+          "queue_item_ids": []
+        }
+      },
+      "reason": "No empty queue mutation."
+    },
+    {
+      "name": "borrow_with_speed",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "borrow",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "speed": 1.2
+        }
+      },
+      "reason": "Lending does not configure playback."
+    },
+    {
+      "name": "subscribe_without_format",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "subscribe",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "catalogue",
+              "unit": "publication",
+              "publications": [
+                "Trouw"
+              ]
+            }
+          }
+        }
+      },
+      "reason": "Subscription format must be pinned."
+    },
+    {
+      "name": "subscribe_edition_not_product",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "subscribe",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          }
+        }
+      },
+      "reason": "Subscribe to a publication form, not an issue."
+    },
+    {
+      "name": "reconcile_with_target",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "action": "reconcile",
+          "operation_id": "op_uncertain",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      },
+      "reason": "Reconcile binds the earlier operation only."
+    },
+    {
+      "name": "confirmation_scope_replacement",
+      "call": {
+        "tool": "pl_lending",
+        "arguments": {
+          "confirmation_id": "confirmation_example",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          }
+        }
+      },
+      "reason": "Confirmation cannot replace the frozen scope."
+    },
+    {
+      "name": "invented_approval_flag",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "delete",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "approved": true
+        }
+      },
+      "reason": "A model-authored approval flag is not user consent."
+    },
+    {
+      "name": "delete_with_borrow",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "delete",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "acquire": {
+            "borrow_if_needed": true
+          }
+        }
+      },
+      "reason": "Deleting copies cannot acquire loans."
+    },
+    {
+      "name": "refresh_with_acquire",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "refresh",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "acquire": {
+            "borrow_if_needed": true
+          }
+        }
+      },
+      "reason": "Refresh cannot implicitly reacquire."
+    },
+    {
+      "name": "estimate_recorded_audio",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "estimate",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "narration": {
+            "kind": "recorded"
+          }
+        }
+      },
+      "reason": "Cost estimation is TTS-only."
+    },
+    {
+      "name": "estimate_text_format",
+      "call": {
+        "tool": "pl_library",
+        "arguments": {
+          "action": "estimate",
+          "target": {
+            "query": {
+              "kind": "newspapers",
+              "collection": "editions",
+              "unit": "edition",
+              "publications": [
+                "Trouw"
+              ],
+              "format": "ekt",
+              "edition": {
+                "mode": "latest"
+              }
+            }
+          },
+          "format": "text"
+        }
+      },
+      "reason": "TTS estimation is audio-only."
+    },
+    {
+      "name": "history_mark_with_remote_return",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "mark",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "state": "completed",
+          "return": true
+        }
+      },
+      "reason": "Local completion is not remote return."
+    },
+    {
+      "name": "bookmark_rename_by_nonbookmark",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "rename_bookmark",
+          "target": {
+            "ids": [
+              "book_example"
+            ]
+          },
+          "name": "Naam"
+        }
+      },
+      "reason": "Rename takes a bookmark selector only."
+    },
+    {
+      "name": "legacy_bookmark_id_field",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "delete_bookmark",
+          "bookmark_id": "bookmark_example"
+        }
+      },
+      "reason": "One canonical target form, no field aliases."
+    },
+    {
+      "name": "history_cursor_with_new_view",
+      "call": {
+        "tool": "pl_history",
+        "arguments": {
+          "action": "show",
+          "cursor": "cursor_history",
+          "view": "bookmarks"
+        }
+      },
+      "reason": "History continuations freeze the original view."
+    },
+    {
+      "name": "status_refresh",
+      "call": {
+        "tool": "pl_status",
+        "arguments": {
+          "freshness": "refresh"
+        }
+      },
+      "reason": "Status is local-only and cannot force authentication/network access."
+    },
+    {
+      "name": "status_cursor_with_projection",
+      "call": {
+        "tool": "pl_status",
+        "arguments": {
+          "cursor": "cursor_status",
+          "include": [
+            "jobs"
+          ]
+        }
+      },
+      "reason": "Status continuation freezes its projection."
+    }
+  ],
+  "intent_coverage": [
+    {
+      "intent": "B01",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B02",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B03",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B04",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B06",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B07",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B08",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B09",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B10",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B11",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B12",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B13",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B14",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B15",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B16",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B17",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "One shaped catalogue query; combine metadata/facet filters and order, return descriptions/count/coverage. A replacement query changes filters without an imperative edit program.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B05",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Book query kind is restricted to spoken digital book variants, not physical/CD/text ordering.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B18",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Opaque cursor preserves query, sort, versions and selection; presentation limit does not truncate membership.",
+      "examples": [
+        "browse_more"
+      ]
+    },
+    {
+      "intent": "B19",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Repeat exact spoken ordinals or return to prior browse scope; never rebind ordinal two to a new search.",
+      "examples": [
+        "repeat_spoken_list",
+        "browse_back"
+      ]
+    },
+    {
+      "intent": "B20",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "conversation",
+      "route": "Conversation recommends from returned metadata/descriptions and disclosed uncertainty, not an invented recommendation service.",
+      "examples": [
+        "find_filtered_books"
+      ]
+    },
+    {
+      "intent": "B21",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "conditional",
+      "route": "Filter actual series labels and return source order evidence; reading-order claims remain unavailable without source evidence.",
+      "examples": [
+        "short_books_series"
+      ]
+    },
+    {
+      "intent": "B22",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Duration filter uses known source durations/explicitly allowed estimates; report unexamined and unknown catalogue scope.",
+      "examples": [
+        "short_books_series"
+      ]
+    },
+    {
+      "intent": "B23",
+      "tools": [
+        "pl_browse",
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Return exact variants/adaptation/narration metadata together; unresolved identity gets frozen choices before action.",
+      "examples": [
+        "show_book_variants",
+        "compare_book_variants"
+      ]
+    },
+    {
+      "intent": "B27",
+      "tools": [
+        "pl_browse",
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Return exact variants/adaptation/narration metadata together; unresolved identity gets frozen choices before action.",
+      "examples": [
+        "show_book_variants",
+        "compare_book_variants"
+      ]
+    },
+    {
+      "intent": "B24",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Batched description, bibliographic/narrator metadata, DAISY contents/duration, access/assets and known loan facts; wall-time estimates state speed and coverage.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "B25",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Batched description, bibliographic/narrator metadata, DAISY contents/duration, access/assets and known loan facts; wall-time estimates state speed and coverage.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "B26",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Batched description, bibliographic/narrator metadata, DAISY contents/duration, access/assets and known loan facts; wall-time estimates state speed and coverage.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "B29",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Batched description, bibliographic/narrator metadata, DAISY contents/duration, access/assets and known loan facts; wall-time estimates state speed and coverage.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "B30",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Batched description, bibliographic/narrator metadata, DAISY contents/duration, access/assets and known loan facts; wall-time estimates state speed and coverage.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "B32",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Batched description, bibliographic/narrator metadata, DAISY contents/duration, access/assets and known loan facts; wall-time estimates state speed and coverage.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "B28",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "conditional",
+      "route": "Only a genuine available source preview; no hidden loan, whole-book download or generated preview.",
+      "examples": [
+        "source_sample"
+      ]
+    },
+    {
+      "intent": "B31",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Loan projection reports source borrowing facts; history reports local listening. One answer distinguishes the two.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "B33",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "unavailable",
+      "route": "Ordinary spoken book has no established authorized transcript; body/plot/quotation questions return no_authorized_text, not a fabricated answer.",
+      "examples": [
+        "book_body_unavailable"
+      ]
+    },
+    {
+      "intent": "B34",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Explicit digital borrow or reborrow, confirm exact variant and current remote state; no audio implicitly starts.",
+      "examples": [
+        "borrow_only"
+      ]
+    },
+    {
+      "intent": "B45",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Explicit digital borrow or reborrow, confirm exact variant and current remote state; no audio implicitly starts.",
+      "examples": [
+        "borrow_only"
+      ]
+    },
+    {
+      "intent": "B35",
+      "tools": [
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "Composite authorized borrow plus complete local audio preparation, with playback unchanged.",
+      "examples": [
+        "borrow_prepare"
+      ]
+    },
+    {
+      "intent": "B36",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Composite selected borrow, complete local download and playback with requested speed; report committed loan if preparation fails.",
+      "examples": [
+        "borrow_choice_play"
+      ]
+    },
+    {
+      "intent": "B37",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Browse remote shelf with actual supported sort and due dates. Unsupported sort/absent dates stay explicit.",
+      "examples": [
+        "shelf_due"
+      ]
+    },
+    {
+      "intent": "B38",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Browse remote shelf with actual supported sort and due dates. Unsupported sort/absent dates stay explicit.",
+      "examples": [
+        "shelf_due"
+      ]
+    },
+    {
+      "intent": "B39",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Browse remote shelf with actual supported sort and due dates. Unsupported sort/absent dates stay explicit.",
+      "examples": [
+        "shelf_due"
+      ]
+    },
+    {
+      "intent": "B40",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Access projection reports published shared quotas and authoritative known usage; do not infer account-wide remaining downloads from local files.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "B41",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "conditional",
+      "route": "Capability-gated renewal only; no implicit return/reborrow workaround.",
+      "examples": [
+        "renew_book"
+      ]
+    },
+    {
+      "intent": "B42",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Return the exact named/resolved loan, not all loans or a local cache; preserve unrelated files/history subject to declared rights policy.",
+      "examples": [
+        "return_book"
+      ]
+    },
+    {
+      "intent": "B43",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Return the exact named/resolved loan, not all loans or a local cache; preserve unrelated files/history subject to declared rights policy.",
+      "examples": [
+        "return_book"
+      ]
+    },
+    {
+      "intent": "B44",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Resolve complete remote-shelf/local-completion intersection, preview frozen affected loans, execute only after real user confirmation.",
+      "examples": [
+        "return_completed_books",
+        "confirm_returns"
+      ]
+    },
+    {
+      "intent": "B46",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Remote wish mutations are separate from loans and local bookmarks.",
+      "examples": [
+        "wish_add",
+        "wish_remove"
+      ]
+    },
+    {
+      "intent": "B47",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Resolve a wish directly or use an existing frozen choice; borrow without a mandatory browse roundtrip.",
+      "examples": [
+        "borrow_wish"
+      ]
+    },
+    {
+      "intent": "B48",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "conditional",
+      "route": "Only source-confirmed digital reservation/cancellation capability; do not promise unverified operations.",
+      "examples": [
+        "reserve_book",
+        "cancel_reservation"
+      ]
+    },
+    {
+      "intent": "B49",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Remote borrowing history is a browse collection, distinct from local listening history.",
+      "examples": [
+        "remote_loan_history"
+      ]
+    },
+    {
+      "intent": "B50",
+      "tools": [
+        "pl_inspect",
+        "pl_status"
+      ],
+      "support": "conversation",
+      "route": "Explain current loan, local artifact and local progress separately from one composed read snapshot where applicable.",
+      "examples": [
+        "playback_snapshot",
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "L01",
+      "tools": [
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "Prepare complete downloadable book audio without starting or queueing playback; acquisition requires explicit grant.",
+      "examples": [
+        "borrow_prepare"
+      ]
+    },
+    {
+      "intent": "L03",
+      "tools": [
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "Prepare complete downloadable book audio without starting or queueing playback; acquisition requires explicit grant.",
+      "examples": [
+        "borrow_prepare"
+      ]
+    },
+    {
+      "intent": "L02",
+      "tools": [
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "A bounded entity set/selection supports batch preparation with per-item effects and any required bulk consent.",
+      "examples": [
+        "prepare_batch"
+      ]
+    },
+    {
+      "intent": "L04",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Cancel one exact job or all active own preparations frozen at invocation; disclose already committed effects.",
+      "examples": [
+        "cancel_one_job",
+        "cancel_all_preparations"
+      ]
+    },
+    {
+      "intent": "L05",
+      "tools": [
+        "pl_lending",
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "Explicit retry of safe failed preparation; uncertain earlier remote mutation must reconcile before a repeated acquisition.",
+      "examples": [
+        "borrow_prepare",
+        "reconcile_remote_write"
+      ]
+    },
+    {
+      "intent": "L06",
+      "tools": [
+        "pl_status"
+      ],
+      "support": "planned",
+      "route": "One local jobs/assets/storage snapshot gives real progress and unknown totals, not busy polling.",
+      "examples": [
+        "preparation_status"
+      ]
+    },
+    {
+      "intent": "L07",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Discover actual complete locally ready copies without network; text-only newspaper snapshots are not offline audio.",
+      "examples": [
+        "offline_books"
+      ]
+    },
+    {
+      "intent": "L08",
+      "tools": [
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "Delete exact local artifact only, refusing active/shared-in-use data; never remote return.",
+      "examples": [
+        "delete_one_copy"
+      ]
+    },
+    {
+      "intent": "L09",
+      "tools": [
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "Scoped broad cache cleanup has a frozen IDs/bytes preview and confirmation; no arbitrary disk paths.",
+      "examples": [
+        "delete_completed_copies",
+        "confirm_local_deletion"
+      ]
+    },
+    {
+      "intent": "L10",
+      "tools": [
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "Check integrity/source version and explicitly refresh immutable local copies; never silently regenerate matching TTS.",
+      "examples": [
+        "refresh_copy"
+      ]
+    },
+    {
+      "intent": "L11",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "conditional",
+      "route": "Access/retention policy remains an explicit source/operator prerequisite; file existence does not prove continuing permission.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "L12",
+      "tools": [
+        "pl_inspect",
+        "pl_status"
+      ],
+      "support": "planned",
+      "route": "Explain actual network/access/storage/quota/preparation failure, retaining unknown distinctions instead of generic unavailable.",
+      "examples": [
+        "preparation_status",
+        "access_check"
+      ]
+    },
+    {
+      "intent": "P01",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Direct resolve-and-listen; existing loan/cache are reused, missing acquisition requires authorization.",
+      "examples": [
+        "listen_book"
+      ]
+    },
+    {
+      "intent": "P02",
+      "tools": [
+        "pl_control",
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Resume current interruption locally or restore exact durable last-listened artifact after restart; never tomorrow's latest by accident.",
+      "examples": [
+        "resume_current",
+        "resume_last_after_restart"
+      ]
+    },
+    {
+      "intent": "P03",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Restart the current exact artifact, not a new source rendition/date.",
+      "examples": [
+        "restart_current"
+      ]
+    },
+    {
+      "intent": "P04",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Immediate local silence/checkpoint; inhibit pending autoplay even if expected revision is stale.",
+      "examples": [
+        "pause"
+      ]
+    },
+    {
+      "intent": "P05",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Stop checkpoints and invalidates pending starts; queue removal is explicit, loans/history remain separate.",
+      "examples": [
+        "stop_clear"
+      ]
+    },
+    {
+      "intent": "P06",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Signed source-relative seconds, clamped and actual resulting position returned.",
+      "examples": [
+        "seek_back"
+      ]
+    },
+    {
+      "intent": "P07",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Absolute source seconds or percentage; no separate position getter required.",
+      "examples": [
+        "seek_absolute",
+        "seek_percent"
+      ]
+    },
+    {
+      "intent": "P08",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Replay bounded preceding excerpt and return paused to the preserved anchor.",
+      "examples": [
+        "replay_excerpt"
+      ]
+    },
+    {
+      "intent": "P09",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Navigate actual local chapter structure, not an invented fixed time skip.",
+      "examples": [
+        "next_chapter"
+      ]
+    },
+    {
+      "intent": "P10",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Resolve exact source node path; ambiguity is explicit, no guessed heading.",
+      "examples": [
+        "seek_hierarchy"
+      ]
+    },
+    {
+      "intent": "P11",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Read actual local source structure, then use returned node IDs if the user chooses one.",
+      "examples": [
+        "show_current_contents"
+      ]
+    },
+    {
+      "intent": "P12",
+      "tools": [
+        "pl_control",
+        "pl_status"
+      ],
+      "support": "planned",
+      "route": "Direct current chapter start and status projection of current node/source remaining duration; no contents lookup just to restart the chapter.",
+      "examples": [
+        "chapter_start",
+        "playback_snapshot"
+      ]
+    },
+    {
+      "intent": "P13",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "conditional",
+      "route": "Use actual DAISY page markers only; missing book/issue marker returns unsupported/unaligned.",
+      "examples": [
+        "seek_print_page"
+      ]
+    },
+    {
+      "intent": "P14",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Play an identified first-chapter node; complete book download is still required and no heuristic text start is invented.",
+      "examples": [
+        "skip_front_matter"
+      ]
+    },
+    {
+      "intent": "P15",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Persist explicit local navigation unit and bounded seconds step; return effective settings.",
+      "examples": [
+        "navigation_seconds"
+      ]
+    },
+    {
+      "intent": "P16",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Combine speed/volume absolute or deltas in one local control; clamp and disclose actual effective values.",
+      "examples": [
+        "faster_quieter"
+      ]
+    },
+    {
+      "intent": "P18",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Combine speed/volume absolute or deltas in one local control; clamp and disclose actual effective values.",
+      "examples": [
+        "faster_quieter"
+      ]
+    },
+    {
+      "intent": "P17",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Per-item versus book/newspaper/all defaults are explicit; never change Passend Lezen remote-player settings.",
+      "examples": [
+        "remember_book_speed"
+      ]
+    },
+    {
+      "intent": "P19",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Wall-time countdown includes pauses/preparation; expiry fences pending starts.",
+      "examples": [
+        "sleep_timer"
+      ]
+    },
+    {
+      "intent": "P20",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Use a supported current chapter/article/book/edition boundary, not inferred paragraph timestamps.",
+      "examples": [
+        "end_chapter_timer"
+      ]
+    },
+    {
+      "intent": "P21",
+      "tools": [
+        "pl_history"
+      ],
+      "support": "planned",
+      "route": "Capture exact interruption/current anchor or durable idle selection, with optional human name.",
+      "examples": [
+        "bookmark_here"
+      ]
+    },
+    {
+      "intent": "P22",
+      "tools": [
+        "pl_history",
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Named bookmark lookup is direct and local; duplicate names yield choices. Restore/rename/delete scoped bookmark without history enumeration.",
+      "examples": [
+        "restore_named_bookmark",
+        "rename_named_bookmark",
+        "delete_bookmark"
+      ]
+    },
+    {
+      "intent": "P23",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Replacing playback checkpoints/pauses previous media and fences old start ownership; exact previous artifact remains resumable.",
+      "examples": [
+        "listen_book"
+      ]
+    },
+    {
+      "intent": "P24",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Append/next operate on the same resolved/prepared target; they do not accidentally start an idle player.",
+      "examples": [
+        "append_book",
+        "play_next_slot"
+      ]
+    },
+    {
+      "intent": "P25",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Skip current without completion or remove exact queued IDs/remainder; do not broaden into source catalogue.",
+      "examples": [
+        "skip_queue_item",
+        "remove_queued_items",
+        "clear_queue"
+      ]
+    },
+    {
+      "intent": "P26",
+      "tools": [
+        "pl_history"
+      ],
+      "support": "planned",
+      "route": "Completion, unfinished-with-progress and explicit unheard reset are distinct local transitions.",
+      "examples": [
+        "mark_completed",
+        "mark_unfinished_keep_position",
+        "mark_unheard_clear_position"
+      ]
+    },
+    {
+      "intent": "P27",
+      "tools": [
+        "pl_status"
+      ],
+      "support": "planned",
+      "route": "Current entity/node and whole-artifact source/wall progress at actual speed; unknown alignment/duration remains unknown.",
+      "examples": [
+        "playback_snapshot"
+      ]
+    },
+    {
+      "intent": "P28",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Restore saved pre-seek anchor only within its exact artifact/version.",
+      "examples": [
+        "undo_seek"
+      ]
+    },
+    {
+      "intent": "P29",
+      "tools": [
+        "pl_status"
+      ],
+      "support": "conditional",
+      "route": "Remote Webbox/phone position synchronization is unproven; expose unavailable capability and offer local saved progress, never claim sync.",
+      "examples": [
+        "capabilities_and_cached_access"
+      ]
+    },
+    {
+      "intent": "P30",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "conditional",
+      "route": "Sentence/phrase navigation requires authorized transcript plus exact rendition alignment; ordinary audio-book support is unavailable.",
+      "examples": [
+        "seek_phrase"
+      ]
+    },
+    {
+      "intent": "P31",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "unavailable",
+      "route": "A recorded narrator cannot be changed. Another authorized source variant can be chosen; do not invent book text for TTS.",
+      "examples": [
+        "inspect_book"
+      ]
+    },
+    {
+      "intent": "N01",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Discover publications and distinguish exact EKT text vs recorded spoken forms before any subscription or playback.",
+      "examples": [
+        "newspaper_catalogue"
+      ]
+    },
+    {
+      "intent": "N02",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Discover publications and distinguish exact EKT text vs recorded spoken forms before any subscription or playback.",
+      "examples": [
+        "newspaper_catalogue"
+      ]
+    },
+    {
+      "intent": "N03",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Explicit EKT subscription; subscribe-and-read can instead use listen.acquire in one call.",
+      "examples": [
+        "subscribe_trouw_ekt"
+      ]
+    },
+    {
+      "intent": "N04",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Explicit source-confirmed spoken offer only; never substitute it for requested daily EKT.",
+      "examples": [
+        "subscribe_trouw_spoken"
+      ]
+    },
+    {
+      "intent": "N05",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Authoritative remote reading subscriptions through browse; source index and accessible content are separate facts.",
+      "examples": [
+        "subscriptions"
+      ]
+    },
+    {
+      "intent": "N06",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Unsubscribe exact form/subscription only; stop listening does not imply unsubscribe.",
+      "examples": [
+        "unsubscribe_exact_form"
+      ]
+    },
+    {
+      "intent": "N07",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Normal authorized source latest resolution, complete selected text and local article audio; no guessed daily IDs or stale-date fallback.",
+      "examples": [
+        "latest_trouw",
+        "subscribe_and_read_trouw"
+      ]
+    },
+    {
+      "intent": "N08",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Resolve explicit date selectors in configured source timezone; unavailable exact date remains unavailable.",
+      "examples": [
+        "trouw_today",
+        "trouw_saturday"
+      ]
+    },
+    {
+      "intent": "N09",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Discover actual neighboring edition, do not decrement opaque source issue IDs.",
+      "examples": [
+        "trouw_previous_edition"
+      ]
+    },
+    {
+      "intent": "N10",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Report the observed accessible edition scope and bounds/coverage, not a claim of complete historic archive.",
+      "examples": [
+        "available_editions"
+      ]
+    },
+    {
+      "intent": "N11",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Refresh normal source index/latest; distinguish publication absence, indexing lag, authorization and unknown cause. Schedule guarantees remain unknown.",
+      "examples": [
+        "refresh_newspaper_index"
+      ]
+    },
+    {
+      "intent": "N12",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Ordered sequence/publications preserves requested paper/date order without separate browse/download calls.",
+      "examples": [
+        "nrc_then_trouw"
+      ]
+    },
+    {
+      "intent": "N13",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Every pl_* content tool is source-fixed to Passend Lezen; no provider fallback parameter.",
+      "examples": [
+        "latest_trouw"
+      ]
+    },
+    {
+      "intent": "N14",
+      "tools": [
+        "nrc_listen"
+      ],
+      "support": "external",
+      "route": "Only after explicit user choice, route to the separately registered direct NRC provider. These tools do not silently cross providers.",
+      "examples": []
+    },
+    {
+      "intent": "N15",
+      "tools": [
+        "pl_library"
+      ],
+      "support": "planned",
+      "route": "Authorized complete text snapshot and explicitly requested locally generated audio are separate readiness states.",
+      "examples": [
+        "prepare_newspaper_text",
+        "prepare_newspaper_offline_audio"
+      ]
+    },
+    {
+      "intent": "N16",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "conversation",
+      "route": "Newspaper issues are not loans to return; explain exact subscription cancellation or local deletion instead of relabelling the request.",
+      "examples": [
+        "unsubscribe_exact_form"
+      ]
+    },
+    {
+      "intent": "N17",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Complete edition/article/section navigation with source labels and stable choices.",
+      "examples": [
+        "newspaper_contents"
+      ]
+    },
+    {
+      "intent": "N18",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Resolve group prefix against actual source labels; selected article set includes all matching page-labelled opinion groups.",
+      "examples": [
+        "opinion_sleep"
+      ]
+    },
+    {
+      "intent": "N19",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "An ordinal refers only to the exact previously spoken article list; no fresh search.",
+      "examples": [
+        "read_spoken_choice"
+      ]
+    },
+    {
+      "intent": "N20",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "The same listen tool accepts whole edition, section-filtered set or exact article; expansion and completion granularity are explicit.",
+      "examples": [
+        "latest_trouw",
+        "opinion_sleep",
+        "read_spoken_choice"
+      ]
+    },
+    {
+      "intent": "N21",
+      "tools": [
+        "pl_control",
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Follow frozen source/filtered navigation scope; current-unit start is local, source expansion/preparation uses listen.",
+      "examples": [
+        "next_article",
+        "chapter_start"
+      ]
+    },
+    {
+      "intent": "N22",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "conditional",
+      "route": "Report observed section/page-labelled headings; do not equate labels to reliable print-front-page metadata or aligned page seeks.",
+      "examples": [
+        "newspaper_contents"
+      ]
+    },
+    {
+      "intent": "N23",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Narration parts select headline/lead/body explicitly and bind cache identity; do not silently read the entire body.",
+      "examples": [
+        "read_headlines_only"
+      ]
+    },
+    {
+      "intent": "N24",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Explicit exclusions handle colophon without enumerating every other group; source-label coverage is reported.",
+      "examples": [
+        "news_without_sport_or_colophon"
+      ]
+    },
+    {
+      "intent": "N25",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Headline/metadata/full-text matching uses actual authorized complete text and reports unknown/inaccessible scope.",
+      "examples": [
+        "search_newspaper_text"
+      ]
+    },
+    {
+      "intent": "N26",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "conditional",
+      "route": "Use verified byline/type evidence; unknown column status is neither assumed nor silently excluded from a claimed complete answer.",
+      "examples": [
+        "columns_by_author"
+      ]
+    },
+    {
+      "intent": "N27",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Unread filtering is local progress on versioned article identity; not source-account synchronization.",
+      "examples": [
+        "read_unheard"
+      ]
+    },
+    {
+      "intent": "N28",
+      "tools": [
+        "pl_history"
+      ],
+      "support": "planned",
+      "route": "Current newspaper context means active article/range, not entire edition. Durable marks/bookmarks remain scoped.",
+      "examples": [
+        "bookmark_here",
+        "mark_completed",
+        "mark_unfinished_keep_position"
+      ]
+    },
+    {
+      "intent": "N29",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "conditional",
+      "route": "Paragraph/sentence/block seeks require actual rendition alignment; complete text alone is insufficient.",
+      "examples": [
+        "article_paragraph",
+        "seek_versioned_block"
+      ]
+    },
+    {
+      "intent": "N30",
+      "tools": [
+        "pl_library",
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Use configured authorized own TTS profile/voice, never bill or upload merely because a model says allow_authorized.",
+      "examples": [
+        "latest_trouw",
+        "estimate_narration"
+      ]
+    },
+    {
+      "intent": "N31",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Accessible source captions/credits can be narrated; absent images/descriptions cannot be interpreted from text-only transport.",
+      "examples": [
+        "read_captions"
+      ]
+    },
+    {
+      "intent": "N32",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "conversation",
+      "route": "Conversation summarizes complete requested body, following continuation where needed; provider does not invoke a redundant summarization model.",
+      "examples": [
+        "summarize_playing_article"
+      ]
+    },
+    {
+      "intent": "N33",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "conversation",
+      "route": "Retrieve grounded passages/source metadata, then conversation explains with scope limits.",
+      "examples": [
+        "explain_article_with_evidence"
+      ]
+    },
+    {
+      "intent": "N34",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Versioned block IDs and quotes identify source, edition and article without exposing private capability links.",
+      "examples": [
+        "quote_source_blocks"
+      ]
+    },
+    {
+      "intent": "N35",
+      "tools": [
+        "pl_inspect"
+      ],
+      "support": "conversation",
+      "route": "One batched retrieval across explicit source publications/dates, then conversation comparison; no automatic direct-NRC alternative.",
+      "examples": [
+        "compare_newspapers"
+      ]
+    },
+    {
+      "intent": "N36",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Negative groups/types are direct filters, with unknown evidence disclosed; no dynamic positive-complement enumeration required.",
+      "examples": [
+        "news_without_sport_or_colophon"
+      ]
+    },
+    {
+      "intent": "N37",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Namespace source fragments by publication/form/edition/version; repeated anchor labels never prove identical stories.",
+      "examples": [
+        "cross_day_articles"
+      ]
+    },
+    {
+      "intent": "N38",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "conditional",
+      "route": "Search only actual available dated scope; disclose unavailable archive rather than guess IDs or promise old access.",
+      "examples": [
+        "old_article"
+      ]
+    },
+    {
+      "intent": "N39",
+      "tools": [
+        "pl_status"
+      ],
+      "support": "unavailable",
+      "route": "Scheduled unattended preparation needs an external authorized scheduler; these tools do not claim to create one.",
+      "examples": [
+        "capabilities_and_cached_access"
+      ]
+    },
+    {
+      "intent": "X01",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Host silence/barge-in uses local control immediately; no network/tool-output wait before stopping audio.",
+      "examples": [
+        "pause"
+      ]
+    },
+    {
+      "intent": "X02",
+      "tools": [
+        "pl_browse"
+      ],
+      "support": "planned",
+      "route": "Clarify ambiguity with frozen choices; browse back is independent from playback and never undoes remote loans.",
+      "examples": [
+        "browse_back",
+        "repeat_spoken_list"
+      ]
+    },
+    {
+      "intent": "X03",
+      "tools": [
+        "pl_control"
+      ],
+      "support": "planned",
+      "route": "Cancel pending ownership, not committed effects; expose what remains borrowed/downloaded.",
+      "examples": [
+        "cancel_one_job",
+        "cancel_all_preparations"
+      ]
+    },
+    {
+      "intent": "X04",
+      "tools": [
+        "pl_lending"
+      ],
+      "support": "planned",
+      "route": "Reconcile uncertain writes before retry, including HTTP transport success with application failure.",
+      "examples": [
+        "reconcile_remote_write"
+      ]
+    },
+    {
+      "intent": "X05",
+      "tools": [
+        "pl_browse",
+        "pl_inspect"
+      ],
+      "support": "planned",
+      "route": "Normal index listing and actual authorized reader access have separate results; missing index is not an access-denied diagnosis.",
+      "examples": [
+        "refresh_newspaper_index",
+        "access_check"
+      ]
+    },
+    {
+      "intent": "X06",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Local-only rejects network/login/download/TTS and never silently streams; use only complete entitled cached artifacts.",
+      "examples": [
+        "resume_last_after_restart"
+      ]
+    },
+    {
+      "intent": "X07",
+      "tools": [
+        "pl_status"
+      ],
+      "support": "planned",
+      "route": "One local composed snapshot answers playback/queue/jobs/assets/history; no getter per field.",
+      "examples": [
+        "playback_snapshot"
+      ]
+    },
+    {
+      "intent": "X08",
+      "tools": [
+        "pl_status"
+      ],
+      "support": "conversation",
+      "route": "Capability-aware help distinguishes planned/configured/conditional/unavailable actions and observed access age.",
+      "examples": [
+        "capabilities_and_cached_access"
+      ]
+    },
+    {
+      "intent": "X09",
+      "tools": [
+        "pl_listen"
+      ],
+      "support": "planned",
+      "route": "Persist exact artifacts/checkpoints/bookmarks; ephemeral browse handles may expire, durable resume does not re-resolve latest.",
+      "examples": [
+        "resume_last_after_restart"
+      ]
+    },
+    {
+      "intent": "X10",
+      "tools": [
+        "pl_history"
+      ],
+      "support": "planned",
+      "route": "Explicit scoped local history/bookmark/progress erasure; do not delete files or remote loan history as a side effect.",
+      "examples": [
+        "forget_book_history",
+        "confirm_forget"
+      ]
+    }
+  ],
+  "stateful_specification_scenarios": [
+    {
+      "name": "ambiguous_variant_before_effects",
+      "calls": [
+        "listen_book",
+        "borrow_choice_play"
+      ],
+      "given": "A title query resolves two materially different spoken variants.",
+      "required": [
+        "First result needs_clarification with frozen choices; no borrow, download, playback replacement or paid synthesis.",
+        "Second call uses that exact choice list; source drift cannot rebind ordinal two."
+      ]
+    },
+    {
+      "name": "one_versus_all_root_resolution",
+      "calls": [
+        "latest_trouw",
+        "opinion_sleep",
+        "find_filtered_books"
+      ],
+      "given": "One edition contains many opinion article groups and multiple search candidates can match one book title.",
+      "required": [
+        "Edition match one resolves one issue before expanding its articles.",
+        "Article match all selects every matching opinion article, not merely one visual page.",
+        "A book query with default match one never selects the first of multiple variants."
+      ]
+    },
+    {
+      "name": "partial_query_is_not_complete_mutation_scope",
+      "calls": [
+        "return_completed_books",
+        "news_without_sport_or_colophon"
+      ],
+      "given": "Remote membership has an unexamined page or some item types are unknown.",
+      "required": [
+        "Do not claim all completed loans or all non-opinion articles were selected.",
+        "Return actual examined/matched/unknown coverage and an explicit narrower choice; no silent best-effort bulk mutation."
+      ]
+    },
+    {
+      "name": "active_article_not_edition",
+      "calls": [
+        "summarize_playing_article",
+        "mark_completed"
+      ],
+      "given": "Article 7 is playing in a 48-article Trouw edition; conversation inspected article 12.",
+      "required": [
+        "Playing target remains article 7, not inspected article 12 or all 48 articles.",
+        "Local completion affects article 7/range only, not the whole edition."
+      ]
+    },
+    {
+      "name": "negative_filters_without_complement_enumeration",
+      "calls": [
+        "news_without_sport_or_colophon"
+      ],
+      "given": "Edition has over 20 groups, including page-labelled Sport and Colofon groups.",
+      "required": [
+        "One call directly excludes matching groups/types; no enumeration of every positive group is needed.",
+        "Unknown type evidence is disclosed and cannot satisfy a negative predicate."
+      ]
+    },
+    {
+      "name": "format_and_source_never_substitute",
+      "calls": [
+        "latest_trouw",
+        "subscribe_trouw_spoken",
+        "capabilities_and_cached_access"
+      ],
+      "given": "EKT Trouw is inaccessible but spoken weekly Trouw and direct NRC are available.",
+      "required": [
+        "Return actual EKT access/unavailability; never play spoken weekly or another provider/date instead.",
+        "Only explicit user source/form choice authorizes a different request."
+      ]
+    },
+    {
+      "name": "latest_index_versus_access",
+      "calls": [
+        "refresh_newspaper_index",
+        "access_check",
+        "latest_trouw"
+      ],
+      "given": "New edition is absent from a source index, while existing edition reader access still works.",
+      "required": [
+        "Report index observations and access observations independently, with as-of times.",
+        "Do not diagnose provisioning failure, guess a daily issue ID or promise future daily publication reliability."
+      ]
+    },
+    {
+      "name": "cached_latest_scope_is_explicit",
+      "calls": [
+        "latest_trouw",
+        "offline_latest_cached_trouw"
+      ],
+      "given": "Cached latest issue is yesterday; source may have a new issue.",
+      "required": [
+        "Online editions/latest resolves the real source latest; metadata cache preference is not a stale-date fallback.",
+        "Offline collection/latest means latest known local edition, labelled cached scope, never a claim of source freshness."
+      ]
+    },
+    {
+      "name": "borrow_commits_download_fails",
+      "calls": [
+        "borrow_prepare",
+        "reconcile_remote_write"
+      ],
+      "given": "Source borrow commits, then download/storage fails; another run can time out before write outcome is known.",
+      "required": [
+        "Disclose committed loan separately from failed local preparation; no implicit return or success claim.",
+        "Unknown remote outcome fences conflicting acquisitions until reconcile reads source state; do not repeat the write blindly."
+      ]
+    },
+    {
+      "name": "stop_bargein_timer_fence_late_start",
+      "calls": [
+        "opinion_sleep",
+        "pause",
+        "stop_clear",
+        "cancel_one_job"
+      ],
+      "given": "Text extraction or TTS is pending when stop, barge-in, cancellation or timer expiry occurs.",
+      "required": [
+        "No late automatic playback after start ownership is invalidated/inhibited.",
+        "Timer from now includes preparation; from playback_start is an explicit different policy.",
+        "Committed media/loans remain accurately disclosed; cancellation is not rollback."
+      ]
+    },
+    {
+      "name": "cancel_all_has_frozen_bounded_scope",
+      "calls": [
+        "cancel_all_preparations"
+      ],
+      "given": "Three active PL preparation jobs, one NRC job and a PL job starting after invocation.",
+      "required": [
+        "One call cancels exactly the three active own preparations, with per-job outcomes.",
+        "Unrelated NRC/future work and already-ready playback are not silently stopped; remote effects are not rolled back."
+      ]
+    },
+    {
+      "name": "complete_book_versus_complete_article",
+      "calls": [
+        "skip_front_matter",
+        "latest_trouw",
+        "prepare_newspaper_offline_audio"
+      ],
+      "given": "First book MP3 exists but remaining ZIP is incomplete; first EKT article audio is complete but later articles are not.",
+      "required": [
+        "Book/node playback must wait for the complete validated book.",
+        "EKT can play its complete first article under the same authorized plan while later article preparation proceeds.",
+        "Offline whole-edition audio readiness is false until all requested article renditions are complete."
+      ]
+    },
+    {
+      "name": "local_delete_remote_return_history_forget",
+      "calls": [
+        "delete_one_copy",
+        "return_book",
+        "forget_book_history"
+      ],
+      "given": "One book has a remote loan, local audio and local checkpoint.",
+      "required": [
+        "Each tool changes only its named state owner; no implicit three-way deletion.",
+        "Deleting active/shared artifacts conflicts; broad destructive scopes need frozen confirmation.",
+        "Retention restrictions remain declared policy, not inferred perpetual rights."
+      ]
+    },
+    {
+      "name": "unfinished_is_not_unheard",
+      "calls": [
+        "mark_unfinished_keep_position",
+        "mark_unheard_clear_position"
+      ],
+      "given": "A completed book has a saved source position.",
+      "required": [
+        "Not_completed clears completion and preserves saved progress.",
+        "Only explicit unheard clears that scope's progress/completion."
+      ]
+    },
+    {
+      "name": "same_fragment_different_day",
+      "calls": [
+        "cross_day_articles",
+        "quote_source_blocks",
+        "resume_last_after_restart"
+      ],
+      "given": "Two editions reuse an article fragment identifier for different stories.",
+      "required": [
+        "Internal/returned IDs and cache/history keys include publication/form/edition/version, not fragment alone.",
+        "Durable exact-copy resume/quote does not re-resolve latest or transfer timestamps to a new rendition."
+      ]
+    },
+    {
+      "name": "named_bookmark_after_restart",
+      "calls": [
+        "restore_named_bookmark",
+        "rename_named_bookmark"
+      ],
+      "given": "A named bookmark survives restart, and later the same name is used in another book.",
+      "required": [
+        "Unique local name resolves without history enumeration or source discovery.",
+        "Duplicates produce stable choices; owner_id can disambiguate."
+      ]
+    },
+    {
+      "name": "text_alignment_and_unverified_capabilities",
+      "calls": [
+        "book_body_unavailable",
+        "seek_phrase",
+        "article_paragraph",
+        "renew_book",
+        "capabilities_and_cached_access"
+      ],
+      "given": "No ordinary book transcript; EKT text exists but selected TTS rendition lacks paragraph alignment.",
+      "required": [
+        "Book body/plot quotation returns no_authorized_text; no invented transcript.",
+        "Text alone does not authorize precise spoken-word/paragraph seek; report unaligned_audio where needed.",
+        "Renewal, remote sync, source previews and scheduling remain conditional/unavailable until proven/configured."
+      ]
+    },
+    {
+      "name": "tts_policy_and_cost_are_not_model_grants",
+      "calls": [
+        "estimate_narration",
+        "prepare_newspaper_offline_audio",
+        "latest_trouw"
+      ],
+      "given": "A caller requests allow_authorized but host policy has not authorized the configured paid/remote TTS profile.",
+      "required": [
+        "Estimate never generates or borrows/subscribes.",
+        "Generation returns policy_required until real host/user authorization; the field itself grants no consent.",
+        "Matching cache reuse avoids new charges; changed profile/voice/parts/version creates a distinct artifact, never overwrites an active one."
+      ]
+    },
+    {
+      "name": "complete_evidence_before_summary_or_absence",
+      "calls": [
+        "summarize_playing_article",
+        "inspect_more_text",
+        "search_newspaper_text"
+      ],
+      "given": "Body output is truncated by max_chars, or some selected article bodies are inaccessible.",
+      "required": [
+        "Return continuation/completeness; do not summarize an omitted body as if complete.",
+        "A negative full-text answer requires complete searched scope with no unknown/inaccessible bodies.",
+        "Quotes retain exact versioned article/block provenance without exposing private reader capabilities."
+      ]
+    },
+    {
+      "name": "confirmation_and_host_idempotency",
+      "calls": [
+        "return_completed_books",
+        "confirm_returns",
+        "confirm_local_deletion"
+      ],
+      "given": "A bound confirmation expires or source revisions change; a host re-delivers an earlier invocation.",
+      "required": [
+        "Only frozen same-tool confirmation with real user grant executes; changed/expired scope cannot be approved by a boolean.",
+        "Same trusted host invocation/arguments returns the original operation, not another remote write or charge.",
+        "One original call receives one FunctionResponse; job completion is a separate bounded host event, not polling."
+      ]
+    },
+    {
+      "name": "shared_quotas_are_not_local_counts",
+      "calls": [
+        "inspect_book",
+        "capabilities_and_cached_access"
+      ],
+      "given": "Other devices and out-of-scope spoken products can consume shared download/shelf limits.",
+      "required": [
+        "Return source-declared limits and authoritative known usage/as-of separately.",
+        "Do not subtract only local book copies/loans from an account-wide limit and claim exact remaining capacity."
+      ]
+    },
+    {
+      "name": "local_navigation_and_default_isolation",
+      "calls": [
+        "chapter_start",
+        "remember_book_speed",
+        "faster_quieter"
+      ],
+      "given": "A book chapter is active, or a newspaper is playing while a book default changes.",
+      "required": [
+        "Step start seeks the containing current unit start, not artifact zero or previous chapter.",
+        "Book default applies to current book/future books only; active newspaper settings remain unchanged.",
+        "Speed/volume/navigation are local playback behavior, not Passend Lezen player or hardware-master settings."
+      ]
+    }
+  ],
+  "validation_scope": {
+    "structural": "Draft 2020-12 schema with actual date format checking.",
+    "semantic": [
+      "min <= max numeric/date ranges",
+      "source-supported filters/orders and meaningful unit/context combinations beyond structural constraints",
+      "opaque reference type/version/expiry and immutable membership",
+      "actual entitlement and shared quota usage",
+      "real user consent and trusted host idempotency",
+      "capability/retention/TTS authorization and exact rendition alignment",
+      "race, playback, privacy and remote-effect requirements in the specification scenarios"
+    ]
+  }
+}
