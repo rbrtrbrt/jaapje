@@ -27,8 +27,14 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
     writer = TranscriptWriter(TranscriptConfig(tmp_path / "transcripts"))
     agent.transcript = ConversationTranscript(writer)
     registry = ToolRegistry()
-    registry.register("get_time", lambda _args: "Het is twaalf uur.")
+    registry.register("get_time", lambda _args, _context: "Het is twaalf uur.")
     agent.registry = registry
+    instructions = iter(["Eerste instructie", "Tweede instructie"])
+
+    async def system_instruction():
+        return next(instructions)
+
+    agent.system_instruction = system_instruction
     clients = []
     sessions = []
 
@@ -104,7 +110,8 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
             )
             clients.append(self)
 
-        def connect(self, **_kwargs):
+        def connect(self, **kwargs):
+            self.config = kwargs["config"]
             return self
 
         async def __aenter__(self):
@@ -134,6 +141,11 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
 
     asyncio.run(run())
     assert len(clients) == 2
+    # The provider is re-evaluated per connection, not frozen at first connect.
+    assert [c.config.system_instruction.parts[0].text for c in clients] == [
+        "Eerste instructie",
+        "Tweede instructie",
+    ]
     assert all(c.closed and c.async_closed and c.session_closed for c in clients)
     assert all(s.capture == [b"\x34\x12" * 4] for s in sessions)
     assert sessions[1].responses[0].response == {"result": "Het is twaalf uur."}
@@ -152,6 +164,21 @@ def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monk
     ]
     assert len({r["session_id"] for r in records}) == 2
     assert [r["sequence"] for r in records] == list(range(1, len(records) + 1))
+    # The tool call opened a turn whose user transcription arrived only afterwards;
+    # the interruption then ended that same turn.
+    tool = [r for r in records if r["event"] in {"tool_call", "tool_result"}]
+    assert [(r["event"], r["actor"], r["call_id"]) for r in tool] == [
+        ("tool_call", "agent", "clock"),
+        ("tool_result", "agent", "clock"),
+    ]
+    assert (tool[1]["outcome"], tool[1]["result"]) == ("ok", "Het is twaalf uur.")
+    asked = next(r for r in records if r.get("text") == "Nog een vraag")
+    assert {r["turn_id"] for r in tool} == {r["caused_by_turn_id"] for r in tool}
+    assert {r["turn_id"] for r in tool} == {asked["turn_id"]}
+    assert tool[0]["session_id"] == asked["session_id"] != records[0]["session_id"]
+    end = next(r for r in records if r["event"] == "turn_end" and r["turn_id"] == asked["turn_id"])
+    assert end["status"] == "interrupted"
+    assert tool[0]["sequence"] < tool[1]["sequence"] < asked["sequence"] < end["sequence"]
     assert {p.suffix for p in (tmp_path / "transcripts").iterdir()} == {".jsonl"}
     assert agent.health_snapshot(final=True)["connection"] == "stopped"
 

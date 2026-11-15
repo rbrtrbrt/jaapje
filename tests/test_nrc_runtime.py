@@ -2,8 +2,10 @@ import asyncio
 import contextlib
 import copy
 import json
+import os
 import struct
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +17,15 @@ from jaapje.audio import PlaybackSpeechGate
 from jaapje.capture import CapturedAudio
 from jaapje.domain import AudioChunk, PCMFormat
 from jaapje.gemini_events import FunctionCallRequest, ToolCall, ToolCancellation, decode
+from jaapje.memory import MemoryStore, MemoryWorker
 from jaapje.tools import create_registry
 from providers.nrc.module.service import NRCProvider
+
+
+def registry_for(reader=None):
+    """These tests never call memory tools; the worker only completes the registry."""
+    memory = MemoryWorker(MemoryStore(Path(os.environ["JAAPJE_MEMORY_ROOT"])))
+    return create_registry(memory, reader)
 
 
 class LocalReader:
@@ -153,7 +162,7 @@ def test_completion_event_waits_for_physical_model_drain_and_keeps_origin():
     async def scenario():
         reader = LocalReader()
         audio = RuntimeAudio()
-        agent = JaapjeAgent(audio, create_registry(reader), api_key="test")
+        agent = JaapjeAgent(audio, registry_for(reader), api_key="test")
         session = LiveWire()
         receiver = asyncio.create_task(_receive_loop(session, agent))
         events = asyncio.create_task(agent._nrc_events(session))
@@ -209,7 +218,7 @@ def test_article_playback_does_not_pause_itself_or_accept_host_events():
         reader.is_playing = True
         audio = RuntimeAudio()
         audio.playing = True
-        agent = JaapjeAgent(audio, create_registry(reader), api_key="test")
+        agent = JaapjeAgent(audio, registry_for(reader), api_key="test")
         session = LiveWire()
         await reader.events.put({"kind": "nrc_job_completed", "job_id": "one"})
         events = asyncio.create_task(agent._nrc_events(session))
@@ -228,7 +237,8 @@ def test_microphone_tool_and_host_event_sends_share_one_wire_lock():
     async def scenario():
         reader = LocalReader()
         audio = RuntimeAudio()
-        agent = JaapjeAgent(audio, create_registry(reader), api_key="test")
+        agent = JaapjeAgent(audio, registry_for(reader), api_key="test")
+        agent.transcript.start_session()
         session = LiveWire()
         await reader.events.put({"kind": "nrc_job_completed", "job_id": "one"})
         events = asyncio.create_task(agent._nrc_events(session))
@@ -264,7 +274,7 @@ def test_local_barge_in_interrupts_reader_before_waiting_for_network_lock():
         frame = capture(4000, playback=True)
         for _ in range(gate.required_frames - 1):
             gate.process(frame.chunk.data, playback_active=True)
-        agent = JaapjeAgent(audio, create_registry(reader), api_key="test", gate=gate)
+        agent = JaapjeAgent(audio, registry_for(reader), api_key="test", gate=gate)
         agent.model_turn_open = True
         session = LiveWire()
         await agent.send_lock.acquire()
@@ -286,17 +296,18 @@ def test_slow_tool_does_not_block_server_interruption():
     async def scenario():
         reader = LocalReader()
         audio = RuntimeAudio()
-        registry = create_registry(reader)
+        registry = registry_for(reader)
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow(_args):
+        async def slow(_args, _context):
             started.set()
             await release.wait()
             return "ready"
 
         registry.register("slow", slow)
         agent = JaapjeAgent(audio, registry, api_key="test")
+        agent.transcript.start_session()
         agent.tool_queue = asyncio.Queue(maxsize=64)
         session = LiveWire()
         receiver = asyncio.create_task(_receive_loop(session, agent))
@@ -328,7 +339,7 @@ def test_provider_closes_before_hal_teardown():
         order = []
         reader = LocalReader(order)
         audio = RuntimeAudio(order)
-        agent = JaapjeAgent(audio, create_registry(reader), api_key="test")
+        agent = JaapjeAgent(audio, registry_for(reader), api_key="test")
         await agent.shutdown()
         await agent.shutdown()
         assert order.count("provider-close") == 1
@@ -342,7 +353,7 @@ def test_late_final_transcript_does_not_reopen_a_completed_conversation(field):
     async def scenario():
         reader = LocalReader()
         audio = RuntimeAudio()
-        agent = JaapjeAgent(audio, create_registry(reader), api_key="test")
+        agent = JaapjeAgent(audio, registry_for(reader), api_key="test")
         agent.conversation_active = True
         agent.model_turn_open = True
         seen = []
@@ -388,7 +399,8 @@ def test_late_final_transcript_does_not_reopen_a_completed_conversation(field):
 def test_typed_cancellation_precedes_tool_dispatch_in_the_same_server_message():
     async def scenario():
         reader = LocalReader()
-        agent = JaapjeAgent(RuntimeAudio(), create_registry(reader), api_key="test")
+        agent = JaapjeAgent(RuntimeAudio(), registry_for(reader), api_key="test")
+        agent.transcript.start_session()
         session = LiveWire()
         response = types.LiveServerMessage(
             tool_call_cancellation=types.LiveServerToolCallCancellation(ids=["listen-cancelled"]),
@@ -418,17 +430,18 @@ def test_typed_cancellation_precedes_tool_dispatch_in_the_same_server_message():
 def test_cancelled_listen_behind_a_slow_tool_never_executes(same_batch):
     async def scenario():
         reader = LocalReader()
-        registry = create_registry(reader)
+        registry = registry_for(reader)
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow(_args):
+        async def slow(_args, _context):
             started.set()
             await release.wait()
             return "news"
 
         registry.register("get_news", slow)
         agent = JaapjeAgent(RuntimeAudio(), registry, api_key="test")
+        agent.transcript.start_session()
         agent.tool_queue = asyncio.Queue(maxsize=64)
         session = LiveWire()
         receiver = asyncio.create_task(_receive_loop(session, agent))
@@ -487,7 +500,8 @@ def test_cancelled_listen_behind_a_slow_tool_never_executes(same_batch):
 def test_cancellation_while_waiting_for_the_wire_suppresses_the_response():
     async def scenario():
         reader = LocalReader()
-        agent = JaapjeAgent(RuntimeAudio(), create_registry(reader), api_key="test")
+        agent = JaapjeAgent(RuntimeAudio(), registry_for(reader), api_key="test")
+        agent.transcript.start_session()
         session = LiveWire()
         await agent.send_lock.acquire()
         receiver = asyncio.create_task(_receive_loop(session, agent))
@@ -518,7 +532,7 @@ def test_cancellation_while_waiting_for_the_wire_suppresses_the_response():
 
 
 def test_starting_capture_clears_previous_live_session_cancellations():
-    agent = JaapjeAgent(RuntimeAudio(), create_registry(), api_key="test")
+    agent = JaapjeAgent(RuntimeAudio(), registry_for(), api_key="test")
     agent.cancelled_tool_calls.add("old-session-call")
     agent._start_mic()
     assert agent.cancelled_tool_calls == set()
@@ -577,7 +591,7 @@ def test_no_gate_asr_interruption_keeps_its_anchor_and_requires_explicit_resume(
         }
         reader.autoplay = True
         audio.playing = True
-        agent = JaapjeAgent(audio, create_registry(reader), api_key="test", gate=None)
+        agent = JaapjeAgent(audio, registry_for(reader), api_key="test", gate=None)
         session = LiveWire()
         events = None
         try:

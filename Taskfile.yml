@@ -53,6 +53,11 @@ tasks:
     cmds:
       - uv run python -m jaapje.test_audio
 
+  test-habit-analysis:
+    desc: "Send selected diagnostic logs to Gemini and inspect habit candidates (never publishes)"
+    cmds:
+      - uv run python -m jaapje.test_habit_analysis {{.CLI_ARGS}}
+
   aec-probe:
     desc: "Measure XVF3800 echo cancellation (echo-floor | reference-tap | compare-taps)"
     cmds:

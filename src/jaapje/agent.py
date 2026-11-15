@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,8 +30,10 @@ from .gemini_events import (
 )
 from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
+from .memory import MemoryWorker
+from .provenance import CallContext
 from .tools import NRC_TOOL_NAMES, ToolRegistry, declarations
-from .transcript import ConversationTranscript
+from .transcript import ConversationTranscript, ToolOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +78,27 @@ Na onderbreken mag afspelen alleen hervatten na een expliciete gebruikersopdrach
 Gebruik NRC-audio standaard; kies Gemini alleen na expliciete toestemming.
 """
 
+type SystemInstructionProvider = Callable[[], Awaitable[str]]
+"""Awaited once per Live connection, right before connecting, so every
+reconnect sees current context. It must bound its own I/O; a failure fails
+only that connection attempt, which is retried after the reconnect backoff."""
+
+
+def static_instruction(text: str) -> SystemInstructionProvider:
+    async def provide() -> str:
+        return text
+
+    return provide
+
+
+def with_nrc_instructions(base: SystemInstructionProvider) -> SystemInstructionProvider:
+    """Every connection's instruction ends with the NRC runtime rules."""
+
+    async def provide() -> str:
+        return await base() + "\n" + NRC_RUNTIME_INSTRUCTIONS
+
+    return provide
+
 
 class JaapjeAgent:
     """Orchestrates AudioHAL + Gemini Live + ToolRegistry."""
@@ -84,18 +108,21 @@ class JaapjeAgent:
         hal: AudioHAL,
         registry: ToolRegistry,
         api_key: str,
-        personality_prompt: str = PERSONALITY_PROMPT,
+        system_instruction: SystemInstructionProvider | None = None,
         model: str = DEFAULT_MODEL,
         vad_config: VadConfig | None = None,
         gate: PlaybackSpeechGate | None = None,
         health: RuntimeHealth | None = None,
         transcript: ConversationTranscript | None = None,
         console: ConsoleSink | None = None,
+        memory: MemoryWorker | None = None,
     ) -> None:
         self.hal = hal
         self.registry = registry
         self.api_key = api_key
-        self.personality_prompt = personality_prompt + "\n" + NRC_RUNTIME_INSTRUCTIONS
+        self.system_instruction = with_nrc_instructions(
+            system_instruction or static_instruction(PERSONALITY_PROMPT)
+        )
         self.model = model
         self.vad_config = vad_config or VadConfig()
         # None means --no-barge-in-gate: forward every captured frame
@@ -104,6 +131,7 @@ class JaapjeAgent:
         self.health = health or RuntimeHealth()
         self.transcript = transcript or ConversationTranscript(None)
         self.console = console
+        self.memory = memory
         self._stop = asyncio.Event()
         self._close_task: asyncio.Task[None] | None = None
         self._audio_cleanup_wedged = False
@@ -175,28 +203,9 @@ class JaapjeAgent:
                 self.say(f"Speaker ingesteld op: [{index}] {dev['name']}")
 
     async def run_session(self) -> None:
-        config = types.LiveConnectConfig(
-            response_modalities=[types.Modality.AUDIO],
-            tools=declarations(),
-            system_instruction=types.Content(
-                parts=[types.Part.from_text(text=self.personality_prompt)],
-            ),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-            realtime_input_config=types.RealtimeInputConfig(
-                turn_coverage=types.TurnCoverage.TURN_INCLUDES_ONLY_ACTIVITY,
-                automatic_activity_detection=types.AutomaticActivityDetection(
-                    start_of_speech_sensitivity=self.vad_config.start_sensitivity,
-                    end_of_speech_sensitivity=self.vad_config.end_of_speech_sensitivity,
-                    prefix_padding_ms=self.vad_config.prefix_padding_ms,
-                    silence_duration_ms=self.vad_config.silence_duration_ms,
-                ),
-            ),
-        )
-
         while not self._shutdown:
             self.health.connection("connecting")
-            connection = asyncio.create_task(self._connection(config), name="gemini-session")
+            connection = asyncio.create_task(self._connection(), name="gemini-session")
             stopped = asyncio.create_task(self._stop.wait(), name="session-stop")
             try:
                 done, _ = await asyncio.wait(
@@ -229,7 +238,29 @@ class JaapjeAgent:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=2.0)
 
-    async def _connection(self, config: types.LiveConnectConfig) -> None:
+    async def _live_config(self) -> types.LiveConnectConfig:
+        instruction = await self.system_instruction()
+        return types.LiveConnectConfig(
+            response_modalities=[types.Modality.AUDIO],
+            tools=declarations(),
+            system_instruction=types.Content(parts=[types.Part.from_text(text=instruction)]),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+            realtime_input_config=types.RealtimeInputConfig(
+                turn_coverage=types.TurnCoverage.TURN_INCLUDES_ONLY_ACTIVITY,
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=self.vad_config.start_sensitivity,
+                    end_of_speech_sensitivity=self.vad_config.end_of_speech_sensitivity,
+                    prefix_padding_ms=self.vad_config.prefix_padding_ms,
+                    silence_duration_ms=self.vad_config.silence_duration_ms,
+                ),
+            ),
+        )
+
+    async def _connection(self) -> None:
+        # Built before any resource is acquired: a provider failure needs no
+        # cleanup and is never mistaken for a rejected (permanent) Live setup.
+        config = await self._live_config()
         client: Any = None
         session_cm: Any = None
         entered = False
@@ -364,6 +395,10 @@ class JaapjeAgent:
         snapshot["audio"] = audio
         snapshot["transcript"] = transcript
         degraded = audio["state"] == "degraded" or bool(transcript.get("failure_reason"))
+        if self.memory is not None:
+            memory = self.memory.snapshot()
+            snapshot["memory"] = memory
+            degraded = degraded or memory["state"] == "degraded"
         if self.console is not None:
             console = self.console.snapshot()
             snapshot["console"] = console
@@ -636,6 +671,7 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
 
 async def _handle_tool_calls(session: Any, tool_call: ToolCall, agent: JaapjeAgent) -> None:
     function_responses: list[types.FunctionResponse] = []
+    origin = agent.transcript.tool_call_origin()
     for fc in tool_call.function_calls:
         if fc.id in agent.cancelled_tool_calls:
             continue
@@ -644,26 +680,45 @@ async def _handle_tool_calls(session: Any, tool_call: ToolCall, agent: JaapjeAge
             agent.registry.nrc.conversation(True)
         func_name: str = fc.name
         args: dict[str, Any] = dict(fc.args)
+        # Provenance comes from the ledger and the SDK envelope, never from args.
+        context = CallContext(
+            input_at=origin.input_at,
+            run_id=origin.run_id,
+            session_id=origin.session_id,
+            turn_id=origin.turn_id,
+            call_id=fc.id,
+            actor="agent",
+        )
 
         agent.tool_call_count += 1
         logger.info("[Jaapje] Functie-aanroep: %s", func_name)
+        agent.transcript.tool_call(origin, fc.id, func_name, args)
 
+        outcome: ToolOutcome
         handler = agent.registry.get(func_name)
         if handler is None:
             logger.warning("[Jaapje] Onbekende functie: %s", func_name)
             result = f"Onbekende functie: {func_name}"
+            outcome = "unknown_tool"
         else:
             try:
                 loop = asyncio.get_running_loop()
                 if func_name in NRC_TOOL_NAMES and agent.registry.nrc is not None:
                     result = await agent.registry.nrc.call(func_name, args, function_call_id=fc.id)
                 elif inspect.iscoroutinefunction(handler):
-                    result = await handler(args)
+                    result = await handler(args, context)
                 else:
-                    result = await loop.run_in_executor(None, lambda h=handler, a=args: h(a))
+                    result = await loop.run_in_executor(None, handler, args, context)
+                outcome = "ok"
+            except asyncio.CancelledError:
+                # Session teardown: an executor handler may still finish.
+                agent.transcript.tool_result(origin, fc.id, func_name, None, "cancelled")
+                raise
             except Exception:
                 result = {"status": "error", "message": "De opdracht kon niet worden uitgevoerd."}
                 logger.error("[Jaapje] Functie mislukt: %s", func_name)
+                outcome = "error"
+        agent.transcript.tool_result(origin, fc.id, func_name, result, outcome)
 
         if fc.id in agent.cancelled_tool_calls:
             continue

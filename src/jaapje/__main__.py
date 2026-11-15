@@ -10,6 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from dotenv import load_dotenv
+from google import genai
 from google.genai import types
 
 from providers.nrc.module.media import Media
@@ -17,15 +18,25 @@ from providers.nrc.module.player import Player
 from providers.nrc.module.service import NRCProvider
 from providers.nrc.module.source import Source
 
+from .admin import DEFAULT_INTERFACE, DEFAULT_PORT, AdminPanel
 from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
 from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
 from .config import ConfigurationError, GateConfig, HardwareConfig
 from .console import ConsoleSink
+from .habit_analysis import HabitAnalysis
+from .habit_extraction import DEFAULT_MODEL as ANALYSIS_MODEL
+from .habit_extraction import MISSION_PATH, ExtractionConfig
 from .health import RuntimeHealth
 from .lifecycle import Cleanup, blocking
+from .memory import MemoryStore, MemoryWorker
 from .tools import create_registry
-from .transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
+from .transcript import (
+    ConversationTranscript,
+    TranscriptConfig,
+    TranscriptWriter,
+    disabled_snapshot,
+)
 from .usb_watchdog import find_alsa_capture_device, probe_capture_health
 from .xvf import AECConvergenceMonitor, XVFPreflightError, preflight_hardware
 
@@ -33,6 +44,7 @@ logger = logging.getLogger("jaapje")
 
 ENV_PATH = Path(__file__).parent.parent.parent / ".env"
 PERSONALITY_PATH = Path(__file__).parent.parent.parent / "personality.txt"
+MEMORY_ROOT = Path(__file__).parent.parent.parent / "memory"
 
 
 def resolve_device(hal: AudioHAL, value: str) -> int:
@@ -143,26 +155,116 @@ async def main_async() -> None:
         help="path to the pinned xvf_host executable (then XVF_HOST_PATH env "
         "var, then tools/xvf3800/xvf_host)",
     )
+    parser.add_argument(
+        "--memory-root",
+        type=Path,
+        default=Path(os.getenv("JAAPJE_MEMORY_ROOT") or MEMORY_ROOT),
+        help="Markdown memory directory (then JAAPJE_MEMORY_ROOT in .env; "
+        "default: the application's memory/ directory)",
+    )
+    parser.add_argument(
+        "--memory-state-dir",
+        type=Path,
+        default=Path(state) if (state := os.getenv("JAAPJE_MEMORY_STATE_DIR")) else None,
+        help="operational memory state, e.g. note-number allocation (then "
+        "JAAPJE_MEMORY_STATE_DIR in .env; default: <memory root>/.state)",
+    )
+    parser.add_argument(
+        "--habit-analysis-model",
+        default=os.getenv("JAAPJE_HABIT_ANALYSIS_MODEL", ANALYSIS_MODEL),
+        help="non-Live nightly text model; no automatic fallback or same-night retry",
+    )
+    parser.add_argument(
+        "--habit-mission",
+        type=Path,
+        default=Path(os.getenv("JAAPJE_HABIT_MISSION") or MISSION_PATH),
+        help="editable nightly scope guidance, read afresh every run",
+    )
     persistence = parser.add_mutually_exclusive_group()
     persistence.add_argument(
         "--transcript-dir",
         type=Path,
-        help="opt in to private JSONL text persistence in this directory (prefer SSD)",
+        help="opt in to private JSONL text persistence in this directory (prefer SSD; "
+        "30 days/100 MiB; not learning input)",
+    )
+    persistence.add_argument(
+        "--diagnostic-log-dir",
+        type=Path,
+        help="SSD diagnostic profile: JSONL with tool events, 12 months/5 GB, the only "
+        "learning input; requires --diagnostic-mount",
     )
     persistence.add_argument(
         "--no-transcripts",
         action="store_true",
-        help="explicitly disable text persistence (the default)",
+        help="explicitly disable text persistence and learning (the default); "
+        "memory reads stay enabled",
+    )
+    parser.add_argument(
+        "--diagnostic-mount",
+        type=Path,
+        help="mount point (the SSD) that must hold --diagnostic-log-dir; if it is not "
+        "mounted, nothing is logged (no SD-card fallback)",
+    )
+    admin = parser.add_mutually_exclusive_group()
+    admin.add_argument(
+        "--admin-interface",
+        default=os.getenv("JAAPJE_ADMIN_INTERFACE", DEFAULT_INTERFACE),
+        help="network interface whose IPv4 address the admin panel binds (then "
+        f"JAAPJE_ADMIN_INTERFACE in .env; default: {DEFAULT_INTERFACE}); if it is absent "
+        "the panel does not start (never another address)",
+    )
+    admin.add_argument(
+        "--no-admin-panel",
+        action="store_true",
+        help="do not serve the admin panel",
+    )
+    parser.add_argument(
+        "--admin-port",
+        type=int,
+        default=int(os.getenv("JAAPJE_ADMIN_PORT", str(DEFAULT_PORT))),
+        help=f"admin panel TCP port (then JAAPJE_ADMIN_PORT in .env; default: {DEFAULT_PORT})",
     )
     args = parser.parse_args()
 
     try:
+        transcript_config(args)  # Reject inconsistent flags before touching hardware.
+        memory_store(args)
         await _run(args)
     except ConfigurationError as exc:
         parser.error(str(exc))
 
 
-async def _run_monitored_session(agent: JaapjeAgent, convergence: AECConvergenceMonitor) -> None:
+def memory_store(args: argparse.Namespace) -> MemoryStore:
+    state_dir: Path | None = args.memory_state_dir
+    try:
+        return MemoryStore(
+            args.memory_root.expanduser(), None if state_dir is None else state_dir.expanduser()
+        )
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def transcript_config(args: argparse.Namespace) -> TranscriptConfig | None:
+    """The #34 opt-in transcript, the #49 SSD diagnostic profile, or neither."""
+    if (args.diagnostic_log_dir is None) != (args.diagnostic_mount is None):
+        raise ConfigurationError("--diagnostic-log-dir and --diagnostic-mount go together")
+    if args.diagnostic_log_dir is not None:
+        try:
+            return TranscriptConfig.diagnostic(
+                args.diagnostic_log_dir.expanduser(), args.diagnostic_mount.expanduser()
+            )
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from None
+    if args.transcript_dir is not None:
+        return TranscriptConfig(directory=args.transcript_dir.expanduser())
+    return None
+
+
+async def _run_monitored_session(
+    agent: JaapjeAgent,
+    convergence: AECConvergenceMonitor,
+    analysis_task: asyncio.Task[None] | None = None,
+) -> None:
     """Own hardware assurance across all provider sessions, including backoff."""
     agent.hal.set_model_audio_observer(convergence.observe)
     agent.health.aec_convergence("monitoring", emitted_seconds=convergence.emitted_seconds)
@@ -188,8 +290,17 @@ async def _run_monitored_session(agent: JaapjeAgent, convergence: AECConvergence
     cleanup = Cleanup()
     try:
         watched = {monitor, voice}
+        if analysis_task is not None:
+            watched.add(analysis_task)
         while True:
             done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+            if analysis_task is not None and analysis_task in done:
+                # Operator shutdown cancels (or, before it ran, stops) analysis
+                # long before voice closes; keep supervising voice so its errors
+                # stay primary. serve() returns only after request_shutdown().
+                watched.remove(analysis_task)
+                if not analysis_task.cancelled():
+                    analysis_task.result()
             # Inspect hardware first even if voice completion races its result.
             if monitor in done:
                 monitor.result()
@@ -233,11 +344,15 @@ async def _run(args: argparse.Namespace) -> None:
     health = RuntimeHealth()
     hal: AudioHAL | None = None
     writer: TranscriptWriter | None = None
+    memory: MemoryWorker | None = None
     agent: JaapjeAgent | None = None
     nrc: NRCProvider | None = None
     source: Source | None = None
     media: Media | None = None
+    panel: AdminPanel | None = None
     health_task: asyncio.Task[None] | None = None
+    analysis: HabitAnalysis | None = None
+    analysis_task: asyncio.Task[None] | None = None
     primary: BaseException | None = None
     cleanup = Cleanup()
     loop = asyncio.get_running_loop()
@@ -245,6 +360,8 @@ async def _run(args: argparse.Namespace) -> None:
     installed: list[signal.Signals] = []
 
     def stop() -> None:
+        if analysis is not None:
+            analysis.request_shutdown()
         if agent is not None:
             agent.request_shutdown()
         elif current is not None:
@@ -290,8 +407,27 @@ async def _run(args: argparse.Namespace) -> None:
                 "scripts/xvf3800_watchdog.py --reset."
             )
         logger.info("[Jaapje] XVF3800 opname OK (%s)", alsa_device)
-        if args.transcript_dir is not None:
-            writer = TranscriptWriter(TranscriptConfig(directory=args.transcript_dir.expanduser()))
+        memory = MemoryWorker(memory_store(args))
+        initialized = await memory.initialize()
+        logger.info("[Jaapje] Geheugen: %s (%s)", args.memory_root, initialized.status)
+        persistence = transcript_config(args)
+        if persistence is not None:
+            writer = TranscriptWriter(persistence)
+        logger.info(
+            "[Jaapje] Transcripts: %s; learning input %s",
+            persistence.profile if persistence else "disabled",
+            "enabled" if persistence and persistence.learning else "disabled",
+        )
+        analysis = HabitAnalysis(
+            memory,
+            persistence,
+            lambda: genai.Client(api_key=api_key),
+            health=health,
+            mission=args.habit_mission.expanduser(),
+            extraction_config=ExtractionConfig(model=args.habit_analysis_model),
+        )
+        await analysis.initialize()
+        analysis_task = asyncio.create_task(analysis.serve(), name="habit-analysis")
         transcript = ConversationTranscript(writer)
         gate = None
         if not args.no_barge_in_gate:
@@ -322,9 +458,9 @@ async def _run(args: argparse.Namespace) -> None:
         nrc = NRCProvider(source, media, Player(hal), nrc_root)
         agent = JaapjeAgent(
             hal=hal,
-            registry=create_registry(nrc),
+            registry=create_registry(memory, nrc),
             api_key=api_key,
-            personality_prompt=personality,
+            system_instruction=memory.instruction_provider(personality),
             model=args.model,
             gate=gate,
             vad_config=VadConfig(
@@ -339,6 +475,7 @@ async def _run(args: argparse.Namespace) -> None:
             health=health,
             transcript=transcript,
             console=console,
+            memory=memory,
         )
         agent.print_devices()
         if args.input_device is not None:
@@ -350,8 +487,13 @@ async def _run(args: argparse.Namespace) -> None:
             "Spreek na de stijgende toon; een dalende toon betekent dat de microfoon dicht is. "
             "Ctrl+C om te stoppen."
         )
+        if args.no_admin_panel:
+            health.admin_panel("disabled")
+        else:
+            panel = AdminPanel(health, agent.health_snapshot, memory, analysis=analysis, loop=loop)
+            panel.start(args.admin_interface, args.admin_port)
         health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
-        await _run_monitored_session(agent, preflight.convergence)
+        await _run_monitored_session(agent, preflight.convergence, analysis_task)
     except asyncio.CancelledError:
         # SIGINT/SIGTERM before session startup are also operator shutdown.
         pass
@@ -360,6 +502,8 @@ async def _run(args: argparse.Namespace) -> None:
         health.fault("runtime_failure")
         logger.error("[Jaapje] Runtime gestopt (%s)", type(exc).__name__)
     finally:
+        if analysis is not None:
+            await cleanup.run("habit analysis", analysis.close(), timeout=7.0)
         if agent is not None:
             await cleanup.run("agent shutdown", agent.shutdown(), timeout=12.0)
         else:
@@ -372,8 +516,13 @@ async def _run(args: argparse.Namespace) -> None:
                     await cleanup.run("startup source cleanup", source.close())
             if hal is not None:
                 await cleanup.run("startup audio cleanup", blocking(hal.shutdown))
+        # Before memory: an in-flight panel page may still be reading storage.
+        if panel is not None:
+            await cleanup.run("admin panel", panel.close(), timeout=6.0)
         if health_task is not None:
             await cleanup.tasks((health_task,))
+        if memory is not None:
+            await cleanup.run("memory storage", memory.close())
         if writer is not None and not await writer.close():
             health.fault("transcript_failure")
             cleanup.errors.append(RuntimeError("transcript persistence or flush failed"))
@@ -381,7 +530,7 @@ async def _run(args: argparse.Namespace) -> None:
             health.increment("cleanup_failures", len(cleanup.errors))
         health.connection("stopped")
         snapshot = agent.health_snapshot(final=True) if agent else health.snapshot(final=True)
-        snapshot["transcript"] = writer.snapshot() if writer else {"enabled": False}
+        snapshot["transcript"] = writer.snapshot() if writer else disabled_snapshot()
         snapshot["console"] = console.snapshot()
         logger.info("[Health] %s", json.dumps(snapshot, sort_keys=True))
         if agent is not None:

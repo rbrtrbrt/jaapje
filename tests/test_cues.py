@@ -18,7 +18,7 @@ from jaapje import agent as agent_module
 from jaapje.agent import JaapjeAgent
 from jaapje.audio import AudioConfig, AudioHAL, PlaybackSpeechGate, mono_pcm16_to_stereo
 from jaapje.cues import CUE_HIGH_HZ, CUE_LOW_HZ, CuePlayer, closing_cue, opening_cue
-from jaapje.tools import create_registry
+from jaapje.tools import ToolRegistry
 
 OPENING = opening_cue(16000)
 CLOSING = closing_cue(16000)
@@ -172,7 +172,7 @@ def test_post_cue_tail_holds_echo_but_releases_immediate_speech_unclipped(monkey
     hal, backend = make_hal(monkeypatch)
     now = [0]
     hal._cues = CuePlayer(clock_ns=lambda: now[0])
-    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=PlaybackSpeechGate())
+    agent = JaapjeAgent(hal, ToolRegistry(), api_key="test", gate=PlaybackSpeechGate())
 
     class Session:
         def __init__(self):

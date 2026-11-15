@@ -11,9 +11,11 @@ task start -- --input-device XVF3800 --output-device XVF3800 \
 ```
 
 Omit `--transcript-dir`, or pass `--no-transcripts`, to disable persistence. These
-options are mutually exclusive. There is no implicit home-directory fallback or
-environment variable that silently enables storage. Choosing opt-in is deliberate:
-Jaapje's conversations can contain sensitive personal information.
+options, and #49's `--diagnostic-log-dir` (see
+[SSD diagnostic learning profile](#issue-49-ssd-diagnostic-learning-profile)), are
+mutually exclusive. There is no implicit home-directory fallback or environment
+variable that silently enables storage. Choosing opt-in is deliberate: Jaapje's
+conversations can contain sensitive personal information.
 
 The flags control the JSONL writer only. The existing interactive terminal still
 shows user transcription, generated assistant text, and tool results. A supervisor
@@ -26,8 +28,9 @@ The writer creates nested directories as needed, secures the selected directory 
 `0700` and matching files to `0600`, and rejects symlink paths, foreign-owned
 storage, unsafe parents, and nonregular/multiply-linked matching segments. Use a
 dedicated directory: existing matching transcript files have their permissions
-secured and may be removed under retention policy. Files outside the matching
-`transcript-<32 hex digits>-<8 digits>.jsonl` namespace are left alone. There is no
+secured and may be removed under retention policy. Files outside the profile's
+matching `transcript-<32 hex digits>-<8 digits>.jsonl` namespace (`diagnostic-…` for
+the #49 profile) are left alone. There is no
 application encryption; protect the SSD, account, backups, and any terminal logs.
 
 Default storage limits (`TranscriptConfig` for embedded callers):
@@ -72,20 +75,331 @@ configuration checks alone does not establish working audio delivery.
 ## Transcript interpretation
 
 Each record carries `schema_version`, `run_id`, `session_id`, `turn_id`, monotonic
-`sequence` within the run, and UTC `timestamp_utc`. Lifecycle records have no actor;
-text records use `actor: user | agent` and `event: text_delta`. Concatenate deltas
-in sequence within their identities, rather than sorting by wall-clock timestamp.
-Input text is tagged `input_transcription`; assistant text is tagged
-`generated_not_heard`. The latter never proves which words reached the speaker.
+`sequence` within the run, UTC `timestamp_utc`, `event`, and `actor`. Schema 2
+(#49) adds `kind`: `content` records (`text_delta`, `tool_call`, `tool_result`)
+always carry `actor: user | agent`; `lifecycle` records (`session_start`,
+`session_end`, `turn_end`) carry `actor: null`. Concatenate deltas in sequence
+within their identities, rather than sorting by wall-clock timestamp. Input text is
+tagged `input_transcription`; assistant text is tagged `generated_not_heard`. The
+latter never proves which words reached the speaker.
+
+`tool_call` records hold Gemini's `call_id`, `name`, and generated `arguments`;
+`tool_result` records hold `call_id`, `name`, the `result` returned to Gemini, and
+`outcome`: `ok`, `error`, `unknown_tool`, or `cancelled` (session teardown before the
+result was observed; a handler running in a worker may still have completed). Both
+are `actor: agent`, never the user's words, even when arguments paraphrase them.
+They keep the identity of the turn that issued them, repeated as
+`caused_by_turn_id`: that turn's `input_transcription` deltas are the correlated user
+input. Input transcription can arrive after the call, still within that turn. The
+link is correlation, not authorization; a turn with no user deltas had no
+transcribed input.
 
 `turn_end` records distinguish `completed`, `interrupted`, and `unfinished`.
 A disconnect ends an open turn as unfinished before ending the session; reconnect
 opens a new session identity without claiming conversation resumption. Interruption
 is terminal and cannot subsequently become completion. A completion carried in an
 interrupted provider message is ignored; new input can open a new turn. Late output
-following an interruption is ignored until new input. Sequence gaps and rejected/
+following an interruption is ignored until new input or a tool call (which opens a
+new turn). Sequence gaps and rejected/
 dropped counters mean persistence was incomplete, not that omitted text never
-existed. These files are not fed back into the model.
+existed. These files are never fed back into the Live model; only the diagnostic
+profile is input to nightly habit analysis.
+
+Schema 1 (#34) records stay readable during retention. They lack `kind` and tool
+events; their `turn_end` carried `actor: agent` and `text_source`.
+`transcript.read_transcripts(directory, profile=, since=, until=)` is the offline
+reader for both versions. It reads only regular files in one profile's segment
+namespace (default `diagnostic`, the only learning input) and never writes. It
+returns `TranscriptEvent`s normalized to schema 2 semantics (the original
+`schema_version` is kept; v1 `turn_end` becomes `actor: None`). The time window
+applies per turn. A turn whose first event lies in `[since, until)` is returned whole,
+including its later events. Otherwise it is omitted, so consecutive windows never
+split or duplicate a turn. A turn is also omitted when the record just before its
+first event is missing, because its opening words cannot be shown to be complete.
+Session records are filtered by their own timestamps. Segments last modified more
+than a day before `since` are not opened. Events come per run in sequence order,
+runs ordered by their first returned event. Torn, malformed, or unknown-version
+lines, including content records with an invalid actor, are counted in
+`skipped_lines`, not raised.
+
+## Issue #49: SSD diagnostic learning profile
+
+The deployment that enables learning selects an explicit second profile of the
+same writer and ledger. This is not a change to the opt-in default:
+
+```bash
+task start -- --input-device XVF3800 --output-device XVF3800 \
+  --diagnostic-log-dir /mnt/ssd/jaapje/logs --diagnostic-mount /mnt/ssd
+```
+
+| Control | `--transcript-dir` (#34) | `--diagnostic-log-dir` (#49) |
+| --- | --- | --- |
+| Retention age | 30 days | 365 days |
+| Total matching segment size | 100 MiB | 5 GB (5,000,000,000 bytes) |
+| Segment size / queue / record | 10 MiB / 256 / 64 KiB | same |
+| Mount validation | none | required |
+| Learning input | no | yes |
+
+Both profiles write the same schema-2 records, including tool events. The two
+diagnostic flags must be given together, and the log directory must lie inside the
+mount point; otherwise startup fails with exit status 2 before any hardware access.
+Consumers decide eligibility with `TranscriptConfig.learning`, which is true only
+for the diagnostic profile.
+Retention is per writer directory and profile: the diagnostic profile writes and
+prunes only `diagnostic-…jsonl` segments, the opt-in profile only
+`transcript-…jsonl`. Pointing one profile at the other's directory therefore
+neither prunes nor mixes in the other's records. Use separate directories anyway;
+each profile's size cap counts only its own segments. Retention is independent of any content-cache budget:
+cache pruning never touches the log, and the log never evicts cache content.
+
+Python cannot infer "SSD" from a path, so the deployment names the mount point.
+Before creating anything, the writer walks the configured path by directory
+descriptor. It requires that the mount point and its ancestors already exist,
+that the mount point is on a different device than its parent (a real
+mount), and that every directory below it is on the mount's device. Only below the
+mount point are missing directories created. If the SSD is not mounted, the empty
+mount-point directory on the SD card is detected and **nothing is written anywhere**:
+there is no SD-card fallback. Health shows transcript `state: failed` with
+`failure_reason: mount_unavailable` (or `mount_mismatch` for a directory on another
+device), and the combined snapshot is degraded. Voice interaction continues; final
+flush reports a persistence failure and the process exits nonzero, as for other
+writer failures. A bind mount of the same filesystem is not recognized as a mount.
+The mount is checked once, when the writer starts: an SSD that mounts after Jaapje
+started leaves learning off (`mount_unavailable`) until a restart. Order the service
+after the mount, e.g. systemd `RequiresMountsFor=/mnt/ssd`.
+If the SSD disappears while running, writes stay on the pinned directory descriptor
+and are never redirected to the SD card; I/O errors fail the writer
+(`storage_failed`).
+
+Transcript health now includes `profile` (`opt_in` | `diagnostic`) and `learning`.
+`learning` is true only for a working diagnostic profile. With `--no-transcripts`
+(or no persistence flag) health reports `{"enabled": false, "learning": false}`.
+There is no permitted input log, so habit extraction is disabled, while existing
+memory stays readable. Queue rejections, oversized/invalid records, and dropped
+writes remain visible counters; health and error text never contain paths, record
+contents, tool arguments/results, or exception messages.
+
+Privacy stance (ADR-0002): the diagnostic log deliberately is not privacy-minimized.
+It records full ASR text, generated responses, and tool arguments/results. The
+administrator (the user's son) is its sole reader. What nightly analysis may
+*derive* is governed separately by the editable mission prompt. Its transcript text
+goes to Gemini, which already processes the speech live. The log lives on the SSD for
+SD-card write endurance, not space. Protect the SSD, account, and backups; there is
+no application encryption.
+
+## Issue #52: habit extraction inspection
+
+`task test-habit-analysis` is an explicit network harness, **not** part of `task check`.
+It warns that selected diagnostic log text **and habit memory** are sent to Gemini.
+It prints validated candidates, individual rejection reasons, and the complete
+dry-run `merge_habits` result. It never initializes memory, takes a writer lock,
+publishes a plan or writes a topic/backup/state file.
+
+```bash
+task test-habit-analysis -- \
+  --log-dir tests/fixtures/habit_analysis/logs \
+  --memory-root tests/fixtures/habit_analysis/memory \
+  --since 2026-10-01 --until 2026-10-20 \
+  --mission /path/to/habit-mission.txt
+```
+
+Supply `GEMINI_API_KEY` via the environment or `.env`. The mission defaults to
+`habit-mission.txt` beside `personality.txt`; missing, unreadable and empty files
+fail before network activity, with no hardcoded mission fallback. `--since` /
+`--until` select whole turns by their opening time (inclusive/exclusive local dates,
+Europe/Amsterdam); `--until` also freezes the merge cutoff. `--current-date` is the
+run date only, never evidence. The configured non-Live `--model` defaults to
+`gemini-3.8-flash`; `--timeout` bounds each call (120 s, no retries, no tools).
+`--max-prompt-chars` defaults to 400,000 including immutable instructions, schema,
+mission, all six topic texts and protected line IDs/revisions. Whole turns are
+packed into chunks; an oversized single turn fails explicitly instead of dropping
+evidence. Configure this character budget below the selected model's input limit.
+All chunk calls/schema parsing must succeed before any candidate set escapes.
+Matching keys pool evidence across chunks only when wording, topic, operation,
+target and assessments agree. Compatible NONE reinforcement and UPDATE refinement
+on the same target remain separate observations: only the NONE evidence can
+increase corroboration. Competing UPDATE wordings or incompatible targets reject
+the key. Assessment disagreements reject the key **before** individual semantic
+filtering, so a rejected protected conflict cannot disappear behind a later
+`unrelated` assessment.
+
+The reusable core is `jaapje.habit_extraction`, outside the storage-only memory
+package. The scheduler calls `read_mission(path)` on **every** run, then
+`reconstruct_log(read_transcripts(directory, since=..., until=...))`, and
+`await extract_habits(client, snapshot, log, mission, current_date, config)`.
+`ExtractionFailed(reason)` is a sanitized whole-run failure; `Extraction` contains
+`observations`, candidate `rejections`, `chunks` and `rejection_counts()`.
+Use those observations with `merge_habits(snapshot, observations, cutoff_date)`,
+always the **same snapshot** shown to Gemini. The caller owns/cleans up both
+`client.aio.aclose()` and `client.close()`; both closes must be attempted even if
+the asynchronous close raises. No retries occur inside extraction.
+`EvidenceLog.completed_user_turns` / `source_dates` support scheduler thresholds;
+the harness intentionally does not enforce nightly volume thresholds.
+`allocate_habit_ids(snapshot, count)` returns fresh `h<N>` identities above both
+the snapshot's known IDs and `snapshot.state.id_high_water`. Publication records
+the independent monotonic mark as `- id_high_water: N` in operational `habits.md`,
+even when deleting a line removes its ID from the current identity mapping.
+Existing state without this field derives its initial mark from known IDs.
+
+ASR deltas are joined by ledger run/session/turn identity in sequence order.
+Citations identify the first user delta (`<run_id>.<sequence>`) and dates derive
+from its source-local timestamp, not the model. Interrupted, unfinished and
+sequence-damaged turns are context only. Assistant text is `generated_not_heard`;
+generated arguments and tool results are never user evidence or proof of playback.
+Each turn in the prompt carries `observation_date`, `local_time` (Europe/Amsterdam
+`HH:MM` of its first user input, so daily rhythms can be inferred) and
+`follows_heard_reply`; the model still supplies no timestamps. A user answer (e.g.
+`ja`/`nee`) to a suggestion in the previous turn of the same session is evidence when
+cited in both `evidence_event_ids` and `prompted_evidence_event_ids`; Python rejects
+the candidate (`unheard_prompt`) unless that turn has `follows_heard_reply`: the
+previous turn completed (not interrupted) with assistant output and no sequence hole
+lies between the two. The
+schema also requires `sensitive`, `inferred` and `derived_from_line_ids` (habit ids
+or `<topic>@<revision>:<line>` of any nonblank line; unknown → `unknown_line`); a
+sensitive, inferred or `???`-derived candidate (or a challenger of a `???` line)
+becomes a `???` proposal. The flags are
+the model's best-effort judgement; only `???` inheritance is
+enforced. Merge: an ADD starts `~~~` (hidden) and goes live at three distinct dates
+of which at least one has unprompted evidence (dates resting only on prompted
+answers are kept in `prompted=`; re-citing a recorded event never changes that);
+challengers need the same; a `~~~` line without evidence for 60 days before the
+cutoff is deleted, its key floored and its pending challengers become `~~~` lines.
+Tool result **bodies are explicitly omitted** (outcome/name remain); articles
+returned by tools are not user utterances. The #49 reader's aggregate
+`skipped_lines` flags malformed/unknown-version/torn input; sequence holes exclude
+affected turns. `TranscriptLog.sequence_gaps` retains window-relevant breaks
+detected before filtering, and `damaged_turns` counts turns excluded for missing
+opening predecessors. Reconstruction carries these diagnostics into `EvidenceLog`
+alongside retained damaged turns; excluded evidence does not erase loss reports.
+The reader does not distinguish malformed categories. No lost text is guessed.
+It materializes a window before the core streams turns into bounded prompts;
+this reuses #49's safe segment/window semantics.
+
+`tests/fixtures/habit_analysis/` is entirely synthetic Dutch data:
+schema-2 `logs/diagnostic-…jsonl` spans October 11, 14 and 18 with 21 completed
+user turns plus interrupted turns. `memory/habits/` supplies Trouw at breakfast,
+an authoritative no-radio-after-20:00 line, rejected button use, and rejected
+calling Wim after lunch with a known key. The log includes Trouw→NRC transitions,
+Mulisch after dinner, back-15-second requests, assistant-only jazz suggestions,
+generated Volkskrant arguments, interrupted Telegraaf input, a button-use
+paraphrase, a changed-key duplicate of calling Wim, and a possible cross-topic
+contradiction of the authoritative radio line. `response.json` is a recorded-shape
+fake response for hermetic tests, including forbidden evidence and invented
+counts/dates which must never enter memory. No real personal data or key is present.
+Inspect real output for omitted useful habits and incorrectly `unrelated`
+paraphrases/contradictions. Semantic recognition remains best-effort; new keys do
+not make it reliable. Deterministic marked-byte/identity/exact-text protection is
+separate from that limitation.
+
+Live synthetic inspection (2026-10-20, `gemini-3.8-flash`, draft #32 mission):
+21 completed user turns / three dates / one chunk produced **3 validated,
+0 rejected, 0 merge-rejected** candidates: back-15-second requests, Mulisch
+after dinner, and UPDATE of breakfast Trouw to Trouw→NRC. The dry run would
+change `bediening`, `boeken`, `kranten`; `published: false`. The UPDATE preserved
+the old count/date (1x, 2026-10-01), as specified; the ADDs pooled three dates.
+The rejected button paraphrase, changed-key phone duplicate and cross-topic
+evening-radio contradiction did **not** appear in the output, nor did jazz,
+generated Volkskrant arguments or interrupted Telegraaf. This absence is
+encouraging, not proof the model recognized every semantic conflict rather than
+merely omitting it. There was no obvious missing unprotected sample habit.
+Mission tuning should inspect whether preserving the transition's condition
+“after Trouw is finished” is better than the shorter returned “daarna NRC”.
+
+Review-fix verification (2026-10-20): lint and strict typecheck passed; the focused
+extraction/harness/transcript/merge/habit suite passed **224 tests**. A throwaway
+real-filesystem extraction→merge→publication→deletion→floor-publication→restart
+run allocated `h1`, then `h2`, persisted `id_high_water: 2`, and offered `h3` next.
+Its damaged input reported one sequence gap and one excluded turn while retaining
+20 complete user turns. A separate real-Gemini harness run with the current #32
+mission and copied synthetic fixtures failed with `extraction_error:ServerError`.
+This was a provider failure, not a successful semantic evaluation; no retry was
+made, and every temporary input/memory file remained byte-identical.
+
+
+## Issue #53: supervised nightly habit analysis
+
+Startup owns one `HabitAnalysis.serve()` task independently of Live reconnects.
+Only the diagnostic SSD profile enables learning; opt-out and the ordinary
+30-day transcript profile leave existing memory reads enabled. At 03:00
+Europe/Amsterdam the runner claims the current local date durably. A late
+restart runs one current-date catch-up, never one call per missed night.
+An attempt (including failure or healthy skip) consumes that date; there are no
+same-night automatic retries. A manual run before 03:00 also consumes that date.
+An admission the storage worker refuses before writing (an unsettled write, a
+full queue, or a deadline before the write started) is a non-durable `busy`
+outcome: the date is not consumed, analysis stays available and the timer
+re-admits at its next minute check.
+`--habit-analysis-model` / `JAAPJE_HABIT_ANALYSIS_MODEL` selects the non-Live
+model (default `gemini-3.8-flash`); `--habit-mission` /
+`JAAPJE_HABIT_MISSION` selects the mission, read afresh on every run.
+
+The exclusive source cutoff is the local midnight immediately preceding the
+run, frozen even if extraction crosses another midnight. Interpretation uses
+a rolling 28 local dates plus uncovered dates after failures: back to
+`covered_cutoff`, the cutoff of the last healthy run (success or skip), or
+before any healthy run to the first failed window. Admission records the
+window, so failures before the habits read still extend the next one. The
+window is bounded by diagnostic retention and the whole-domain reset
+floor. Per-topic/key reset floors remain enforced in validation/merge; all reset
+generations and all six topic revisions are revalidated at publication.
+Retention clipping, skipped lines, sequence gaps and excluded damaged turns
+remain administrator diagnostics, not evidence. Fewer than 10 distinct completed
+user turns or fewer than three source dates yields healthy
+`skipped_insufficient_evidence`; no accepted candidates and no expired tentative
+line yields healthy `skipped_no_eligible_candidates` (expiring a `~~~` line alone
+still publishes). These skips preserve the failure streak and
+last failure reason. Candidate rejection/markers are not run failures.
+
+The runner uses the same `HabitSnapshot` for extraction, validation, merge and
+publication. All chunks must validate before any publication. Durable
+`habit-analysis.md` in the configured operational state directory is separate
+from `habits.md` (identity/replay/reset state). It stores attempt/success/
+covered cutoffs, window start, observed reset generation, failure streak/category,
+publication results and rejection/loss counts. An admitted interrupted attempt
+counts once and is not retried on same-date restart. Corrupt scheduler state,
+a storage refusal or an uncertain state write disables further analysis rather
+than inventing success. Three completed failures (the running attempt does not
+count yet; an interrupted one does) set a persistent `habit_analysis.alert` and
+degrade runtime health; only actual success clears it. Nothing is spoken to the
+user.
+
+Administrator integration must marshal onto the application event loop.
+`request_run()` immediately returns `started`, `busy`, `already_attempted`,
+`disabled`, `stopped` or `unavailable`; the runner owns and supervises the
+resulting manual task. `snapshot()` immediately exposes running and durable
+sanitized status. `await trigger()` is the same serialized runner for direct
+administrator scripts/tests. `initialize()` precedes either entry point.
+Shutdown first calls `request_shutdown()` (closing publication admission),
+then awaits `close()`: analysis is cancelled and both text-client handles are
+independently closed with bounded cleanup. Already-started native writes may
+settle; unsettled publication is reported uncertain, never described as absent,
+and `MemoryWorker` prevents racing writers until it settles.
+
+The admin panel (#56) is that integration: its Dashboard button calls `request_run()` on
+the loop and renders `snapshot()`, and its mission editor writes the runner's configured
+mission path ([admin panel](admin-panel.md#mission-and-nightly-analysis-56)).
+
+**Acceptance limit:** automated fixtures and copied synthetic logs are not real
+user-log validation. No real personal log or memory is read or changed by this
+ticket's smoke. Real-log threshold usefulness, Dutch ASR/semantic quality,
+caregiver inspection and live spoken recall/write/reconnect remain human
+acceptance: select permitted real SSD logs, inspect the #32 mission's proposals
+and rejection categories, and confirm the next Live connection recalls only
+active permitted habits. Provider errors are failed runs, not semantic passes.
+Hardware/audio `task check` is reserved for the integration owner, serially.
+
+Administrator-triggered API smoke (2026-10-20) used a temporary copy of the
+21-completed-turn, three-date synthetic diagnostic fixture, copied fixture
+memory, the current reviewed #32 mission copied from the integration checkout,
+and the configured real Gemini key loaded only inside the throwaway process.
+`request_run()` returned `started`; the actual runner completed with **failed /
+`extraction_provider_error`**, streak 1, no published/failed/uncertain topics,
+and no success cutoff. No retry was made. The sanitized runner deliberately
+does not retain the raw provider message/class; this is evidence of the
+administrator/extraction/failure-persistence path, **not** a successful Gemini
+semantic or real-log acceptance. All writes were confined to temporary memory
+and operational state; real memory, real logs and hardware were untouched.
+
 
 ## Health and recovery
 
