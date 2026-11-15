@@ -20,8 +20,10 @@ without data, and which must therefore be changeable by editing text rather than
 code.
 
 Transcript text is sent to Gemini by the nightly analysis job. This adds no new
-data-egress surface, since Gemini Live already processes all of the user's speech in
-real time.
+data-egress surface for those activated conversations, since Gemini Live already
+processes their speech in real time. Global wake-word-only listening is local:
+[issue #59](https://github.com/rbrtrbrt/jaapje/issues/59) requires no open Live session
+or microphone upload between conversations; it is not passive transcript collection.
 
 Logs live on the SSD rather than the SD card. Space is not the reason — write
 endurance is. Steady per-utterance logging to the SD card would wear out the one

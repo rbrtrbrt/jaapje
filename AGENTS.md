@@ -94,6 +94,15 @@ Local-playback exception: `InterruptiblePCMBuffer.release_prebuffer()` releases 
 
 **Personality**: Dutch system prompt loaded from `personality.txt` at the repo root at startup (`__main__.py`); `PERSONALITY_PATH` overrides it. Each connection's instruction is that text plus the memory section from `MemoryWorker.instruction_provider()`, followed by `agent.py`'s `NRC_RUNTIME_INSTRUCTIONS` (appended by `JaapjeAgent` to whichever provider it is given). `JaapjeAgent` has a hardcoded Dutch default (`agent.py`'s `PERSONALITY_PROMPT`) when constructed directly, but normal startup requires a readable personality file.
 
+**Stored-CD music** — *specified in [issue #60](https://github.com/rbrtrbrt/jaapje/issues/60), not yet built.* For catalog/tag conventions, selection, queues, hi-fi output, recency or playback failures, read that specification. Global wake-word activation and conversation lifecycle are its separate prerequisite in [issue #59](https://github.com/rbrtrbrt/jaapje/issues/59), also not yet integrated.
+
+- **Album** — one cataloged release, potentially spanning several ordered **discs**. A **track** is one numbered recorded audio item, not necessarily a complete composition.
+- **Work** — a named composition with explicitly tagged movement membership/order; it may span several tracks or discs. Untagged tracks remain standalone rather than becoming inferred complete works.
+- **Recording** — a particular recorded performance of a work/track, distinguished by available performer, conductor, ensemble and edition metadata; not the composition itself.
+- **Music selection** — the resolved ordered scope requested now: an album, work recording, track or explicitly requested album remainder.
+- **Listening plan** — the current resolved selection, position and queued selections. Browse results and searches are not listening plans.
+- **Last-played timestamp** — local evidence that recorded music actually began emitting, used for least-recently-played selection; not a detailed listening-event log or learned preference.
+
 **Memory** (`src/jaapje/memory/`, spec #31, built in #42–#56 and #32; release checklist in [memory-release-acceptance.md](docs/memory-release-acceptance.md), layout in [ADR-0001](docs/adr/0001-markdown-memory-substrate.md)). Import only from the package (`jaapje.memory`); `_*.py` modules are private:
 
 - **Root** — `--memory-root` / `JAAPJE_MEMORY_ROOT`, default the repo's gitignored `memory/`. Startup (`MemoryWorker.initialize()`) creates `people/ books/ preferences/ notes/ habits/`, empty fixed-topic files (heading only) and the starter `person-attributes.md`; it never creates records or overwrites files, and reuses whichever pin variant (`_x.md`/`x.md`) exists — both present is a `conflict`, never merged. Tests must use `tmp_path` (`tests/conftest.py` points `JAAPJE_MEMORY_ROOT` at a temp dir).
