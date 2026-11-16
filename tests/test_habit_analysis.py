@@ -134,8 +134,7 @@ def test_scheduled_fixture_visible_in_next_connection_and_replay_deduplicated(tm
             assert "De ontdekking van de hemel van Harry Mulisch" in after
             assert "habit:id=" not in after
             assert client.calls == 1
-            await runner.trigger()
-            assert runner.request_run() == "already_attempted"
+            await runner.trigger()  # the schedule runs once per local date
             assert client.calls == 1
             assert runner.snapshot()["attempt_cutoff"] == "2026-10-20"
             assert client.async_closed and client.sync_closed
@@ -198,7 +197,10 @@ def test_manual_timer_and_direct_triggers_share_single_admission(tmp_path):
             assert runner.request_run() == "busy"
             client.release.set()
             await direct
-            assert client.calls == 1
+            # Serialized: the scheduled run waited for the manual one, then ran
+            # (a manual run never claims the scheduled date); the timer did not.
+            assert runner._manual.done()
+            assert client.calls == 2
             await runner.close()
             assert timer.done()
         finally:
@@ -351,6 +353,7 @@ def test_corrupt_state_refused_and_interrupted_attempt_not_retried(tmp_path):
             await worker.write_analysis_state(
                 AnalysisStatus(
                     attempt_date=date(2026, 10, 20),
+                    scheduled_date=date(2026, 10, 20),
                     attempt_cutoff=date(2026, 10, 20),
                     outcome="running",
                     failure_streak=3,
@@ -358,7 +361,7 @@ def test_corrupt_state_refused_and_interrupted_attempt_not_retried(tmp_path):
             )
             await runner.initialize()
             assert runner.snapshot()["failure_reason"] == "analysis_interrupted"
-            assert runner.request_run() == "already_attempted"
+            await runner.trigger()  # the interrupted scheduled date is not retried
             assert client.calls == 0
             (tmp_path / "state" / "habit-analysis.md").write_text("corrupt PRIVATE")
             restarted = HabitAnalysis(worker, runner._persistence, lambda: client)
@@ -391,7 +394,7 @@ def test_partial_publication_counts_once_and_persists_topic_results(tmp_path, mo
             monkeypatch.setattr(worker, "publish_habits", publish)
             status = await runner.trigger()
             assert status.failure_streak == 1
-            assert status.outcome == "failed"
+            assert (status.outcome, status.failure_reason) == ("partial", "partial_publication")
             assert status.published == ("habits/boeken",)
             assert status.failed == ("habits/radio",)
             saved = await worker.read_analysis_state()
@@ -562,6 +565,7 @@ def test_operator_stop_keeps_voice_failure_primary_after_analysis_cancel():
             self.hal = SimpleNamespace(set_model_audio_observer=lambda _observer: None)
             self.health = RuntimeHealth()
             self.stopped = asyncio.Event()
+            self.closed = False
 
         def request_shutdown(self):
             self.stopped.set()
@@ -569,6 +573,10 @@ def test_operator_stop_keeps_voice_failure_primary_after_analysis_cancel():
         async def run_session(self):
             await self.stopped.wait()
             raise RuntimeError("voice close failed")
+
+        async def shutdown(self):
+            await asyncio.sleep(0)
+            self.closed = True
 
     class Convergence:
         emitted_seconds = 0.0
@@ -591,6 +599,8 @@ def test_operator_stop_keeps_voice_failure_primary_after_analysis_cancel():
         agent.request_shutdown()
         with pytest.raises(RuntimeError, match="voice close failed"):
             await session
+        assert analysis.cancelled()
+        assert agent.closed
 
     asyncio.run(run())
 
@@ -818,6 +828,234 @@ def test_slow_log_read_is_timeout_not_unavailable_log(tmp_path, monkeypatch):
             assert status.failure_reason == "timeout"
         finally:
             await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_manual_same_day_reruns_run_serialized_with_frozen_cutoff_and_no_recount(tmp_path):
+    async def run():
+        clock = Clock(datetime(2026, 10, 20, 10, tzinfo=LOCAL_ZONE))
+        worker, runner, client, _ = setup(tmp_path, clock=clock)
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            first = await runner.trigger()
+            assert first.outcome == "success"
+            published = (await worker.read_raw("habits/boeken.md")).text
+            assert "_(3x, laatst 2026-10-18)_" in published
+            for hour in (11, 23):
+                clock.now = datetime(2026, 10, 20, hour, tzinfo=LOCAL_ZONE)
+                assert runner.request_run() == "started"
+                assert runner.request_run() == "busy"
+                status = await runner._manual
+                assert status.attempt_cutoff == date(2026, 10, 20)
+                assert status.scheduled_date == date(2026, 10, 20)
+                assert status.attempt_at == clock.now
+                assert status.outcome in {"success", "skipped_no_eligible_candidates"}
+                assert status.failure_streak == 0
+                # Same frozen source window: replayed events never add a date.
+                assert (await worker.read_raw("habits/boeken.md")).text == published
+            assert client.calls == 3
+            # The schedule still ran once for this date; manual runs never block it.
+            await runner.trigger()
+            assert client.calls == 3
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_manual_run_before_three_leaves_the_scheduled_date_unclaimed(tmp_path):
+    async def run():
+        clock = Clock(datetime(2026, 10, 20, 1, tzinfo=LOCAL_ZONE))
+        worker, runner, client, _ = setup(tmp_path, clock=clock)
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            assert runner.request_run() == "started"
+            manual = await runner._manual
+            assert manual.attempt_date == date(2026, 10, 20)
+            assert manual.scheduled_date is None
+            clock.now = datetime(2026, 10, 20, 3, tzinfo=LOCAL_ZONE)
+            scheduled = await runner.trigger()
+            assert scheduled.scheduled_date == date(2026, 10, 20)
+            assert client.calls == 2
+            await runner.trigger()
+            assert client.calls == 2
+            restarted = HabitAnalysis(
+                worker, runner._persistence, lambda: client, mission=runner._mission, clock=clock
+            )
+            await restarted.initialize()
+            await restarted.trigger()
+            assert client.calls == 2
+            await restarted.close()
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_legacy_status_without_scheduled_date_treats_last_attempt_as_scheduled(tmp_path):
+    async def run():
+        worker, runner, client, _ = setup(tmp_path)
+        try:
+            await worker.initialize()
+            await worker.write_analysis_state(
+                AnalysisStatus(attempt_date=date(2026, 10, 20), outcome="failed")
+            )
+            path = tmp_path / "state" / "habit-analysis.md"
+            text = path.read_text()
+            path.write_text(text.replace('"scheduled_date": null, ', ""))
+            assert "scheduled_date" not in path.read_text()
+            await runner.initialize()
+            assert runner.snapshot()["scheduled_date"] == "2026-10-20"
+            await runner.trigger()
+            assert client.calls == 0
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("publication", "outcome", "reason"),
+    [
+        (
+            HabitPublication(
+                "partial",
+                published=("habits/boeken",),
+                failed=(("habits/radio", "unavailable"),),
+            ),
+            "partial",
+            "partial_publication",
+        ),
+        (
+            HabitPublication("uncertain", uncertain=("habits/boeken",)),
+            "uncertain",
+            "publication_uncertain",
+        ),
+        (HabitPublication("invalidated", reason="record_changed"), "failed", "record_changed"),
+    ],
+)
+def test_publication_outcome_classes_persist_and_count_as_failures(
+    tmp_path, monkeypatch, publication, outcome, reason
+):
+    async def run():
+        worker, runner, client, _ = setup(tmp_path)
+        try:
+            await worker.initialize()
+            await runner.initialize()
+
+            async def publish(_plan, *, abandoned):
+                return publication
+
+            monkeypatch.setattr(worker, "publish_habits", publish)
+            status = await runner.trigger()
+            assert (status.outcome, status.failure_reason) == (outcome, reason)
+            assert status.failure_streak == 1
+            assert status.success_at is None
+            restarted = HabitAnalysis(worker, runner._persistence, lambda: client)
+            await restarted.initialize()
+            assert restarted.snapshot()["outcome"] == outcome
+            await restarted.close()
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def stale_topics(tmp_path):
+    """Radio topic with an expired ~~~ line plus protected ~~~ lines, and the
+    habit state their publication recorded."""
+    old = "dates=2026-08-01; state=active -->"
+    lines = [
+        "# Radio",
+        f"- ~~~ Luistert 's avonds naar Radio 1. <!-- habit:id=h1; key=radio.evening; {old}",
+        f"- !!! ~~~ Luistert naar Radio 4. <!-- habit:id=h2; key=radio.classic; {old}",
+        f"- xxx ~~~ Luistert naar Radio 538. <!-- habit:id=h3; key=radio.pop; {old}",
+        "",
+    ]
+    (tmp_path / "memory" / "habits" / "radio.md").write_text("\n".join(lines))
+    (tmp_path / "state" / "habits.md").write_text(
+        "# Gewoonte-analyse\n\n- habit h1: radio.evening\n- habit h2: radio.classic\n"
+        "- habit h3: radio.pop\n- habit h4: radio.deleted\n- id_high_water: 4\n"
+    )
+    return lines
+
+
+def test_insufficient_evidence_still_publishes_due_expiry_and_vanished_habit_floors(tmp_path):
+    async def run():
+        health = RuntimeHealth()
+        worker, runner, client, clock = setup(tmp_path, health=health)
+        try:
+            await worker.initialize()
+            await worker.write_analysis_state(
+                AnalysisStatus(failure_streak=2, failure_reason="timeout", outcome="failed")
+            )
+            lines = stale_topics(tmp_path)
+            for log in runner._persistence.directory.glob("*.jsonl"):
+                log.write_text("")
+            await runner.initialize()
+            status = await runner.trigger()
+            assert status.outcome == "skipped_insufficient_evidence"
+            assert client.calls == 0
+            assert (status.failure_streak, status.failure_reason) == (2, "timeout")
+            assert status.published == ("habits/radio", "state/habits.md")
+            radio = (await worker.read_raw("habits/radio.md")).text
+            assert "Radio 1." not in radio
+            assert radio == "\n".join(lines[:1] + lines[2:])  # protected bytes kept
+            state = (tmp_path / "state" / "habits.md").read_text()
+            assert "- floor radio.evening: 2026-10-19" in state
+            assert "- floor radio.deleted: 2026-10-19" in state
+            assert "radio.classic: 2026-" not in state and "radio.pop: 2026-" not in state
+            # The durable floor does not creep forward on later skips.
+            clock.now += timedelta(days=1)
+            again = await runner.trigger()
+            assert again.outcome == "skipped_insufficient_evidence"
+            assert again.published == ()
+            assert (tmp_path / "state" / "habits.md").read_text() == state
+        finally:
+            await runner.close()
+            await worker.close()
+
+    asyncio.run(run())
+
+
+def test_missing_status_after_publication_fails_closed_until_explicit_repair(tmp_path):
+    async def run():
+        worker, runner, client, clock = setup(tmp_path)
+        try:
+            await worker.initialize()
+            await runner.initialize()
+            assert (await runner.trigger()).outcome == "success"
+            published = (await worker.read_raw("habits/boeken.md")).text
+            await runner.close()
+            (tmp_path / "state" / "habit-analysis.md").unlink()
+            restarted = HabitAnalysis(
+                worker, runner._persistence, lambda: client, mission=runner._mission, clock=clock
+            )
+            await restarted.initialize()
+            assert restarted.snapshot()["state"] == "unavailable"
+            assert restarted.request_run() == "unavailable"
+            await restarted.trigger()
+            assert client.calls == 1
+            assert not (tmp_path / "state" / "habit-analysis.md").exists()
+            assert await restarted.repair_state() == "ok"
+            assert restarted.snapshot()["state"] == "idle"
+            assert restarted.snapshot()["failure_reason"] == "analysis_state_repaired"
+            assert restarted.snapshot()["success_at"] is None
+            assert restarted.request_run() == "started"
+            status = await restarted._manual
+            # Replay floors survived in the habit state: nothing counts twice.
+            assert status.failure_streak == 0
+            assert (await worker.read_raw("habits/boeken.md")).text == published
+            await restarted.close()
+        finally:
             await worker.close()
 
     asyncio.run(run())

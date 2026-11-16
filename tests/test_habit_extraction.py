@@ -381,6 +381,36 @@ def test_a_dropped_turn_between_suggestion_and_answer_is_not_heard():
     assert log.turns[2].follows_heard_reply
 
 
+@pytest.mark.parametrize("render", ["missing", "unknown", "interrupted"])
+def test_a_suggestion_without_uncut_rendering_cannot_be_answered(snapshot, render):
+    raw = read_transcripts(FIXTURE / "logs")
+    (dropped,) = (
+        e.sequence for e in raw.events if e.event == "render_end" and e.turn_id == "d11t0"
+    )
+    if render == "missing":  # a schema-2 ledger: no render terminal, contiguous sequence
+        events = tuple(
+            replace(e, sequence=e.sequence - (e.sequence > dropped))
+            for e in raw.events
+            if e.sequence != dropped
+        )
+    else:
+        events = tuple(
+            replace(e, render=render) if e.sequence == dropped else e for e in raw.events
+        )
+    log = reconstruct_log(TranscriptLog(events, 0))
+    answer = log.turns[1].entries[0].event_id
+    result = validate(
+        [candidate(log, evidence_event_ids=(answer,), prompted_evidence_event_ids=(answer,))],
+        snapshot,
+        log,
+    )
+
+    assert log.sequence_gaps == 0 and log.turns[0].status == "completed"
+    assert not log.turns[0].heard_reply and not log.turns[1].follows_heard_reply
+    assert log.turns[2].follows_heard_reply  # later uncut renders still count
+    assert result.rejection_counts() == {"unheard_prompt": 1}
+
+
 def test_sensitive_inferred_and_derived_candidates_become_proposals(tmp_path, log):
     store = MemoryStore(tmp_path / "memory")
     assert store.initialize(datetime(2026, 10, 20, tzinfo=UTC)).status == "ok"
@@ -391,6 +421,9 @@ def test_sensitive_inferred_and_derived_candidates_become_proposals(tmp_path, lo
         "- Drinkt om tien uur koffie.\n"
     )
     (tmp_path / "memory" / "habits" / "_dagritme.md").write_text(text)
+    # The published line's identity is recorded, as after the run that wrote it.
+    (tmp_path / "memory" / ".state").mkdir(mode=0o700, exist_ok=True)
+    (tmp_path / "memory" / ".state" / "habits.md").write_text("- habit h5: health.pills\n")
     snapshot = store.read_habits()
     assert isinstance(snapshot, HabitSnapshot)
     revision = topic_revision(text)
@@ -456,6 +489,8 @@ def test_harness_dry_run_never_changes_memory(monkeypatch, tmp_path, capsys):
                 str(FIXTURE / "memory"),
                 "--until",
                 "2026-10-20",
+                "--memory-state-dir",
+                str(FIXTURE / "memory" / ".state"),
             ]
         )
     assert error.value.code == 0

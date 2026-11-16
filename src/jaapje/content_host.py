@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
+from .announcements import AnnouncementKind
+
 logger = logging.getLogger(__name__)
 
 BACKGROUND_LIMIT = 8
@@ -141,6 +143,27 @@ class StartTicket:
         self.kind = kind
         self.activation_id = activation_id
         self.generation = generation
+        self._required: set[AnnouncementKind] = set()
+        self._rendered: set[AnnouncementKind] = set()
+
+    def require_announcement(self, kind: AnnouncementKind) -> None:
+        """Require a fixed bundled warning before this generation may start."""
+        if kind is not AnnouncementKind.MUSIC_INCOMPLETE:
+            raise ValueError("not a content-start warning")
+        with self._host._lock:  # pyright: ignore[reportPrivateUsage]
+            if self.valid:
+                self._required.add(kind)
+
+    @property
+    def announcements_complete(self) -> bool:
+        return self._required <= self._rendered
+
+    def pending_announcements(self) -> tuple[AnnouncementKind, ...]:
+        return tuple(sorted(self._required - self._rendered))
+
+    def announcement_rendered(self, kind: AnnouncementKind) -> None:
+        if kind in self._required:
+            self._rendered.add(kind)
 
     @property
     def valid(self) -> bool:
@@ -198,6 +221,10 @@ class ContentHost:
         """Explicit user selection of a source (never mere browsing) sets focus."""
         with self._lock:
             self._player(kind)
+            if self._focus != kind:
+                self._generation += 1
+                self._volume_resume_possible = False
+                self._volume_resume_requested = False
             self._focus = kind
 
     # Activation lifecycle ---------------------------------------------------
@@ -250,7 +277,7 @@ class ContentHost:
                 self._generation += 1
                 return StartOutcome.STALE if pending_start or volume_resume else None
             if deferred is not None:
-                if not pending_start:
+                if not pending_start or not deferred.ticket.announcements_complete:
                     return StartOutcome.STALE
                 return self._run_start(deferred.ticket.kind, deferred.start_fn)
             if volume_resume:
@@ -260,11 +287,44 @@ class ContentHost:
                 return self._run_start(ContentKind.MUSIC, music.resume)
             return None
 
+    def pending_announcements(
+        self, activation: Activation
+    ) -> tuple[tuple[StartTicket, AnnouncementKind], ...]:
+        """Only the current deferred generation may request fixed host audio."""
+        with self._lock:
+            deferred = self._deferred
+            if (
+                self._open != activation or deferred is None
+                or not self._ticket_current(deferred.ticket)
+            ):
+                return ()
+            return tuple(
+                (deferred.ticket, kind) for kind in deferred.ticket.pending_announcements()
+            )
+
+    def announcement_rendered(
+        self, ticket: StartTicket, kind: AnnouncementKind, *, success: bool
+    ) -> None:
+        """A physical output receipt, never a model assertion, fences the start."""
+        with self._lock:
+            deferred = self._deferred
+            if (
+                deferred is None or deferred.ticket is not ticket
+                or not self._ticket_current(ticket)
+            ):
+                return
+            if success:
+                ticket.announcement_rendered(kind)
+            else:
+                self._generation += 1
+
     # Start authorization ------------------------------------------------------
 
     def request_start(self, kind: ContentKind, activation: Activation) -> StartTicket:
         """Authorize one start of `kind` for `activation`; supersedes earlier tickets."""
         with self._lock:
+            if self._open is None or self._open.id != activation.id:
+                return StartTicket(self, kind, activation.id, -1)
             self._player(kind)
             self._generation += 1
             self._volume_resume_possible = False
@@ -309,6 +369,8 @@ class ContentHost:
                 return ResumeOutcome(ResumeStatus.AMBIGUOUS, reason=f"Wil je verder met {names}?")
             player = self._players[kind]
             ticket = self.request_start(kind, activation)
+            if kind is ContentKind.MUSIC and player.snapshot().get("warning_required") is True:
+                ticket.require_announcement(AnnouncementKind.MUSIC_INCOMPLETE)
             self._deferred = _Deferred(ticket, player.resume)
             return ResumeOutcome(ResumeStatus.DEFERRED, kind)
 

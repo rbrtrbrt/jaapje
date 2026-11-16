@@ -1,6 +1,7 @@
 """Dutch music selection against a representative catalog (pure resolution API)."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from test_music_catalog import make_seeds, put
@@ -447,6 +448,20 @@ def test_album_artist_with_conductor_credits_on_the_same_album_selects_that_albu
     assert selection.label.startswith("Requiem")
 
 
+@pytest.mark.parametrize(
+    ("scope", "kind", "track_count"),
+    [(Scope.TRACK, SelectionKind.TRACK, 1), (Scope.WORK, SelectionKind.WORK, 4)],
+)
+def test_broad_album_artist_request_preserves_explicit_scope(
+    catalog: Catalog, scope: Scope, kind: SelectionKind, track_count: int
+) -> None:
+    selection = selected(ask(catalog, "Herbert von Karajan", scope=scope))
+
+    assert selection.kind is kind
+    assert len(selection.track_ids) == track_count
+    assert all(path.startswith("Karajan/") for path in paths(catalog, selection.track_ids))
+
+
 def test_performer_only_match_selects_the_matching_track_not_its_album(catalog: Catalog) -> None:
     selection = selected(ask(catalog, "Anne-Sophie Mutter"))
 
@@ -589,6 +604,34 @@ def test_choice_that_disappeared_from_a_newer_catalog_is_unavailable(catalog: Ca
     )
 
     assert isinstance(choose(catalog, NO_RECENCY, stale, 1), Unavailable)
+
+
+def test_choice_refuses_replaced_audio_under_the_same_recording_reference(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    seeds = make_seeds(tmp_path_factory.getbasetemp())
+    fields = {
+        "albumartist": "Example Orchestra",
+        "work": "Shared Symphony",
+        "title": "Opening movement",
+        "track": 1,
+        "movement": 1,
+        "movementtotal": 1,
+    }
+    for album in ("First", "Second"):
+        put(seeds, tmp_path, f"{album}/01.flac", variant="a", album=album, **fields)
+    original = scan_library(tmp_path)
+    choices = listed(ask(original, "Shared Symphony", scope=Scope.WORK))
+    spoken = selected(choose(original, NO_RECENCY, choices, 1))
+    assert paths(original, spoken.track_ids) == ["First/01.flac"]
+
+    put(seeds, tmp_path, "First/01.flac", variant="b", album="First", **fields)
+    rescanned = scan_library(tmp_path, version=2, previous=original)
+    refreshed = listed(ask(rescanned, "Shared Symphony", scope=Scope.WORK))
+    assert refreshed.window[0].ref == choices.window[0].ref
+    assert selected(choose(rescanned, NO_RECENCY, refreshed, 1)).track_ids != spoken.track_ids
+
+    assert isinstance(choose(rescanned, NO_RECENCY, choices, 1), Unavailable)
 
 
 def test_stale_album_context_is_unavailable(catalog: Catalog) -> None:

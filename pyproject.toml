@@ -47,7 +47,7 @@ quote-style = "double"
 
 [tool.pyright]
 typeCheckingMode = "strict"
-include = ["src/jaapje", "providers/nrc/module"]
+include = ["src/jaapje", "providers/nrc/module", "providers/passend_lezen/module"]
 exclude = ["**/__pycache__", ".venv", "example_code", "src/jaapje/test_*.py"]
 venvPath = "."
 venv = ".venv"

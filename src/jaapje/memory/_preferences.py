@@ -2,12 +2,19 @@
 
 Unknown keys are invalid (unlike person attributes). Shipped PRD defaults are
 fallbacks only and are never written as if the user had chosen them.
+Reading speeds are finite factors 0.5–2.0 and ``speech_volume`` (the one
+shared XVF3800 speech/reading level) a normalized 0–1 level; values outside
+are refused, never clamped. A stored value outside the catalog (e.g. a legacy
+speed of 2.5) is reported to consumers as ``needs_correction`` and replaced
+only by an explicit valid write. Music level is not a memory preference: the
+music player owns it.
 """
 
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Literal
 
 from ._index import topic_namespace
 from ._layout import DEFAULTS_TOPIC, PREFERENCE_TOPICS, FixedTopic
@@ -33,20 +40,42 @@ PERSONALITY_STYLES = {
 type Parsed = tuple[str, JsonScalar]
 """(canonical stored text, typed effective value)."""
 
-_SPEED = re.compile(r"\s*(\d{1,4}(?:[.,]\d{1,4})?)\s*(%|procent)?\s*", re.IGNORECASE)
+_NUMBER = re.compile(r"\s*(\d{1,4}(?:[.,]\d{1,4})?)\s*(%|procent)?\s*", re.IGNORECASE)
+MIN_SPEED = Decimal("0.5")
+MAX_SPEED = Decimal("2.0")
+SPEED_EXPECTED = "een snelheid van 0.5 tot en met 2.0, als factor (0.8) of percentage (80%)"
+VOLUME_EXPECTED = "een volume van 0 tot en met 1, als getal (0.8) of percentage (80%)"
+
+
+def _number(raw: str) -> tuple[Decimal, bool] | None:
+    """(value, given as percentage) for ``0.8``, ``0,8``, ``80%`` or ``80 procent``."""
+    match = _NUMBER.fullmatch(raw)
+    if match is None:
+        return None
+    return Decimal(match[1].replace(",", ".")), bool(match[2])
+
+
+def _parsed(value: Decimal) -> Parsed:
+    return format(value.normalize(), "f"), float(value)
 
 
 def _speed(raw: str) -> Parsed | None:
     """``80%``/``80 procent`` → 0.8; a bare number is already a factor."""
-    match = _SPEED.fullmatch(raw)
-    if match is None:
+    number = _number(raw)
+    if number is None:
         return None
-    factor = Decimal(match[1].replace(",", "."))
-    if match[2]:
-        factor /= 100
-    if factor <= 0:
+    factor = number[0] / 100 if number[1] else number[0]
+    return _parsed(factor) if MIN_SPEED <= factor <= MAX_SPEED else None
+
+
+def _level(raw: str) -> Parsed | None:
+    """``80%`` → 0.8; a bare number must already be the 0–1 level (a bare
+    ``80`` is refused rather than guessed to be a percentage)."""
+    number = _number(raw)
+    if number is None:
         return None
-    return format(factor.normalize(), "f"), float(factor)
+    level = number[0] / 100 if number[1] else number[0]
+    return _parsed(level) if 0 <= level <= 1 else None
 
 
 def _choice(*choices: str) -> Callable[[str], Parsed | None]:
@@ -66,8 +95,10 @@ class PreferenceSpec:
     parse: Callable[[str], Parsed | None]
     expected: str
     """Dutch description of valid values, used in invalid-input results."""
+    fallback: JsonScalar
+    """The shipped default a consumer uses without an explicit value; None
+    when the consumer keeps its own configured baseline (``speech_volume``)."""
     choices: tuple[str, ...] = ()
-    speed: bool = False
 
 
 _TOPICS = {topic.name: topic for topic in PREFERENCE_TOPICS}
@@ -79,6 +110,7 @@ CATALOG = {
             _TOPICS["defaults"],
             _choice("kort", "gezellig"),
             "kort of gezellig",
+            FALLBACK_PERSONALITY,
             ("kort", "gezellig"),
         ),
         PreferenceSpec(
@@ -86,22 +118,12 @@ CATALOG = {
             _TOPICS["defaults"],
             _choice("Trouw", "NRC"),
             "Trouw of NRC",
+            FALLBACK_NEWSPAPER,
             ("Trouw", "NRC"),
         ),
-        PreferenceSpec(
-            "newspaper_speed",
-            _TOPICS["kranten"],
-            _speed,
-            "een positieve snelheid als percentage (80%) of factor (0.8)",
-            speed=True,
-        ),
-        PreferenceSpec(
-            "book_speed",
-            _TOPICS["boeken"],
-            _speed,
-            "een positieve snelheid als percentage (80%) of factor (0.8)",
-            speed=True,
-        ),
+        PreferenceSpec("newspaper_speed", _TOPICS["kranten"], _speed, SPEED_EXPECTED, 1.0),
+        PreferenceSpec("book_speed", _TOPICS["boeken"], _speed, SPEED_EXPECTED, 1.0),
+        PreferenceSpec("speech_volume", _TOPICS["bediening"], _level, VOLUME_EXPECTED, None),
     )
 }
 PREFERENCE_KEYS = tuple(CATALOG)
@@ -179,13 +201,28 @@ class PreferenceSnapshot:
         """Topics present as both pinned and unpinned files: never merged."""
         return [topic for topic in PREFERENCE_TOPICS if len(self.of(topic)) > 1]
 
+    def duplicated_keys(self) -> list[str]:
+        """Keys stored more than once (in any topic, pinned or not)."""
+        return [spec.key for spec in CATALOG.values() if len(self.active(spec.key)) > 1]
+
+    def unsupported(self) -> list[tuple[str, str, str, str]]:
+        """(key, stored value, record, expected) for each key stored once
+        with a value outside the catalog: it needs correction, not clamping."""
+        return [
+            (spec.key, field.value, file.record, spec.expected)
+            for spec in CATALOG.values()
+            if len(active := self.active(spec.key)) == 1
+            for file, field in active
+            if _canonical(spec, field.value) is None
+        ]
+
     def conflicted_keys(self) -> list[str]:
         """Keys stored more than once or with a value outside the catalog."""
+        unsupported = {key for key, *_ in self.unsupported()}
         return [
             spec.key
             for spec in CATALOG.values()
-            if len(active := self.active(spec.key)) > 1
-            or any(_canonical(spec, field.value) is None for _, field in active)
+            if spec.key in unsupported or len(self.active(spec.key)) > 1
         ]
 
     def effective(self, spec: PreferenceSpec) -> str | None:
@@ -300,10 +337,10 @@ def _write(root_fd: int, dir_fd: int, request: ValidPreference) -> MemoryResult:
             "de beheerder moet dit herstellen. Er is niets veranderd.",
         )
     active = preferences.active(spec.key)
-    if spec.key in preferences.conflicted_keys():
+    if spec.key in preferences.duplicated_keys():
         return MemoryResult(
             status="conflict",
-            message=f"De voorkeur {spec.key} staat dubbel of onleesbaar in het geheugen "
+            message=f"De voorkeur {spec.key} staat dubbel in het geheugen "
             f"({records([file for file, _ in active])}); de beheerder moet dit "
             "herstellen. Er is niets veranderd.",
         )
@@ -365,8 +402,6 @@ def _ok(request: ValidPreference, record: str, data: bytes, *, changed: bool) ->
             f" Gebruik vanaf je volgende antwoord deze stijl. {PERSONALITY_STYLES[value]} "
             "Onderbreek je huidige antwoord er niet voor."
         )
-    if spec.speed:
-        message += " Afspelen op een andere snelheid kan Jaapje nog niet; beloof dat dus niet."
     return MemoryResult(
         status="ok",
         message=message,
@@ -374,3 +409,66 @@ def _ok(request: ValidPreference, record: str, data: bytes, *, changed: bool) ->
         revision=revision(data),
         data={"key": spec.key, "value": request.typed},
     )
+
+
+type EffectiveStatus = Literal[
+    "explicit", "fallback", "needs_correction", "conflict", "unavailable"
+]
+
+
+@dataclass(frozen=True, kw_only=True)
+class EffectivePreference:
+    """What a consumer (player, host, provider) should use for one key.
+
+    ``explicit``: the user's stored ``value``. ``fallback``: nothing stored;
+    ``value`` is the shipped default (None: keep the consumer's configured
+    baseline). ``needs_correction``: ``stored`` is outside the catalog; do not
+    clamp or apply it, explain ``message`` and ask for a valid value before
+    playback. ``conflict``: stored more than once or in an unreadable or split
+    topic. ``unavailable``: storage could not be read. ``value`` is None for
+    the last three.
+    """
+
+    key: str
+    status: EffectiveStatus
+    value: JsonScalar = None
+    record: str | None = None
+    stored: str | None = None
+    message: str = ""
+
+
+def effective_preference(
+    root_fd: int | None, key: str, *, unavailable: bool = False
+) -> EffectivePreference:
+    """Resolve ``key`` from every preference topic, pinned or not; raises
+    ``KeyError`` for a key outside the catalog."""
+    spec = CATALOG[key]
+    if unavailable:
+        return EffectivePreference(
+            key=key, status="unavailable", message="De voorkeuren konden niet gelezen worden."
+        )
+    snapshot = preference_snapshot(root_fd)
+    active = snapshot.active(key)
+    if key in snapshot.duplicated_keys() or any(
+        file.text is None or len(snapshot.of(file.topic)) > 1 for file in snapshot.files
+    ):
+        return EffectivePreference(
+            key=key,
+            status="conflict",
+            message=f"De voorkeur {key} is tegenstrijdig of onleesbaar opgeslagen; de "
+            "beheerder moet dit herstellen.",
+        )
+    if not active:
+        return EffectivePreference(key=key, status="fallback", value=spec.fallback)
+    file, field = active[0]
+    parsed = spec.parse(field.value)
+    if parsed is None:
+        return EffectivePreference(
+            key=key,
+            status="needs_correction",
+            record=file.record,
+            stored=field.value,
+            message=f"De opgeslagen {key} is {field.value}; dat wordt niet ondersteund "
+            f"(verwacht {spec.expected}). Leg dat uit en vraag om een geldige waarde.",
+        )
+    return EffectivePreference(key=key, status="explicit", value=parsed[1], record=file.record)

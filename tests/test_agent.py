@@ -3,13 +3,14 @@ import json
 import struct
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from google.genai import errors, types
+from google.genai import types
 
 from jaapje import agent as agent_module
 from jaapje import audio as audio_module
@@ -45,7 +46,7 @@ class SimulatedStream:
 
     def render(self) -> None:
         if self.active and not self.closed:
-            pcm, _ = self.callback(None, self.frames, {}, 0)
+            pcm, _ = self.callback(bytes(self.frames * 4), self.frames, {}, 0)
             self.rendered.extend(pcm)
 
     def stop_stream(self) -> None:
@@ -86,6 +87,49 @@ class SimulatedPortAudio:
         for stream in self.streams:
             stream.render()
 
+class TriggerDetector:
+    def __init__(self) -> None:
+        self.on_processed: Callable[[], None] | None = None
+
+    def process(self, pcm: bytes) -> int:
+        if self.on_processed is not None:
+            self.on_processed()
+        return 0 if pcm == b"\x10\x27" * 640 else -1
+
+    def reset(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+async def trigger_wake(agent: JaapjeAgent, pa: SimulatedPortAudio) -> None:
+    """Authorize the real local runtime without a physical microphone."""
+    async with asyncio.timeout(2):
+        while not pa.streams:
+            await asyncio.sleep(.001)
+    while agent.hal._cues.tail_active():
+        await asyncio.sleep(.001)
+    stream = pa.streams[-1]
+    detector = agent.detector
+    assert isinstance(detector, TriggerDetector)
+    processed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    detector.on_processed = lambda: loop.call_soon_threadsafe(processed.set)
+    try:
+        for pcm in [bytes(1280)] * 10 + [b"\x10\x27" * 640]:
+            processed.clear()
+            hardware = b"".join(b"\x00\x00" + pcm[n:n+2] for n in range(0, len(pcm), 2))
+            stream.callback(hardware, 640, {}, 0)
+            await asyncio.wait_for(processed.wait(), 1)
+        detector.on_processed = None
+        for _ in range(10):
+            stream.callback(bytes(2560), 640, {}, 0)
+            await asyncio.sleep(.002)
+    finally:
+        detector.on_processed = None
+
+
 
 def make_agent(monkeypatch: pytest.MonkeyPatch, pa: SimulatedPortAudio) -> JaapjeAgent:
     monkeypatch.setattr(audio_module.pyaudio, "PyAudio", lambda: pa)
@@ -97,7 +141,7 @@ def make_agent(monkeypatch: pytest.MonkeyPatch, pa: SimulatedPortAudio) -> Jaapj
     hal = AudioHAL(AudioConfig(frames_per_buffer=4))
     hal.set_input_device(1)
     hal.set_output_device(1)
-    return JaapjeAgent(hal=hal, registry=ToolRegistry(), api_key="test")
+    return JaapjeAgent(hal=hal, registry=ToolRegistry(), api_key="test", detector=TriggerDetector())
 
 
 async def render_cues(pa: SimulatedPortAudio, hal: AudioHAL) -> None:
@@ -111,6 +155,7 @@ async def render_cues(pa: SimulatedPortAudio, hal: AudioHAL) -> None:
             if not hal._cues.pending:
                 break
             pa.streams[-1].render()
+            await asyncio.sleep(0)
         await asyncio.sleep(0.001)
 
 
@@ -138,8 +183,10 @@ class TestAgentShutdown:
             await agent.shutdown()
 
             expected = struct.pack("<16h", *(sample for s in samples[:-1] for sample in (s, s)))
-            assert stream.rendered_at_close == expected
-            assert bytes(stream.rendered) == expected
+            assert stream.rendered_at_close is not None
+            assert stream.rendered_at_close[:len(expected)] == expected
+            assert bytes(stream.rendered[:len(expected)]) == expected
+            assert not any(stream.rendered[len(expected):])  # allowed physical-drain padding
             assert not agent.hal.is_playing()
             assert agent.is_shutdown
             assert stream.closed
@@ -181,176 +228,6 @@ class TestAgentShutdown:
 
         asyncio.run(run())
 
-
-class TestSessionTeardown:
-    def test_session_context_exits_when_capture_stop_raises(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        pa = SimulatedPortAudio(fail_on="stop")
-        agent = make_agent(monkeypatch, pa)
-        exited = False
-
-        class SessionContext:
-            async def __aenter__(self) -> object:
-                return object()
-
-            async def __aexit__(self, *_args: object) -> None:
-                nonlocal exited
-                exited = True
-
-        client = SimpleNamespace(
-            aio=SimpleNamespace(
-                live=SimpleNamespace(connect=lambda **_kwargs: SessionContext()),
-                aclose=async_noop,
-            ),
-            close=lambda: None,
-        )
-        monkeypatch.setattr(agent_module.genai, "Client", lambda **_kwargs: client)
-
-        async def receive(_session: object, current: JaapjeAgent) -> None:
-            # End this test's session without changing production retry policy.
-            current._shutdown = True
-
-        monkeypatch.setattr(agent_module, "_receive_messages", receive)
-
-        async def run() -> None:
-            clock = asyncio.create_task(render_cues(pa, agent.hal))
-            try:
-                await agent.run_session()
-            finally:
-                clock.cancel()
-
-        with pytest.raises(ExceptionGroup):
-            asyncio.run(run())
-
-        assert exited
-        assert pa.streams[0].stop_calls == 1
-        assert pa.streams[0].closed
-        assert agent.hal._capture_bridge is not None
-
-
-@pytest.mark.parametrize("code", [400, 401, 403, 404, 1007, 1008, 429, 1006, 1011])
-def test_rejected_setup_stops_only_for_permanent_errors_and_releases_clients(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, code: int
-) -> None:
-    pa = SimulatedPortAudio()
-    agent = make_agent(monkeypatch, pa)
-    agent.api_key = "private-api-key"
-    agent.model = "operator-selected-model"
-    rejection = errors.APIError(code, {"message": "model/config rejected private-api-key"})
-    permanent = code in {400, 401, 403, 404, 1007, 1008}
-    clients = []
-
-    class Client:
-        def __init__(self, **_kwargs: Any) -> None:
-            self.closed = False
-            self.async_closed = False
-            self.aio = SimpleNamespace(
-                live=SimpleNamespace(connect=lambda **_kwargs: self),
-                aclose=self.aclose,
-            )
-            clients.append(self)
-
-        async def __aenter__(self) -> object:
-            if len(clients) == 1:
-                raise rejection
-            return object()
-
-        async def __aexit__(self, *_args: object) -> None:
-            pass
-
-        async def aclose(self) -> None:
-            self.async_closed = True
-
-        def close(self) -> None:
-            self.closed = True
-
-    async def receive(_session: object, current: JaapjeAgent) -> None:
-        current.request_shutdown()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(agent_module.genai, "Client", Client)
-    monkeypatch.setattr(agent_module, "_receive_messages", receive)
-
-    async def run() -> None:
-        clock = asyncio.create_task(render_cues(pa, agent.hal))
-        try:
-            if permanent:
-                with pytest.raises(errors.APIError) as caught:
-                    await asyncio.wait_for(agent.run_session(), timeout=5)
-                assert caught.value is rejection
-            else:
-                await asyncio.wait_for(agent.run_session(), timeout=5)
-        finally:
-            clock.cancel()
-            await agent.shutdown()
-
-    asyncio.run(run())
-    assert len(clients) == (1 if permanent else 2)
-    assert all(client.closed and client.async_closed for client in clients)
-    assert len(pa.streams) == (0 if permanent else 1)
-    assert all(stream.closed for stream in pa.streams)
-    assert agent.model == "operator-selected-model"
-    assert "operator-selected-model" in caplog.text
-    assert "model/config rejected" in caplog.text
-    assert "private-api-key" not in caplog.text
-
-
-def test_failed_instruction_provider_retries_without_acquiring_a_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pa = SimulatedPortAudio()
-    agent = make_agent(monkeypatch, pa)
-    configs: list[Any] = []
-    calls = 0
-
-    async def system_instruction() -> str:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            # ValueError from setup means "permanently rejected"; from the
-            # provider it must stay a retryable connection failure.
-            raise ValueError("context unavailable")
-        return "Herstelde instructie"
-
-    class Client:
-        def __init__(self, **_kwargs: Any) -> None:
-            self.aio = SimpleNamespace(
-                live=SimpleNamespace(connect=self.connect), aclose=async_noop
-            )
-
-        def connect(self, **kwargs: Any) -> Client:
-            configs.append(kwargs["config"])
-            return self
-
-        async def __aenter__(self) -> object:
-            return object()
-
-        async def __aexit__(self, *_args: object) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    async def receive(_session: object, current: JaapjeAgent) -> None:
-        current.request_shutdown()
-        await asyncio.Event().wait()
-
-    agent.system_instruction = system_instruction
-    monkeypatch.setattr(agent_module.genai, "Client", Client)
-    monkeypatch.setattr(agent_module, "_receive_messages", receive)
-
-    async def run() -> None:
-        clock = asyncio.create_task(render_cues(pa, agent.hal))
-        try:
-            await asyncio.wait_for(agent.run_session(), timeout=5)
-        finally:
-            clock.cancel()
-            await agent.shutdown()
-
-    asyncio.run(run())
-    assert [c.system_instruction.parts[0].text for c in configs] == ["Herstelde instructie"]
-    assert agent.health_snapshot()["counters"]["session_failures"] == 1
 
 
 def test_tool_handlers_receive_trusted_context_that_model_args_cannot_override(

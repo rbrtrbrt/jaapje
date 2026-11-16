@@ -1,5 +1,77 @@
 # Runtime health, transcripts, and shutdown (#34)
 
+## R1 local activation and outage lifecycle
+
+This section supersedes the older always-connected/reconnect and startup-discard
+policies in the dated verification records below. Those records remain historical
+component evidence, not qualification of the new wake lifecycle.
+
+1. Process-owned capture publishes 640-sample/40-ms mono16k PCM16 frames locally.
+   The cached LiveKit classifier uses the required pinned mel; inference runs on
+   one daemon worker with an eight-frame queue, never in a PortAudio callback.
+   Idle/content listening opens no Live session and uploads no microphone PCM.
+2. Wake pauses host content before cloud setup and owns the shared activation lock.
+   Only one connection opens, with a 15-second setup bound. Repeated/late worker
+   detections are generation-fenced. Failure ends the interaction; no reconnect,
+   request replay, tool replay or implicit content resume follows.
+3. A two-second detector ring retains a wake utterance only if its beginning was
+   established after 400 ms of local quiet inside that window. The classifier has
+   no word alignment, so retained PCM includes the wake word; this is **not proof
+   of exact post-keyword-only isolation**. Saturated/ambiguous boundaries and
+   capture gaps fail closed. Setup retention is capped at 500 frames (20 seconds,
+   640,000 PCM bytes), never persisted or carried into another activation.
+4. Connection setup proceeds while capture retains the command. The rising cue
+   waits for 400 ms of initial-utterance quiet. Cue output and its 250-ms tail are
+   tagged in capture rather than erased; these samples are not clean user input.
+   Energy during overlap is an uncertainty heuristic (echo can trigger it), not a
+   speech/echo separator: it aborts with bundled repetition guidance. **Continuous
+   speech during a cue and exact keyword endpoints remain acceptance gaps.**
+5. Healthy follow-ups need no wake word. TurnComplete ends only a model turn.
+   Semantic end, authorized deferred start, or 30 seconds without user speech
+   after physical model drain ends the interaction; queued output and foreground
+   handlers prevent timeout, accepted background jobs do not. Function responses,
+   allowed model drain, falling cue and SDK cleanup precede content start.
+   Required incomplete-selection warnings use bundled host audio and a
+   generation-fenced physical render receipt; absent/failed/stale warnings refuse
+   the start. Restored connectivity alone never resumes content.
+   A failed falling cue marks the activation lost even without operator shutdown,
+   so it cannot commit a deferred start. Capture retention faults remain checked
+   while network/tool sends are blocked; they end the activation, not wait for I/O.
+6. First Internet/requested/active-Live failure starts a non-resetting 120-second
+   grace. Failed user activation gets local grace speech; source/memory errors do
+   not create a global outage. At cutoff the host pauses/fences all content and
+   waits for two seconds of physical output silence before loss speech. Suspended
+   wakes open no conversation. Empty recovery probes alone may establish idle
+   Live (no mic/cues/tools, 15-second bound, 5-second exponential backoff capped
+   at 60 seconds); success restores availability, not the failed interaction.
+
+HAL owns PyAudio and independent model/local-speech/hi-fi routes. Local speech has
+a separate 1 MiB bounded ring; it never counts as model/convergence/transcript
+audio. `output_silent_for()` uses nonzero callback output and scheduled DAC timing;
+this is device-emission evidence, not proof the user heard anything. Shared
+speech/reading gain applies once at final emission; music attenuation is separate.
+Diagnostic speech uses per-chunk callback receipts and cancellation clears its
+local output, not queued model speech. The process audio lock excludes activation
+while diagnostics own output.
+SDK cleanup is independently bounded and shielded from repeated caller cancellation;
+both client handles still get their release attempt. A failed native hi-fi close
+retains stream ownership, fences its source, forbids retry/replacement and prevents
+shared PyAudio termination. It is an unsafe process-restart state, not released audio.
+
+Schema 3 records `render_end`: completed only after a completed turn physically
+drains, interrupted after local/server cut-off, unknown on unproved completion.
+Neither generated transcripts nor a successful tool response establish hearing.
+Text without generated audio, muted output and overflow-discarded model samples
+cannot establish completed rendering. An interrupted packet's trailing output
+transcription cannot reopen the terminated model turn, including when TurnComplete
+appears in the same provider message. The narrow music-volume auto-resume guard
+requires complete current-turn ASR matching a bounded Dutch volume-only phrase;
+mixed questions, incomplete/older/no ASR and other tools forfeit eligibility.
+This is an activated-conversation guard, not an offline command recognizer.
+No physical audio/Live acceptance was performed for this integration. User-approved
+idle/reading/music soak, cue-overlap/endpoint tests, route latency, barge-in, outage
+announcement audibility and device-failure trials remain release gates.
+
 ## Running and privacy
 
 File transcript persistence is **off by default**. Opt in with a dedicated directory
@@ -95,7 +167,7 @@ link is correlation, not authorization; a turn with no user deltas had no
 transcribed input.
 
 `turn_end` records distinguish `completed`, `interrupted`, and `unfinished`.
-A disconnect ends an open turn as unfinished before ending the session; reconnect
+A disconnect ends an open turn as unfinished before ending the session; fresh wake
 opens a new session identity without claiming conversation resumption. Interruption
 is terminal and cannot subsequently become completion. A completion carried in an
 interrupted provider message is ignored; new input can open a new turn. Late output
@@ -557,19 +629,19 @@ If it recurs, note when speech started relative to the end of playback.
 
 - `__main__` owns final audio shutdown, health reporting, transcript persistence,
   console output, and the SIGINT/SIGTERM handlers.
-- Each Gemini connection owns its sender/receiver tasks and capture interval,
-  session context, and both async and synchronous SDK client handles. Both client
-  handles are closed: SDK `Client.close()` does not close `Client.aio`.
-- Capture owns the shared full-duplex stream when input/output devices match.
-  Reconnect drains playback while callbacks remain active, closes streams, discards
-  session-local playback, and starts fresh capture. It retains #33's callback-bound
-  bridge and fail-closed teardown contract.
+- Each activation owns its sender/receiver/tool/clock tasks, session context, and
+  both async and synchronous SDK client handles. Both close independently:
+  SDK `Client.close()` does not close `Client.aio`.
+- Capture owns the shared duplex stream for the process. SDK cleanup discards only
+  activation-scoped conversational output; it does not stop process capture or
+  an authorized content start. Final stop retains #33's callback-bound bridge and
+  fail-closed teardown contract.
 - Cleanup attempts independent stages after a failure. An original runtime failure
   remains primary, with cleanup failures chained. Unsafe stream stop/close is not
   retried; PortAudio termination is withheld when callback quiescence is uncertain.
 
-SIGINT and SIGTERM request the same coordinated stop, including while connecting
-or in reconnect backoff. Task cancellation waits at most two seconds. Native
+SIGINT and SIGTERM request the same coordinated stop, including local listening
+or connection setup. Task cancellation waits at most two seconds. Native
 cleanup waits at most two seconds (playback drain has a three-second allowance),
 async session/client cleanup stages at most four seconds, and final audio cleanup
 has a seven-second outer allowance. Transcript and console closing each wait at
@@ -584,9 +656,9 @@ closed process-restart condition, not a claim that a wedged driver was repaired.
 
 Expected operator shutdown exits 0. Startup failures, unsafe audio teardown, other
 fatal runtime failures, and failed final sink flush/close exit nonzero. Provider
-session errors and GoAway retain Jaapje's existing reconnect behavior with a
-2-second backoff; there is no new retry budget, supervisor policy, or session
-resumption implementation. Persistence failure does not stop an active voice
+session errors and GoAway end the current activation without reconnect/resumption.
+Outage probes recover availability only and upload no microphone audio.
+Persistence failure does not stop an active voice
 session but is reported at shutdown as a failed persistence/flush result.
 
 ## Prototype inspiration and deliberate omissions
@@ -824,7 +896,7 @@ trial was run on the final build.
 Static preflight checks the pinned host binary, firmware, and DSP configuration.
 It does **not** establish that the running echo filter has converged.
 `__main__._run_monitored_session()` owns one `AECConvergenceMonitor` for the voice
-runtime, outside Gemini's reconnect loop. A provider reconnect is not a hardware
+runtime, outside activation/Live ownership. A fresh activation is not a hardware
 reset: cumulative emitted-audio accounting and the monitor survive it.
 
 Both model playback callbacks report `PlaybackRender.emitted_model_bytes` with the
@@ -928,36 +1000,24 @@ for emitted model audio.
 
 Order within `JaapjeAgent._connection()`:
 
-1. Gemini session entered (`connection: connected`), capture started.
-2. `AudioHAL.play_opening_cue()` arms the rising cue. Output callbacks render it
-   through the normal selected output: mono hardware PCM, duplicated to L/R in
-   duplex mode, so the left AEC reference carries it.
-3. Capture from callbacks while a cue is rendering is never published. The
-   callback after the one carrying the final cue sample is the handoff: it
-   discards its own input and everything still queued from startup.
-4. `connection: listening`, then the microphone sender and receiver start. The
-   first frame Gemini receives was captured after the handoff.
-5. On exit, cleanup stops the sender/receiver and drains queued model playback
-   (existing bound), then `AudioHAL.play_closing_cue()` plays the falling cue
-   while capture still owns the speaker, and only then stops capture.
+1. Local capture already owns the stream; wake pauses content and Gemini enters.
+2. Initial retained command reaches local quiet before the rising cue is armed.
+3. Cue callbacks render through the selected speech output/AEC reference. Capture
+   remains bounded and is tagged for cue-overlap inspection, never blindly erased.
+4. Retained clean utterance PCM reaches the sender without playback-gate erasure.
+5. On exit, required responses and allowed model drain precede the falling cue.
+   Both SDK handles close; required fixed warnings render; only then may the host
+   release a deferred content start. Capture continues locally until process stop.
 
-Cue completion proves PortAudio consumed the final cue buffer, not that sound
-left the speaker. Measured device loop latency is about 140 ms (#36 loopback).
-Capture for the next **250 ms** is therefore tagged playback-active, the same
-acoustic tail used for model playback. With the barge-in gate enabled, a short
-cue-echo burst stays below the gate's sustained-speech rule and is replaced by
-silence; speech that starts immediately and satisfies the rule releases the
-gate's captured pre-roll, so its beginning is not clipped. Speech in the tail
-that does **not** confirm before the tail ends loses those frames (at most
-250 ms). Gate calibration is unchanged. With `--no-barge-in-gate`, tail capture
-is forwarded.
+Cue callback consumption is not acoustic proof. The 250-ms safety tail is tagged
+as overlap; uncertain energy triggers repetition rather than upload as clean
+speech. The initial cue is delayed to protect continuous wake commands, but exact
+endpoint and cue-overlap acoustic acceptance remain open (see R1 limits above).
 
-Cues bypass the model playback ring: they create no transcript text, prebuffer
-state, underrun, playback activity, or convergence warm-up. Audio health adds
-`opening_cues` and `closing_cues` (completed cues), `cue_capture_discarded`
-(cue-era plus cleared startup frames), and `cue_pending`. Intentional discards
-are not capture drops or delivery gaps, and pending-cue silence at the sender is
-not stale capture.
+Cues bypass model storage/accounting and create no transcript or convergence
+credit. Health reports completed opening/closing cues and pending cue state.
+The retained `cue_capture_discarded` counter stays zero for the new tagged route;
+actual bridge overflow is still a capture drop, not an intentional discard.
 
 The session owns each wait; `CUE_TIMEOUT_SECONDS` (2 s) bounds it. An opening
 cue timeout or failed output records `opening_cue_failure`, releases the

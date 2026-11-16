@@ -15,8 +15,10 @@ Rules (see ``docs/music-library.md`` for the full contract):
   Candidates whose whole title was spoken (*exact*) outrank partial ones.
 * A query that is entirely one person's name, without an exact title match,
   is a *broad person request* and authorizes one least-recently-played pick.
+* Explicit scopes constrain eligible units before recency selects a broad
+  person match; an album-artist credit never widens a track/work request.
 * Choice lists are ordered by label then identity, spoken in windows of
-  ``WINDOW``; ordinals bind to the window actually returned.
+  ``WINDOW``; ordinals bind to the window and catalog version actually returned.
 * Ties among equally recent candidates: never-played first, then older last
   play, then normalized label, then identity string.
 """
@@ -1016,7 +1018,7 @@ def _pick_person(
     scope: Scope,
 ) -> Resolution:
     who = _names([p.name for p in persons])
-    if roles == frozenset({PersonRole.ALBUM_ARTIST}):
+    if roles == frozenset({PersonRole.ALBUM_ARTIST}) and scope in (Scope.ANY, Scope.ALBUM):
         album_ids = {catalog.tracks[t].album_id for t in _tracks_for(persons, roles)}
         return _pick(catalog, _album_units(catalog, album_ids), recency, who)
     return _pick(catalog, _work_units(catalog, _tracks_for(persons, roles), scope), recency, who)
@@ -1314,13 +1316,15 @@ def more(choices: ChoiceList) -> Choices | Exhausted:
 
 
 def choose(catalog: Catalog, recency: Recency, choices: ChoiceList, ordinal: int) -> Resolution:
-    """Pick the ``ordinal``-th (1-based) item of the window that was spoken."""
+    """Pick from the spoken window, refusing choices from another catalog version."""
     window = choices.window
     if not 1 <= ordinal <= len(window):
         return Clarify(
             ClarifyReason.INVALID_ORDINAL,
             f"Ik noemde {len(window)} mogelijkheden; kies een nummer van 1 tot en met {len(window)}.",
         )
+    if choices.catalog_version != catalog.version:
+        return Unavailable("De muziekbibliotheek is veranderd. Vraag de mogelijkheden opnieuw op.")
     candidate = window[ordinal - 1]
     request = choices.request or PlayRequest()
     if candidate.kind is CandidateKind.PERSON:

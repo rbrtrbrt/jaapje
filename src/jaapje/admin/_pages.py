@@ -30,13 +30,19 @@ _STYLE = (
 )
 
 
-def page(title: str, body: str, *, refresh: int | None = None) -> str:
-    meta = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
+def page(
+    title: str, body: str, *, refresh: int | None = None, refresh_url: str | None = None
+) -> str:
+    target = f";url={escape(refresh_url)}" if refresh_url else ""
+    meta = f'<meta http-equiv="refresh" content="{refresh}{target}">' if refresh else ""
     return (
         '<!doctype html><html lang="nl"><head><meta charset="utf-8">'
         f"<title>Jaapje beheer: {escape(title)}</title>{meta}<style>{_STYLE}</style></head>"
-        '<body><nav><a href="/">Dashboard</a><a href="/memory">Geheugen</a>'
-        '<a href="/preferences">Voorkeuren</a><a href="/mission">Missie</a></nav>'
+        '<body><nav><a href="/">Dashboard</a><a href="/playback">Afspelen</a>'
+        '<a href="/logs">Logs</a><a href="/memory">Geheugen</a>'
+        '<a href="/preferences">Voorkeuren</a><a href="/mission">Missie</a>'
+        '<a href="/progress">Voortgang</a><a href="/audio">Audio</a>'
+        '<a href="/service">Service</a></nav>'
         f"<h1>{escape(title)}</h1>{body}</body></html>"
     )
 
@@ -60,16 +66,16 @@ def _uptime(seconds: object) -> str:
     )
 
 
-def _value(value: object) -> str:
+def value_html(value: object) -> str:
     if isinstance(value, Mapping):
         mapping = cast(Mapping[object, object], value)
         rows = "".join(
-            f"<tr><th>{escape(str(key))}</th><td>{_value(item)}</td></tr>"
+            f"<tr><th>{escape(str(key))}</th><td>{value_html(item)}</td></tr>"
             for key, item in mapping.items()
         )
         return f"<table>{rows}</table>" if rows else "—"
     if isinstance(value, list | tuple):
-        items = [_value(item) for item in cast(Sequence[object], value)]
+        items = [value_html(item) for item in cast(Sequence[object], value)]
         return ", ".join(items) if items else "—"
     if value is None:
         return "—"
@@ -92,7 +98,7 @@ def dashboard(
         f"<tr><th>Toestand</th><td>{_state(snapshot.get('state'))}</td></tr>"
         f"<tr><th>Verbinding (Gemini)</th><td>{_state(snapshot.get('connection'))}</td></tr>"
         f"<tr><th>Looptijd</th><td>{_uptime(snapshot.get('uptime_seconds'))}</td></tr>"
-        f"<tr><th>Recente fouten</th><td>{_value(snapshot.get('faults'))}</td></tr>"
+        f"<tr><th>Recente fouten</th><td>{value_html(snapshot.get('faults'))}</td></tr>"
         f"<tr><th>Geheugen</th><td>{_state(memory_state)}</td></tr>"
         "</table>"
     )
@@ -100,7 +106,18 @@ def dashboard(
         "Dashboard",
         f"{_alert(analysis)}{summary}<h2>Voorstellen van Jaapje</h2>{_review(review)}"
         f"<h2>Nachtelijke analyse</h2>{analysis_status(analysis)}"
-        f"<h2>Volledige gezondheidsmomentopname</h2>{_value(snapshot)}",
+        f"<h2>Volledige gezondheidsmomentopname</h2>{value_html(snapshot)}"
+        '<h2>Operationele status herstellen</h2>'
+        '<p>Alleen na verlies/corruptie. Herstel maakt geen conclusies of succes aan. '
+        'Gewoontestatus herstellen sluit al het bewijs tot en met vandaag uit; '
+        'bestaande geheugenregels blijven behouden.</p>'
+        '<form method="post" action="/analysis/repair"><label>'
+        '<input type="checkbox" name="confirm" value="repair" required> '
+        'Ik bevestig herstel analysestatus.</label><button>Analysestatus herstellen</button></form>'
+        '<form method="post" action="/habits/repair"><label>'
+        '<input type="checkbox" name="confirm" value="repair" required> '
+        'Ik bevestig herstel gewoontestatus en observatievloer vandaag.</label>'
+        '<button>Gewoontestatus herstellen</button></form>',
         refresh=DASHBOARD_REFRESH_SECONDS,
     )
 
@@ -129,9 +146,11 @@ _OUTCOMES = {
     "running": "bezig",
     "success": "geslaagd",
     "failed": "mislukt",
+    "partial": "gedeeltelijk mislukt",
+    "uncertain": "uitkomst onzeker",
     "skipped_insufficient_evidence": "overgeslagen: te weinig gesprekken",
     "skipped_no_eligible_candidates": "overgeslagen: geen bruikbare kandidaten",
-    "busy": "uitgesteld: geheugen was even bezig, volgende poging volgt",
+    "busy": "overgeslagen: geheugen was bezig; geen automatische herhaling",
 }
 _ANALYSIS_STATES = {
     "idle": "wacht (dagelijks om 03:00)",
@@ -143,8 +162,6 @@ _ANALYSIS_STATES = {
 _RUN_RESULTS: dict[StartResult, str] = {
     "started": "Analyse gestart. Het Dashboard toont de uitkomst en ververst zichzelf.",
     "busy": "Er loopt al een analyse; er is geen tweede gestart. Wacht op de uitkomst.",
-    "already_attempted": "Vandaag is al een analyse geprobeerd. Er is één poging per "
-    "kalenderdag (nachtelijk of handmatig) en geen herhaling; er is niets gestart.",
     "disabled": "Leren staat uit (geen diagnostisch logprofiel of opt-out); er is niets gestart.",
     "stopped": "Jaapje stopt; er is niets gestart.",
     "unavailable": "De analysestatus is niet beschikbaar; er is niets gestart. Zie de reden.",
@@ -174,8 +191,8 @@ def _alert(analysis: Mapping[str, object]) -> str:
         return ""
     return (
         f'<p role="alert" class="bad">Let op: de nachtelijke analyse is '
-        f"{_value(analysis.get('failure_streak'))} keer achter elkaar mislukt (laatste reden "
-        f"<code>{_value(analysis.get('failure_reason'))}</code>, laatste poging "
+        f"{value_html(analysis.get('failure_streak'))} keer achter elkaar mislukt (laatste reden "
+        f"<code>{value_html(analysis.get('failure_reason'))}</code>, laatste poging "
         f"{_when(analysis.get('attempt_at'))}, laatste succes "
         f"{_when(analysis.get('success_at'))}). Dit blijft staan tot een geslaagde analyse; "
         "Jaapje meldt het nooit aan de gebruiker.</p>"
@@ -187,7 +204,7 @@ def analysis_status(analysis: Mapping[str, object], *, run_form: bool = True) ->
     rejections = (
         "<table>"
         + "".join(
-            f"<tr><th>{_value(pair[0])}</th><td>{_value(pair[1])}</td></tr>"
+            f"<tr><th>{value_html(pair[0])}</th><td>{value_html(pair[1])}</td></tr>"
             for pair in cast(Sequence[Sequence[object]], raw_rejections)
         )
         + "</table>"
@@ -196,15 +213,16 @@ def analysis_status(analysis: Mapping[str, object], *, run_form: bool = True) ->
     )
     rows = (
         ("Toestand", _labelled(_ANALYSIS_STATES, analysis.get("state"))),
+        ("Geplande datum", value_html(analysis.get("scheduled_date"))),
         ("Laatste poging", _when(analysis.get("attempt_at"))),
         ("Laatste succes", _when(analysis.get("success_at"))),
         ("Uitkomst", _labelled(_OUTCOMES, analysis.get("outcome"))),
-        ("Reden (laatste mislukking)", _value(analysis.get("failure_reason"))),
-        ("Mislukkingen op rij", _value(analysis.get("failure_streak"))),
+        ("Reden (laatste mislukking)", value_html(analysis.get("failure_reason"))),
+        ("Mislukkingen op rij", value_html(analysis.get("failure_streak"))),
         ("Afwijzingen per reden", rejections),
-        ("Gepubliceerde onderwerpen", _value(analysis.get("published"))),
-        ("Mislukte onderwerpen", _value(analysis.get("failed"))),
-        ("Onzekere onderwerpen", _value(analysis.get("uncertain"))),
+        ("Gepubliceerde onderwerpen", value_html(analysis.get("published"))),
+        ("Mislukte onderwerpen", value_html(analysis.get("failed"))),
+        ("Onzekere onderwerpen", value_html(analysis.get("uncertain"))),
         (
             "Bronvenster",
             f"{_when(analysis.get('window_start'))} tot {_when(analysis.get('attempt_cutoff'))}",
@@ -216,9 +234,9 @@ def analysis_status(analysis: Mapping[str, object], *, run_form: bool = True) ->
     return (
         table + '<form method="post" action="/analysis/run">'
         '<button name="action" value="run">Analyse nu starten</button></form>'
-        "<p>Er is één poging per kalenderdag, ook handmatig: een handmatige run telt als "
-        "de poging van die dag, en een mislukte telt mee voor de melding. De run loopt op "
-        'de achtergrond. Stuur de analyse bij via de <a href="/mission">missie</a>.</p>'
+        "<p>Handmatige runs mogen na afronding dezelfde dag opnieuw. De nachtelijke "
+        "planning blijft eenmaal per lokale datum. Runs lopen op de achtergrond zonder "
+        'automatische retries. Stuur de analyse bij via de <a href="/mission">missie</a>.</p>'
     )
 
 
@@ -262,7 +280,7 @@ def mission(
     )
     editor = (
         '<form method="post" action="/mission">'
-        f"{_hidden('revision', raw.revision or '')}"
+        f"{hidden('revision', raw.revision or '')}"
         '<label for="text">Missie (platte tekst)</label>'
         f'<textarea id="text" name="text" rows="30">\n{escape(raw.text)}</textarea>'
         "<button>Missie opslaan</button></form>"
@@ -295,7 +313,7 @@ def _domain(domain: AdminDomain) -> str:
     heading = f"<h2>{escape(domain.title)} <small>({escape(domain.name or '/')})</small></h2>"
     reset = (
         f'<p><a href="/reset/{quote(domain.name, safe="")}">Dit domein resetten…</a></p>'
-        if domain.name and domain.revision and domain.readable
+        if domain.name and domain.name != "books" and domain.revision and domain.readable
         else ""
     )
     if not domain.readable:
@@ -325,7 +343,8 @@ def memory_index(
     intro = (
         "<p>Ongefilterde Markdown, ook <code>xxx</code>-regels. Bestanden met een "
         "leidende <code>_</code> zijn vastgezet: hun inhoud zit in elke sessie. "
-        "Open een bestand om te bewerken.</p>"
+        'Open een bestand om te bewerken. <a href="/progress">Canonieke luistervoortgang '
+        'bekijken/corrigeren</a> (geen raw geheugenwriter).</p>'
     )
     if preferences:
         domains = tuple(domain for domain in domains if domain.name in {"preferences", "habits"})
@@ -337,14 +356,14 @@ def memory_index(
     )
 
 
-def _hidden(name: str, value: str) -> str:
+def hidden(name: str, value: str) -> str:
     return f'<input type="hidden" name="{escape(name)}" value="{escape(value)}">'
 
 
 def _form(path: str, revision: str, body: str) -> str:
     return (
         f'<form method="post" action="{escape(record_href(path))}">'
-        f"{_hidden('revision', revision)}{body}</form>"
+        f"{hidden('revision', revision)}{body}</form>"
     )
 
 
@@ -357,7 +376,7 @@ def record(
         revision,
         '<label for="text">Volledige Markdown</label>'
         f'<textarea id="text" name="text" rows="18">\n{escape(raw.text)}</textarea>'
-        '<button name="action" value="save">Opslaan (gewijzigde regels !!!)</button>',
+        '<button name="action" value="save">Opslaan (sigils behouden)</button>',
     )
     lines = "".join(
         "<tr>"
@@ -365,14 +384,16 @@ def record(
         + _form(
             raw.path,
             revision,
-            _hidden("line", str(number))
+            hidden("line", str(number))
             + (
-                '<button name="action" value="accept">Accepteren (verwijder ???/~~~)</button> '
+                '<button name="action" value="accept">Accepteren (verwijder alleen ???)</button> '
+                '<button name="action" value="clear_tentative">Tentatief opheffen (alleen ~~~)</button> '
                 if awaits_review(line)
                 else ""
             )
             + '<button name="action" value="reject">Afwijzen xxx</button> '
-            '<button name="action" value="restore">Herstellen (verwijder xxx)</button>',
+            '<button name="action" value="restore">Herstellen (verwijder xxx)</button> '
+            '<button name="action" value="authoritative">Autoritatief markeren !!!</button>',
         )
         + "</td></tr>"
         for number, line in enumerate(raw.text.removesuffix("\n").split("\n"), 1)
@@ -409,15 +430,23 @@ def record(
         "Ik bevestig: dit record verwijderen/resetten.</label> "
         '<button name="action" value="reset">Record resetten</button>',
     )
+    managed = raw.path == "newspapers.md" or raw.path.startswith("books/")
+    if managed:
+        lines = ""
+        reset = "<p>Beheerde voortgang kan niet raw gereset worden.</p>"
+        editor = (
+            "<p>Beheerde provider/history-projectie: alleen eigen annotaties buiten "
+            "voortgangsblokken zijn bewerkbaar. Correcties vereisen gevalideerde "
+            'provider/history-operaties met actuele bronidentiteit. '
+            '<a href="/progress">Canonieke luistervoortgang corrigeren</a>.</p>' + editor
+        )
     return page(
         raw.path,
         f"{_notice(result)}<p>Actuele revisie <code>{escape(revision)}</code></p>"
-        "<p>Gewijzigde en nieuwe niet-lege regels krijgen <code>!!!</code>, behalve als je "
-        "alleen <code>???</code>/<code>~~~</code> verwijdert (accepteren) of <code>???</code> "
-        "door <code>xxx</code> vervangt (afwijzen). "
-        "Accepteren/afwijzen/herstellen verandert alleen de markering. Duplicaten van "
-        "persoonsattributen kun je hier met de hand samenvoegen. Wijzigingen gelden bij de "
-        "volgende lezing/verbinding, niet met terugwerkende kracht in een lopend gesprek.</p>"
+        "<p>Raw opslaan behoudt bestaande sigils; nieuwe of gewijzigde regels krijgen niet "
+        "automatisch !!!. Gebruik aparte markerknoppen. Accepteren verwijdert alleen ???, "
+        "laat ~~~ staan en voegt nooit !!! toe. Tentatief opheffen en autoritatief markeren "
+        "zijn afzonderlijke acties. Wijzigingen gelden bij volgende lezing/verbinding.</p>"
         f"{_unsaved(result, submitted)}{editor}{pin}{rename}"
         "<h2>Ongefilterde regels</h2><table><tr><th>Regel</th><th>Markdown</th>"
         f"<th>Markering</th></tr>{lines}</table><h2>Reset</h2>{reset}",
@@ -432,7 +461,7 @@ def reset_domain(domain: AdminDomain) -> str:
         "logs blijven bestaan.</p>"
         f"<p>Actuele revisie <code>{escape(domain.revision)}</code></p>"
         f'<form method="post" action="/reset/{quote(domain.name, safe="")}">'
-        f"{_hidden('revision', domain.revision)}"
+        f"{hidden('revision', domain.revision)}"
         '<label><input type="checkbox" name="confirm" value="reset" required> '
         "Ik bevestig: het hele domein resetten.</label> "
         "<button>Definitief resetten</button></form>"

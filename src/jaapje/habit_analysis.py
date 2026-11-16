@@ -27,9 +27,12 @@ from .memory import (
     HABIT_STATE_RECORD,
     AnalysisStatus,
     AnalysisWrite,
+    HabitPlan,
+    HabitPublication,
     HabitsUnreadable,
     MemoryWorker,
     analysis_category,
+    habit_plan_changes,
     merge_habits,
 )
 from .transcript import TranscriptConfig, read_transcripts
@@ -61,17 +64,25 @@ def _reason(value: str | None) -> str:
     return analysis_category(value) or "analysis_failure"
 
 
-type StartResult = Literal[
-    "started", "busy", "already_attempted", "disabled", "stopped", "unavailable"
-]
+_PUBLICATION_FAILURES = {
+    "partial": ("partial", "partial_publication"),
+    "uncertain": ("uncertain", "publication_uncertain"),
+}
+"""Publication outcomes that are classes of their own; the rest are ``failed``."""
+
+
+type StartResult = Literal["started", "busy", "disabled", "stopped", "unavailable"]
 
 
 class HabitAnalysis:
     """Own the timer, manual tasks and text clients independently of Live sessions.
 
     Initialize once before serve/request_run. request_run is immediate, suitable
-    for HTTP handlers marshalled onto the application event loop. trigger awaits
-    the same date-deduplicated runner. No retries, including restart that date.
+    for HTTP handlers marshalled onto the application event loop: an explicit
+    manual run, admitted whenever no run holds the lock, never deduplicated by
+    date. serve/trigger() run the 03:00 schedule once per local date, whatever
+    manual runs happened that day. All runs share one lock and each freezes its
+    own cutoff. No automatic retries, including restart that date.
     """
 
     def __init__(
@@ -134,6 +145,26 @@ class HabitAnalysis:
                 await self._persist()
         self._refresh()
 
+    async def repair_state(self) -> AnalysisWrite:
+        """Administrator repair of missing/corrupt operational status (D15).
+
+        Replaces it with a record claiming no success, coverage or scheduled
+        date: the next run reads the rolling window again, and replay floors
+        live in the habit state, so old evidence cannot count twice. A no-op
+        (``ok``) while status is available; ``busy`` while a run holds the lock.
+        """
+        if self._state_available:
+            return "ok"
+        if self._stopping or self._lock.locked():
+            return "busy"
+        repaired = AnalysisStatus(outcome="failed", failure_reason="analysis_state_repaired")
+        written = await self._memory.write_analysis_state(repaired)
+        if written == "ok":
+            self._status = repaired
+            self._state_available = True
+        self._refresh()
+        return written
+
     def snapshot(self) -> dict[str, object]:
         return {**self._status.snapshot(), "state": self._state()}
 
@@ -192,12 +223,7 @@ class HabitAnalysis:
             return "unavailable"
         if self._lock.locked() or (self._manual is not None and not self._manual.done()):
             return "busy"
-        if (
-            self._status.attempt_date is not None
-            and self._status.attempt_date >= self._clock().astimezone(LOCAL_ZONE).date()
-        ):
-            return "already_attempted"
-        self._manual = asyncio.create_task(self.trigger(), name="habit-analysis-manual")
+        self._manual = asyncio.create_task(self.trigger(manual=True), name="habit-analysis-manual")
         self._manual.add_done_callback(self._manual_done)
         self._refresh()
         return "started"
@@ -224,20 +250,22 @@ class HabitAnalysis:
         finally:
             self._timer = None
 
-    async def trigger(self) -> AnalysisStatus:
+    async def trigger(self, *, manual: bool = False) -> AnalysisStatus:
+        """Run once now (``manual``) or as the schedule's run for today's date."""
         try:
             async with self._lock:
-                return await self._attempt()
+                return await self._attempt(manual)
         finally:
             # After release: health must not keep reporting a finished run.
             self._refresh()
 
-    async def _attempt(self) -> AnalysisStatus:
+    async def _attempt(self, manual: bool) -> AnalysisStatus:
         if self._stopping or not self.enabled or not self._ready or not self._state_available:
             return self._status
         now = self._clock().astimezone(LOCAL_ZONE)
         today = now.date()
-        if self._status.attempt_date is not None and self._status.attempt_date >= today:
+        scheduled = self._status.scheduled_date
+        if not manual and scheduled is not None and scheduled >= today:
             return self._status
         assert self._persistence is not None
         self._active = asyncio.current_task()
@@ -259,6 +287,7 @@ class HabitAnalysis:
             previous,
             attempt_at=now,
             attempt_date=today,
+            scheduled_date=scheduled if manual else today,
             attempt_cutoff=today,
             window_start=max(requested, retention),
             retention_gap=requested < retention,
@@ -273,8 +302,8 @@ class HabitAnalysis:
         try:
             written = await self._memory.write_analysis_state(self._status)
             if written == "busy":
-                # Refused before anything was written: the date stays
-                # unclaimed; the timer re-admits at its next minute check.
+                # Refused before anything was written: the scheduled date
+                # stays unclaimed; the timer re-admits at its next minute check.
                 self._status = replace(previous, outcome="busy")
                 return self._status
             if not self._committed(written):
@@ -352,7 +381,10 @@ class HabitAnalysis:
             damaged_turns=log.damaged_turns,
         )
         if log.completed_user_turns < 10 or len(log.source_dates) < 3:
-            await self._skip("skipped_insufficient_evidence", previous, cutoff)
+            # No extraction-derived publication, but due expiry and floors of
+            # vanished habits are still published (D14).
+            housekeeping = merge_habits(snapshot, (), cutoff)
+            await self._publish(housekeeping, previous, cutoff, "skipped_insufficient_evidence")
             return
         client = self._client_factory()
         cleanup = Cleanup()
@@ -380,53 +412,69 @@ class HabitAnalysis:
         plan = merge_habits(snapshot, extraction.observations, cutoff)
         reasons = Counter(extraction.rejection_counts()) + Counter(plan.rejection_counts())
         self._status = replace(self._status, rejections=tuple(sorted(reasons.items())))
-        # Expired tentative lines change topics even without an accepted candidate.
-        if not plan.accepted and not plan.texts:
-            await self._skip("skipped_no_eligible_candidates", previous, cutoff)
-            return
+        healthy = "success" if plan.accepted else "skipped_no_eligible_candidates"
+        await self._publish(plan, previous, cutoff, healthy)
+
+    async def _publish(
+        self, plan: HabitPlan, previous: AnalysisStatus, cutoff: date, healthy: str
+    ) -> None:
+        """Publish ``plan`` if it changes anything; record ``healthy`` unless
+        publication fails. Only success clears the failure streak; healthy
+        skips neither increment nor clear it."""
         if self._stopping:
             raise asyncio.CancelledError
-        records = tuple(f"habits/{topic}" for topic in sorted(plan.texts)) + (HABIT_STATE_RECORD,)
-        # Journal the intent before handing work to a native thread. A crash or
-        # shutdown cannot erase uncertainty about topics already being written.
-        self._status = replace(self._status, uncertain=records)
-        if not await self._persist():
-            return
-        if self._stopping:
-            raise asyncio.CancelledError
+        publication = HabitPublication("unchanged")
+        if habit_plan_changes(plan):
+            records = tuple(f"habits/{topic}" for topic in sorted(plan.texts)) + (
+                HABIT_STATE_RECORD,
+            )
+            # Journal the intent before handing work to a native thread. A crash
+            # or shutdown cannot erase uncertainty about topics being written.
+            self._status = replace(self._status, uncertain=records)
+            if not await self._persist():
+                return
+            if self._stopping:
+                raise asyncio.CancelledError
 
-        def abandoned(started: bool) -> None:
-            if not started:
-                self._publishing = ()  # withdrawn from the queue: nothing written
+            def abandoned(started: bool) -> None:
+                if not started:
+                    self._publishing = ()  # withdrawn from the queue: nothing written
 
-        self._publishing = records
-        publication = await self._memory.publish_habits(plan, abandoned=abandoned)
-        if publication.outcome == "uncertain" and not publication.uncertain:
-            publication = replace(publication, uncertain=records)
-        self._publishing = publication.uncertain
-        success = publication.outcome in {"published", "unchanged"}
-        self._status = replace(
-            self._status,
-            outcome="success" if success else "failed",
-            success_at=self._clock() if success else previous.success_at,
-            success_cutoff=cutoff if success else previous.success_cutoff,
-            covered_cutoff=cutoff if success else previous.covered_cutoff,
-            failure_streak=0 if success else self._status.failure_streak,
-            failure_reason=None if success else _reason(publication.reason),
-            published=publication.published,
-            failed=tuple(name for name, _ in publication.failed),
-            uncertain=publication.uncertain,
-        )
-        await self._persist()
-
-    async def _skip(self, outcome: str, previous: AnalysisStatus, cutoff: date) -> None:
-        self._status = replace(
-            self._status,
-            outcome=outcome,
-            covered_cutoff=cutoff,
-            failure_streak=previous.failure_streak,
-            failure_reason=previous.failure_reason,
-        )
+            self._publishing = records
+            publication = await self._memory.publish_habits(plan, abandoned=abandoned)
+            if publication.outcome == "uncertain" and not publication.uncertain:
+                publication = replace(publication, uncertain=records)
+            self._publishing = publication.uncertain
+        written = {
+            "published": publication.published,
+            "failed": tuple(name for name, _ in publication.failed),
+            "uncertain": publication.uncertain,
+        }
+        if publication.outcome not in {"published", "unchanged"}:
+            outcome, reason = _PUBLICATION_FAILURES.get(
+                publication.outcome, ("failed", _reason(publication.reason))
+            )
+            self._status = replace(self._status, outcome=outcome, failure_reason=reason, **written)
+        elif healthy == "success":
+            self._status = replace(
+                self._status,
+                outcome="success",
+                success_at=self._clock(),
+                success_cutoff=cutoff,
+                covered_cutoff=cutoff,
+                failure_streak=0,
+                failure_reason=None,
+                **written,
+            )
+        else:
+            self._status = replace(
+                self._status,
+                outcome=healthy,
+                covered_cutoff=cutoff,
+                failure_streak=previous.failure_streak,
+                failure_reason=previous.failure_reason,
+                **written,
+            )
         await self._persist()
 
     def request_shutdown(self) -> None:

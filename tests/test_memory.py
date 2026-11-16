@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from google.genai import types
-from test_agent import SimulatedPortAudio, make_agent, render_cues
+from test_agent import SimulatedPortAudio, make_agent, render_cues, trigger_wake
 
 from jaapje import agent as agent_module
 from jaapje.memory import MemoryStore, MemoryWorker, SetPreference
@@ -61,6 +61,7 @@ def test_initialize_creates_skeleton_idempotently_without_fictional_records(root
     first = tree(root)
 
     assert sorted(path.name for path in root.iterdir() if path.is_dir()) == [
+        ".state",  # note allocation state, created on a fresh install (D15)
         "books",
         "habits",
         "notes",
@@ -175,9 +176,8 @@ def test_set_preference_normalizes_to_typed_catalog_values(
     data = (root / result.record).read_bytes()
     assert f"\n- {canonical}: {stored}\n".encode() in data
     assert result.revision == "sha256:" + hashlib.sha256(data).hexdigest()
-    if canonical.endswith("_speed"):
-        # Stored without claiming that playback can apply it yet.
-        assert "nog niet" in result.message
+    # Playback applies speeds now (0.5-2.0): no "not yet supported" caveat.
+    assert "nog niet" not in result.message
 
 
 @pytest.mark.parametrize(
@@ -214,6 +214,7 @@ def test_unknown_preference_key_lists_the_catalog(store: MemoryStore) -> None:
         "default_newspaper",
         "newspaper_speed",
         "book_speed",
+        "speech_volume",
     }
 
 
@@ -447,7 +448,8 @@ def run_live(
 ) -> tuple[list[str], list[dict[str, Any]], dict[str, object]]:
     """Drive the real agent through fake Gemini connections with the real
     memory worker and tool registry. Connection n hears ``connections[n]``'s
-    utterance and issues its calls, then goes away; the next one shuts down.
+    utterance and issues its calls, then goes away; a fresh explicit wake opens
+    the next connection, and the final connection shuts down.
     Returns every connection's system instruction, every tool result and the
     final memory health."""
     pa = SimulatedPortAudio()
@@ -519,10 +521,23 @@ def run_live(
     async def run() -> None:
         assert (await worker.initialize()).status == "ok"
         clock = asyncio.create_task(render_cues(pa, agent.hal))
+        runtime = asyncio.create_task(agent.run_session())
         try:
-            await asyncio.wait_for(agent.run_session(), 8)
+            async with asyncio.timeout(8):
+                for number in range(1, len(connections) + 2):
+                    if number > 1:
+                        # The real cue renderer keeps a 250 ms acoustic tail;
+                        # this fake device must leave it before a new wake.
+                        await asyncio.sleep(0.3)
+                    await trigger_wake(agent, pa)
+                    if number <= len(connections):
+                        while len(configs) < number or agent.host.activation is not None:
+                            await asyncio.sleep(0.001)
+                await runtime
         finally:
             clock.cancel()
+            runtime.cancel()
+            await asyncio.gather(runtime, clock, return_exceptions=True)
             await agent.shutdown()
         memory = agent.health_snapshot()["memory"]
         assert isinstance(memory, dict)
@@ -617,7 +632,10 @@ def test_unpinned_preference_survives_reconnect_and_is_read_on_demand(
 
 
 def test_health_snapshot_contains_no_personal_text(store: MemoryStore, root: Path) -> None:
+    # A duplicate is a conflict an explicit write cannot resolve (a single
+    # unsupported value would simply be corrected by setPersonality).
     (root / "preferences" / "_radio.md").write_text("# Radio\n- personality: Wim belt dinsdag\n")
+    (root / "preferences" / "_defaults.md").write_text("# Standaard\n- personality: gezellig\n")
 
     async def scenario() -> dict[str, object]:
         worker = MemoryWorker(store)

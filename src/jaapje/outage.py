@@ -138,7 +138,13 @@ class OutageController:
         self._last_probe_failure: str | None = None
         self._timer: asyncio.Task[None] | None = None
         self._prober: asyncio.Task[None] | None = None
-        self._announcements = {kind: _AnnouncementRecord() for kind in AnnouncementKind}
+        self._announcements = {
+            kind: _AnnouncementRecord()
+            for kind in (
+                AnnouncementKind.GRACE, AnnouncementKind.CONNECTION_LOST,
+                AnnouncementKind.CONNECTION_RESTORED,
+            )
+        }
         self._last_episode: dict[str, object] | None = None
 
     @property
@@ -276,6 +282,8 @@ class OutageController:
             self._cancel_episode_tasks()
             if suspended:
                 await self._announce(AnnouncementKind.CONNECTION_RESTORED)
+                if self._closed or self._episode != episode:
+                    return
                 self._host.restore()
             self._last_episode = {
                 "cause": None if self._cause is None else str(self._cause),
@@ -293,7 +301,8 @@ class OutageController:
         for task in (self._timer, self._prober):
             if task is not None and task is not current:
                 task.cancel()
-        self._timer = self._prober = None
+        # Keep strong ownership through awaited recovery speech. close() must
+        # still be able to cancel the prober when it is the current task.
 
     async def _announce(self, kind: AnnouncementKind) -> None:
         record = self._announcements[kind]

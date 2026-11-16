@@ -24,10 +24,15 @@ def test_connection_transitions_do_not_count_as_faults():
     health = RuntimeHealth()
     for state in (
         "startup",
+        "local_listening",
         "connecting",
         "connected",
-        "reconnecting",
+        "listening",
+        "local_listening",
+        "connecting",
         "connected",
+        "listening",
+        "local_listening",
         "stopping",
         "stopped",
     ):
@@ -36,24 +41,30 @@ def test_connection_transitions_do_not_count_as_faults():
         assert snapshot["connection"] == state
         assert snapshot["state"] == "healthy"
         assert snapshot["faults"] == []
+        assert snapshot["counters"] == {}
     assert health.snapshot(final=True)["final"] is True
-    with pytest.raises(ValueError, match="connection state"):
-        health.connection("raw server error")
+    for invalid in ("reconnecting", "raw server error"):
+        with pytest.raises(ValueError, match="connection state"):
+            health.connection(invalid)
 
 
 def test_fault_recovery_keeps_lifetime_counters_across_sessions():
     now = [0]
     health = RuntimeHealth(clock_ns=lambda: now[0])
-    health.increment("reconnects")
+    health.increment("sessions")
+    health.connection("listening")
     health.increment("console_dropped", 3)
     health.fault("console_failure")
-    health.connection("reconnecting")
+    health.connection("local_listening")
+    health.connection("connecting")
     health.connection("connected")
+    health.increment("sessions")
+    health.connection("listening")
     assert health.snapshot()["state"] == "degraded"
     now[0] = int(FAULT_RECOVERY_SECONDS * 1_000_000_000)
     snapshot = health.snapshot(final=True)
     assert snapshot["state"] == "healthy"
-    assert snapshot["counters"] == {"reconnects": 1, "console_dropped": 3, "faults": 1}
+    assert snapshot["counters"] == {"sessions": 2, "console_dropped": 3, "faults": 1}
     assert snapshot["faults"] == []
 
 

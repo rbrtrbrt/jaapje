@@ -1,10 +1,10 @@
-# Stored-CD music library (catalog, selection, recency)
+# Stored-CD music library and local hi-fi player
 
-Implements the catalog half of [#77](https://github.com/rbrtrbrt/jaapje/issues/77) (spec
-[#60](https://github.com/rbrtrbrt/jaapje/issues/60)): import of tagged FLAC/MP3/M4A-AAC files, catalog
-identities, metadata interpretation, Dutch discovery/resolution and last-played recency. The player,
-queue, hi-fi output and tool declarations ([#78](https://github.com/rbrtrbrt/jaapje/issues/78)) build on
-the API below. Package: `src/jaapje/music/` (import from `jaapje.music`).
+Implements [#77](https://github.com/rbrtrbrt/jaapje/issues/77) and the local player/tool surface of
+[#78](https://github.com/rbrtrbrt/jaapje/issues/78) (spec [#60](https://github.com/rbrtrbrt/jaapje/issues/60)):
+tagged FLAC/MP3/M4A-AAC catalog identities, Dutch selection, persistent resolved listening plans,
+bounded stereo decoding, independent remembered attenuation, PCM2704 callback output and emission-based
+recency. Physical hardware/acoustic acceptance remains separate; see the verification gates below.
 
 ## Library root and scanning
 
@@ -78,9 +78,10 @@ Interpretation rules:
   album is published. A file without a usable track number is published as a standalone track
   (`unnumbered_track`) but is not part of album order.
 - **Recording** = one performance of an explicitly tagged work on one album: tracks with a work title or
-  work id **and** a movement number, grouped by album + work + credits (conductors and ensembles; when
-  both are absent, track performers). Movement order comes only from movement numbers, across discs. A
-  work tag without a movement number does not form a work (the track stays standalone). Duplicate movement
+  work id **and** a movement number, grouped by album + work + all available performance credits
+  (conductors, ensembles and soloists/track performers). Movement order comes only from movement numbers,
+  across discs. A work tag without a movement number does not form a work (the track stays standalone).
+  Duplicate movement
   numbers inside one recording leave those tracks out of the work (`duplicate_movement`) but keep them as
   album tracks.
 - **Work** = the composition: recordings sharing a work id, or else the same composers + work title
@@ -208,11 +209,138 @@ temp file + fsync + atomic replace + directory fsync).
   grouped recency.
 - `reset()` (administrator) forgets all recency; music files and plans are untouched.
 - A corrupt or unreadable file is never overwritten implicitly: `problem` explains it, every track counts
-  as unplayed, `record_emitted` raises `RecencyError`, and `reset()` recovers. A failed write raises
-  `RecencyError` and leaves both memory and disk at the previous state.
+  as unplayed, `record_emitted` raises `RecencyError`, and `reset()` recovers. A pre-publication failure
+  leaves memory/disk unchanged. If replacement succeeded but directory fsync failed, `RecencyDurabilityError`
+  reports uncertain crash durability and the live snapshot reconciles to the already-published timestamps.
+
+## Resolved plans, queue and controls
+
+`MusicPlayer(catalog_callable, output, PlanStore(plan_path), RecencyStore(recency_path))` implements
+the host's `ContentPlayer` protocol as `ContentKind.MUSIC`. The catalog callable returns the current
+catalog or `None`. Resolution happens before `replace(selection)`; installing a selection is paused and
+does not emit anything. `resume()` starts exactly its saved track/source frame. `pause()`, `stop()` and
+`close()` fence output immediately, checkpoint actual progress and keep the plan. Stop does not clear it.
+Restoring a plan always restores **paused**, including after reboot; no resolver or search is rerun.
+
+- `navigate(+1|-1)` starts precisely the neighboring track in the authorized plan. Previous is not a
+  time-dependent restart. Boundary rejection preserves the current state/position. It never widens a
+  single-track request into its album.
+- `enqueue(selection, placement="append"|"play_next"|"after_this_track")` keeps current audio and exact
+  ordered remainder. Append follows everything; play-next follows the current complete consecutive tagged
+  work (even across discs), otherwise the current track. After-this-track overrides the work boundary.
+- `queue()` returns stable `q_…` item identities, labels and exact remaining track identities.
+  `remove(item_id)` and `clear_queue()` edit only future tracks, never the current track and never start
+  paused playback. A missing/stale id refuses instead of choosing another entry. Splitting a queued
+  selection preserves the preceding fragment id and gives its later fragment a new id.
+- Natural completion drains only this authorized order, then stops silently. No discovery, repeat,
+  fallback, track/movement/start/completion announcements or unsolicited Live session is performed.
+- `snapshot()` reports state, exact track/album/recording identities and labels, approximate callback
+  source position/duration, stable queue, level, error, bounded-buffer count and continuity diagnostics.
+  It is not an acoustic timestamp or proof that an external amplifier is audible.
+
+`PlanStore` stores versioned JSON with all resolved tracks/selection labels/kinds, queue identities,
+current index/source-frame position, end state, warning requirement and independent music level.
+It uses private same-directory atomic replacement, file fsync and directory fsync (`0700` new directory,
+`0600` file). Configure this path explicitly on private SSD storage; never use the library root or reading
+eviction directory. Corrupt/unreadable plans are not silently overwritten. Changed/missing exact sources
+fail paused; explicit navigation may pass a failed track, but no automatic skip/retry/remapping occurs.
+
+Decoder lookahead is at most two source seconds. The producer checkpoints after one emitted source
+second and at transitions/pause/stop/end; it never persists decoded-but-unheard lookahead. Callback
+emission is hard-fenced at four uncheckpointed source seconds if storage cannot keep up, preferring
+fail-pause/replay over skipping unheard audio. This bounds abrupt restoration replay below five source
+seconds; normal resume uses the saved 44.1 kHz source-output frame. Recency writes run off the audio
+callback and only follow actual callback consumption, including a deliberately muted stream.
+
+## Decoder and dedicated HAL output
+
+`FfmpegDecoder(open_handle, start_frame=0, codec=None)` streams stereo little-endian PCM16 at **44100 Hz**;
+`read(frames)` is bounded (16384 frames maximum, two-second default read deadline) and `close()` never
+owns/closes the source handle. ffmpeg receives the already
+validated seekable descriptor, not a model-selected filename. PCM concatenation adds no silence or
+crossfade at continuing track boundaries. No album is predecoded, no overflow drops old audio, and no
+lossy encoding, speech-buffer routing, mono downmix or speaker fallback is performed.
+
+FLAC needs no lossy encoder-delay correction. MP3 continuity is verified only with consistent
+Xing/LAME-compatible delay/padding or validated `iTunSMPB`; AAC uses validated MP4 priming/edit-list
+and sample-duration data (or consistent `iTunSMPB`). Missing, invalid or contradictory metadata is
+reported as `continuity_unverified` in decoder/player diagnostics, not advertised as gapless.
+Trimming removes only established codec priming/padding, never intentional recorded silence.
+Lossy sources remain lossy: fixture qualification requires exact intended frame counts and zero-frame
+best alignment at joins, with less than 700 PCM16 RMS error overall and less than 1500 at boundaries;
+FLAC concatenation is sample-exact. Those numerical tolerances are decoder tests, not acoustic proof.
+
+The HAL constructs `HiFiOutput(shared_pyaudio, device_name_fragment="PCM2704", on_emit=observer)`.
+It borrows AudioHAL's single PyAudio owner, opens only a matching stereo-capable output at 44.1 kHz PCM16,
+and exposes `start(render, on_error, on_emitted=receipt)`, `stop()`, `close()`, `set_level(level)` and `emitted_frames`.
+Its callback is the sole consumer of music frames. The physical activity observer receives only
+post-attenuation nonzero frames, while source emission accounting correctly includes mute. Callback
+status/device loss/stopped-stream failures fence further rendering and require a fresh explicit resume.
+For host outage silence accounting, optional `on_activity(seconds)` reports the complete non-silent
+callback duration plus `max(0, output_buffer_dac_time - current_time)`, not merely the number of
+nonzero samples. Muted/zero callbacks do not extend this DAC-aware silence deadline.
+AudioHAL closes its retained hi-fi outputs before terminating PyAudio; per-conversation SDK cleanup
+does not own or close music.
+
+Music level starts at **50% digital amplitude**, persists independently of speech/reading and uses
+**10 percentage points** for relative up/down, clamped to 0–100. Zero is valid mute; 100 is unity,
+never added gain. There is no normalization or amplifier control. The amplifier determines acoustic
+loudness: a percentage is not a loudness/safety guarantee.
+
+## Voice tools and host authorization
+
+`MusicTools(player, catalog_callable, recency, host, activation_for=trusted_lookup,
+volume_only=trusted_classifier)` registers the music player once. Install both `handlers()` and
+`declarations()` in the process-wide tool registry:
+
+| Tool | Surface |
+| --- | --- |
+| `music_find` | Query/scope browse, stable three-choice list ids, `more` pagination |
+| `music_play` | Resolve query or list ordinal; explicit consent for near matches |
+| `music_queue` | append/play_next/after_this_track/list/remove/clear |
+| `music_control` | pause/stop/resume/next/previous |
+| `music_volume` | absolute level or relative up/down |
+| `music_status` | requested local snapshot, no start |
+
+Choice windows bind to their exact catalog version; stale windows are refused instead of selecting
+replacement audio. All starts use generation-fenced host tickets, deferred until function response,
+closing cue and SDK teardown finish. Successful start tools request conversation closure and suppress
+generic acknowledgment. Incomplete selections attach the bundled `MUSIC_INCOMPLETE` host warning:
+physical warning completion is required before start; missing/failed/stale receipt prevents it.
+Persisted queued incomplete selections retain this requirement for resume/navigation. The model cannot
+assert that it delivered the warning.
+
+Queue mutations/errors report activation events and forfeit volume-only resumption. The optional
+volume-only classifier uses trusted dispatcher context, **not model arguments** (a `volume_only`
+argument is rejected). The host resumes at closure only music playing immediately before that same
+activation, with no intervening queue/error/ownership/unrelated request. Already-paused and stale/mixed
+requests remain paused. Global host outage suspension fences music; connectivity recovery never resumes it.
 
 ## Verification
 
-`uv run pytest -q tests/test_music_catalog.py tests/test_music_recency.py tests/test_music_resolve.py`
-renders tiny real FLAC/MP3/M4A(AAC and ALAC) fixtures with ffmpeg once per session (ffmpeg is required)
-and tags them with mutagen. Not yet exercised: a real administrator library on the device.
+Hermetic checks (no hardware playback/recording):
+
+```sh
+uv run pytest -q tests/test_music_catalog.py tests/test_music_recency.py tests/test_music_resolve.py
+uv run pytest -q tests/test_music_player.py tests/test_music_decode.py tests/test_music_tools.py tests/test_audio_hifi.py
+uv run ruff check src/jaapje/music src/jaapje/audio_hifi.py tests/test_music_*.py tests/test_audio_hifi.py
+uv run pyright src/jaapje/music src/jaapje/audio_hifi.py
+```
+
+Tiny real ffmpeg fixtures exercise supported codecs and exact decoded sample counts; fake callbacks
+exercise controls, gapless PCM concatenation, bounded lookahead, queue identity, muted emission,
+independent level, paused restart, progress/recency receipts, output failure, deferred starts,
+required warning receipts and trusted volume-only positive/negative cases. A discarded callback
+render never advances progress or recency: only the output's post-fence emitted receipt does.
+`HiFiOutput.render_diagnostic(pcm, sample_rate=44100, channels=2, sample_width=2)` is an asynchronous,
+at-most-two-second callback-evidenced route test for the trusted admin adapter; it bypasses music
+recency, temporarily uses the pre-bounded signal unchanged and restores music attenuation.
+Cancellation fences output. Its returned frame count is not acoustic acceptance.
+
+Remaining operator gates, requiring the present user's fresh explicit go-ahead:
+representative administrator-library import; PCM2704 stereo separation/format and real-output
+gapless continuity; 500 ms local-detection/resolved-pause silence and one-second ready start;
+unplug/replug, storage/reboot, outage grace/cutoff/recovery and reading/music handoffs on device;
+the single external-hi-fi 30-minute/twenty-wake trial (zero false activations, at least 19/20
+recognized and silenced within one second of keyword end). No physical/acoustic result is claimed.
+

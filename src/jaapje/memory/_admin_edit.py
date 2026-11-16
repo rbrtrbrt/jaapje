@@ -12,10 +12,12 @@ from zoneinfo import ZoneInfo
 from ._admin import ROOT_FILES, RawRecord, domain_snapshot, read_raw
 from ._admin_lines import mark_changed, mark_line
 from ._habit_merge import habit_identities
-from ._habit_state import STATE_NAME, AnalysisState, parse_state, render_state
+from ._habit_publish import read_snapshot, remember_state
+from ._habit_state import STATE_NAME, render_state
 from ._index import Namespace
 from ._layout import ATTRIBUTE_REGISTRY, FIXED_TOPICS, STARTER_ATTRIBUTES
 from ._people import admin_identity_matches, admin_rename_person
+from ._progress import BEGIN, END, parse_blocks
 from ._renames import RenameJournal
 from ._results import MemoryResult
 from ._state import open_state
@@ -49,7 +51,7 @@ class MarkLine:
     record: str
     revision: str
     line: int
-    action: Literal["accept", "reject", "restore"]
+    action: Literal["accept", "reject", "restore", "clear_tentative", "authoritative"]
 
 
 @dataclass(frozen=True)
@@ -108,18 +110,22 @@ def apply_admin(
                 command.value,
             )
         if isinstance(command, ResetRecord):
+            if _managed(raw.path):
+                return _protected(raw.path)
             return _reset_record(root_fd, raw, state_dir, now)
         if isinstance(command, EditRecord):
             text = mark_changed(raw.text, command.text)
         else:
-            if command.action not in {"accept", "reject", "restore"}:
-                return _invalid("Kies accepteren, afwijzen of herstellen.")
+            if command.action not in {"accept", "reject", "restore", "clear_tentative", "authoritative"}:
+                return _invalid("Kies een expliciete markerbewerking.")
             lines = raw.text.split("\n")
             count = len(lines) - (1 if raw.text.endswith("\n") else 0)
             if not 1 <= command.line <= count:
                 return _invalid("Deze fysieke regel bestaat niet meer; herlaad het bestand.")
             lines[command.line - 1] = mark_line(lines[command.line - 1], command.action)
             text = "\n".join(lines)
+        if _managed(raw.path) and not _same_progress(raw.text, text):
+            return _protected(raw.path)
         if raw.path.startswith("people/") and not admin_identity_matches(raw.path, text):
             return MemoryResult(
                 status="conflict",
@@ -169,7 +175,7 @@ def _reset_record(root_fd: int, raw: RawRecord, state_dir: Path, now: datetime) 
     try:
         if domain == "habits":
             scope = topic.name if topic is not None else "habits"
-            _habit_floor(state_dir, now, scope, (raw.text,))
+            _habit_floor(root_fd, state_dir, now, scope, (raw.text,))
             changed = True
         _replace_record(root_fd, raw, None)
         changed = True
@@ -208,6 +214,8 @@ def _reset_domain(
     command: ResetDomain,
     now: datetime,
 ) -> MemoryResult:
+    if command.domain == "books":
+        return _protected("books")
     namespace = next((item for item in namespaces if item.domain == command.domain), None)
     if namespace is None:
         return _invalid("Kies een bestaande geheugenmap; de hoofdmap kan niet worden gewist.")
@@ -234,7 +242,7 @@ def _reset_domain(
         if command.domain == "habits":
             # A domain-wide floor covers even malformed/untracked habit lines.
             texts: tuple[str, ...] = ()
-            _habit_floor(state_dir, now, "habits", texts)
+            _habit_floor(root_fd, state_dir, now, "habits", texts)
             changed = True
         with directory(root_fd, command.domain, create=False) as dir_fd:
             if dir_fd is not None:
@@ -290,17 +298,17 @@ def _reset_domain(
         )
 
 
-def _habit_floor(state_dir: Path, now: datetime, scope: str, texts: tuple[str, ...]) -> None:
+def _habit_floor(
+    root_fd: int, state_dir: Path, now: datetime, scope: str, texts: tuple[str, ...]
+) -> None:
     """Durably record reset floors before deleting any habit evidence."""
+    snapshot = read_snapshot(root_fd, state_dir)
+    state = snapshot.state
     with open_state(state_dir, create=True) as files:
         assert files is not None
         data = files.read(STATE_NAME)
-        try:
-            state = AnalysisState() if data is None else parse_state(data.decode("utf-8"))
-        except UnicodeDecodeError:
-            raise StorageError("state_corrupt") from None
-        if state is None:
-            raise StorageError("state_corrupt")
+        if data != snapshot.state_data:
+            raise RecordChangedError
         day = now.astimezone(_LOCAL).date()
         scopes = dict(state.scope_floors)
         scopes[scope] = max(scopes.get(scope, day), day)
@@ -326,6 +334,7 @@ def _habit_floor(state_dir: Path, now: datetime, scope: str, texts: tuple[str, .
             scope_floors=MappingProxyType(scopes),
             generation=state.generation + 1,
         )
+        remember_state(root_fd, next_state)
         files.publish(STATE_NAME, render_state(next_state).encode("utf-8"), expected=data)
 
 
@@ -336,6 +345,29 @@ def _conflict(raw: RawRecord) -> MemoryResult:
         "Herlaad de actuele inhoud; er is niets overschreven.",
         record=raw.path,
         revision=raw.revision,
+    )
+
+
+def _managed(path: str) -> bool:
+    return path == "newspapers.md" or path.startswith("books/")
+
+
+def _same_progress(previous: str, submitted: str) -> bool:
+    old, new = parse_blocks(previous), parse_blocks(submitted)
+    if old.malformed or new.malformed:
+        return previous == submitted
+    # A malformed/partial sentinel is not an annotation or a removable projection.
+    for text, parsed in ((previous, old), (submitted, new)):
+        if text.count(BEGIN) != len(parsed.blocks) or text.count(END) != len(parsed.blocks):
+            return previous == submitted
+    return [block.text for block in old.blocks] == [block.text for block in new.blocks]
+
+
+def _protected(record: str) -> MemoryResult:
+    return MemoryResult(
+        status="protected", record=record,
+        message="Beheerde voortgang kan niet raw gewijzigd of gereset worden. "
+        "Gebruik gevalideerde provider/history-correcties; eigen annotaties buiten het blok blijven bewerkbaar.",
     )
 
 

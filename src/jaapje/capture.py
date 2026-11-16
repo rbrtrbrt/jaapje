@@ -32,6 +32,7 @@ class CapturedAudio:
 
     chunk: AudioChunk
     playback_active: bool
+    cue_overlap: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class CaptureBridgeSnapshot:
 class _PendingCapture:
     chunk: AudioChunk
     playback_active: bool
+    cue_overlap: bool
 
 
 class CaptureBridge:
@@ -93,6 +95,7 @@ class CaptureBridge:
         format: PCMFormat,
         reservation: CaptureReservation,
         playback_active: bool,
+        cue_overlap: bool = False,
     ) -> CapturePublishResult:
         """Publish converted capture PCM, retaining the newest eight chunks."""
         chunk = AudioChunk(
@@ -111,7 +114,7 @@ class CaptureBridge:
                 self._dropped += 1
                 dropped = 1
             self._pending.append(
-                _PendingCapture(chunk=chunk, playback_active=playback_active)
+                _PendingCapture(chunk=chunk, playback_active=playback_active, cue_overlap=cue_overlap)
             )
             self._published += 1
             self._high_water = max(self._high_water, len(self._pending))
@@ -151,6 +154,7 @@ class CaptureBridge:
                     return CapturedAudio(
                         chunk=replace(pending.chunk, dropped_before=gap),
                         playback_active=pending.playback_active,
+                        cue_overlap=pending.cue_overlap,
                     )
                 if self._closed:
                     self._wake_outstanding = False

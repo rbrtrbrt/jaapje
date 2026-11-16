@@ -7,6 +7,15 @@ provider call ID: redelivery of one call never creates a second note, and a
 removed or failed number is never reused (gaps are fine). Unreadable state
 refuses creation rather than guessing a number and is a health conflict.
 
+Fail closed (D15): ``MemoryStore.initialize`` creates the state on a fresh
+install and records that in the memory root (``MARKER``, a dotfile outside
+discovery). Afterwards missing state (the file or its whole directory), like
+corrupt or unreadable state, blocks ``addNote`` until the administrator runs
+``MemoryStore.repair_note_state`` with a next number above every existing
+note; numbering never silently restarts above the notes that happen to
+exist, since removed numbers would recur. Reads, removal and other domains
+keep working.
+
 Dates: ISO dates and Dutch ``vandaag``, ``morgen``, ``overmorgen``,
 ``over N dagen`` resolve in Europe/Amsterdam from the originating input's
 trusted time (``CallContext.input_at``), never handler time, and are written
@@ -36,12 +45,20 @@ from ._storage import (
     read_file,
     revision,
     withdraw,
+    write_atomic,
 )
 
 DOMAIN = "notes"
 STATE_NAME = "notes.md"
 STATE_CONFLICT = "corrupt_state:notes"
 STATE_UNREADABLE = "unreadable_state:notes"
+STATE_MISSING = "missing_state:notes"
+MARKER = ".note-numbers"
+"""Memory-root dotfile: note allocation state has been initialized."""
+MARKER_TEXT = (
+    b"Notitienummers zijn in gebruik genomen; hun administratie staat in de operationele "
+    b"map (notes.md). Niet verwijderen.\n"
+)
 MAX_TEXT = 500
 MAX_TOPIC = 60
 MAX_FILENAME_BYTES = 200
@@ -367,15 +384,80 @@ def _render_state(next_id: int, calls: dict[str, int]) -> bytes:
     return (STATE_HEADER + "\n" + "\n".join(lines) + "\n").encode("utf-8")
 
 
-def state_conflicts(state_dir: Path) -> frozenset[str]:
+def _initialized(root_fd: int) -> bool:
+    """Evidence that allocation state existed: the marker or any note."""
+    if read_file(root_fd, MARKER) is not None:
+        return True
+    notes, refused = _numbered(root_fd)
+    return bool(notes or refused)
+
+
+def _mark_initialized(root_fd: int) -> None:
+    if read_file(root_fd, MARKER) is None:
+        write_atomic(root_fd, MARKER, MARKER_TEXT)
+
+
+def initialize_state(root_fd: int, state_dir: Path) -> None:
+    """Startup: create the state on a fresh install, mark existing state as
+    initialized, and never recreate state that went missing. Propagate safe
+    storage categories to initialization health; reads and unrelated domains
+    remain usable even when allocation state cannot be published."""
+    with open_state(state_dir, create=True) as files:
+        assert files is not None
+        if files.read(STATE_NAME) is None:
+            if _initialized(root_fd):
+                return
+            files.publish(STATE_NAME, _render_state(1, {}), expected=None)
+        _mark_initialized(root_fd)
+
+
+def state_conflicts(root_fd: int | None, state_dir: Path) -> frozenset[str]:
     """Health categories (no contents) for allocation state that blocks
-    ``addNote``: corrupt or unreadable. Absent state is healthy."""
+    ``addNote``: missing after initialization, corrupt or unreadable."""
     try:
         with open_state(state_dir, create=False) as state:
             data = None if state is None else state.read(STATE_NAME)
+        if data is None:
+            missing = root_fd is not None and _initialized(root_fd)
+            return frozenset({STATE_MISSING}) if missing else frozenset()
     except StorageError:
         return frozenset({STATE_UNREADABLE})
     return frozenset() if _parse_state(data) is not None else frozenset({STATE_CONFLICT})
+
+
+def repair_state(root_fd: int, state_dir: Path, next_id: int) -> MemoryResult:
+    """Explicit administrator repair of missing or corrupt allocation state;
+    call with the writer lock held. Call deduplication history is not
+    recoverable and restarts empty."""
+    if isinstance(next_id, bool) or next_id < 1:
+        return MemoryResult(
+            status="invalid_input", message="Het volgende notitienummer moet 1 of hoger zijn."
+        )
+    with open_state(state_dir, create=True) as files:
+        assert files is not None
+        data = files.read(STATE_NAME)
+        if data is not None and _parse_state(data) is not None:
+            return MemoryResult(
+                status="conflict",
+                message="De administratie van de notitienummers is in orde; er is niets "
+                "hersteld.",
+            )
+        notes, refused = _numbered(root_fd)
+        highest = max([n for n, _ in notes] + refused, default=0)
+        if next_id <= highest:
+            return MemoryResult(
+                status="invalid_input",
+                message=f"Notitie {highest} bestaat al; kies een volgend nummer hoger dan "
+                f"{highest}. Er is niets hersteld.",
+            )
+        files.publish(STATE_NAME, _render_state(next_id, {}), expected=data)
+        _mark_initialized(root_fd)
+    return MemoryResult(
+        status="ok",
+        message=f"De administratie van de notitienummers is hersteld; de volgende notitie "
+        f"krijgt nummer {next_id}.",
+        data={"next_id": next_id},
+    )
 
 
 def _numbered(root_fd: int) -> tuple[list[tuple[int, str]], list[int]]:
@@ -414,7 +496,14 @@ def add_note(root_fd: int, state_dir: Path, request: ValidNote) -> MemoryResult:
         directory(root_fd, DOMAIN, create=True) as notes_fd,
     ):
         assert state_files is not None and notes_fd is not None
-        state = _parse_state(state_files.read(STATE_NAME))
+        raw = state_files.read(STATE_NAME)
+        if raw is None and _initialized(root_fd):
+            return MemoryResult(
+                status="conflict",
+                message="De administratie van de notitienummers ontbreekt; de beheerder moet "
+                "die herstellen. Er is niets opgeslagen.",
+            )
+        state = _parse_state(raw)
         if state is None:
             return MemoryResult(
                 status="conflict",
@@ -433,6 +522,7 @@ def add_note(root_fd: int, state_dir: Path, request: ValidNote) -> MemoryResult:
             state_files.publish(STATE_NAME, _render_state(number + 1, calls), expected=state.data)
         except PublishUncertainError:
             return unavailable("storage_error")
+        _mark_initialized(root_fd)
         name = f"_{number} {request.topic}.md"
         data = _note_text(number, request).encode("utf-8")
         publish(root_fd, DOMAIN, notes_fd, name, data, expected=None)

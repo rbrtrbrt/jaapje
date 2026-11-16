@@ -83,6 +83,8 @@ class Request:
     headers: Mapping[str, str]
     """Lower-cased names."""
     body: bytes
+    query: str = ""
+    """The raw query string (GET pages parse their own bounded parameters)."""
 
 
 @dataclass(frozen=True)
@@ -121,4 +123,5 @@ def admit(
     body = read(length) if length else b""
     if len(body) != length:
         return Refusal(HTTPStatus.BAD_REQUEST, "Het verzoek is onvolledig.")
-    return Request(method, urlsplit(target).path, headers, body)
+    parts = urlsplit(target)
+    return Request(method, parts.path, headers, body, parts.query)

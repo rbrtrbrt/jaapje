@@ -1,5 +1,6 @@
 """Wake word detection interface and implementations."""
 
+import hashlib
 import logging
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -9,6 +10,8 @@ from typing import Any, Protocol, cast
 import numpy as np
 
 logger = logging.getLogger(__name__)
+PINNED_MEL_SHA256 = "c69f8504ca2cc7872b28cae7b49cbe1dde19eb88381a41128ee69ced96d51fa3"
+"""Qualified C=16 frontend; changing it requires explicit cached parity qualification."""
 
 
 class _SessionInput(Protocol):
@@ -325,6 +328,10 @@ class CachedLiveKitWakeWordDetector(WakeWordDetector):
                 f"Pinned mel model not found: {self._mel_pinned_path}\n"
                 "Generate it with: uv run python scripts/patch_mel_pinned.py"
             )
+        with self._mel_pinned_path.open("rb") as frontend:
+            digest = hashlib.file_digest(frontend, "sha256").hexdigest()
+        if digest != PINNED_MEL_SHA256:
+            raise ValueError("cached detection requires the qualified pinned mel frontend")
 
         def _tuned_session(path: str | Path) -> tuple[_InferenceSession, str]:
             opts = cast(Any, ort.SessionOptions())

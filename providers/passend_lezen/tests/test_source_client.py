@@ -137,6 +137,64 @@ LOAN = Loan("a900001s", "a900001", "Boek", "Auteur", "as", "AL", date(2026, 2, 1
 # --- authentication -----------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("email", "password"),
+    [(None, None), (Secret(EMAIL), None), (None, Secret(PASSWORD))],
+    ids=["absent", "email_only", "password_only"],
+)
+@pytest.mark.parametrize("operation", ["authenticate", "account", "contents", "article", "borrow"])
+async def test_unconfigured_credentials_refuse_authenticated_work_before_http_or_reader(
+    email: Secret | None, password: Secret | None, operation: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from providers.passend_lezen.module.source_models import (
+        ArticleRef,
+        EditionContents,
+        EditionGroup,
+    )
+
+    site = Site()
+    reader = FakeReader(rendered())
+    contents = EditionContents(
+        EDITION, "627030226", "NRC", date(2026, 2, 3), "textOnly",
+        (EditionGroup("group", "Group", "Group", None, False,
+                      (ArticleRef("d1e23", "Title", "one-content.html", "d1e23"),)),),
+    )
+    async with PassendLezenSource(
+        email, password, http=httpx.AsyncClient(transport=httpx.MockTransport(site)), reader=reader, clock=Clock()
+    ) as source:
+        with pytest.raises(AuthenticationError) as error:
+            if operation == "authenticate":
+                await source.authenticate()
+            elif operation == "account":
+                await source.account_state()
+            elif operation == "contents":
+                await source.edition_contents(EDITION)
+            elif operation == "article":
+                await source.article_text(contents)
+            else:
+                await source.borrow(VARIANT)
+    assert error.value.kind.value == "authentication" and error.value.reason == "not_configured"
+    assert site.requests == [] and reader.calls == []
+    diagnostic = str(error.value.envelope()) + caplog.text
+    assert EMAIL not in diagnostic and PASSWORD not in diagnostic
+
+
+async def test_public_catalogue_and_local_capability_metadata_remain_available_without_credentials() -> None:
+    site = Site()
+    site.on("GET", API + "/collection/overview/new", body("search_page_1"))
+    site.on("GET", API + "/collection/facetedoptions/count", body("facets"))
+    site.on("GET", "/zoeken/boeken/2.10001", (FIXTURES / "book_detail.html").read_text())
+    site.on("GET", API + "/collection/book/variants", body("variants_book"))
+    async with PassendLezenSource(None, None, http=httpx.AsyncClient(transport=httpx.MockTransport(site))) as source:
+        page = await source.search_books("synthetisch")
+        detail = await source.book_detail("2.10001")
+        renewal = await source.renew(LOAN)
+        status = repr(source)
+    assert page.items[0].record_id == detail.record_id == "2.10001"
+    assert renewal.detail == "unsupported_capability" and "authenticated=False" in status
+    assert not site.calls("POST", API + "/passendlezen/login")
+
+
 async def test_login_token_is_sent_only_to_middleware_and_reused_until_near_expiry() -> None:
     site = logged_in_site()
     site.on("GET", API + "/user/books/loansandreservations", body("account_state"))

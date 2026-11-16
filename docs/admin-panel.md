@@ -1,11 +1,9 @@
-# Admin panel (#54–#56)
+# Admin panel (#88–#92)
 
-A web panel served by the voice runtime itself, for the administrator over Tailscale.
-**Dashboard** shows the live `RuntimeHealth` snapshot and the nightly analysis status;
-**Geheugen** browses and edits every memory domain; **Voorkeuren** groups preferences and
-habits; **Missie** edits the habit mission. The PRD's other screens
-(Logs, System, Terminal, Audio) are not built yet. Why a stdlib server on its own thread:
-[ADR-0003](adr/0003-admin-panel-stdlib-thread.md).
+A same-process tailnet panel: Dashboard, actual host/player/conversation/outage snapshots,
+bounded application Logs, raw Memory/Preferences and Mission editors, confirmed Service
+restart and explicit Audio diagnostics. No terminal, deployment or arbitrary path/command
+controls. Architecture: [ADR-0003](adr/0003-admin-panel-stdlib-thread.md).
 
 ## Reaching it over Tailscale
 
@@ -74,24 +72,13 @@ A domain with unsafe entries says so, without serving them.
   and retains the submitted proposal, without another write form. It may still finish.
   Wait and reload the current record/overview before deciding whether resubmission is needed.
   A timed-out refresh never erases a known success/conflict result or its submitted proposal.
-- New or changed nonblank physical lines receive **`!!!`** after whitespace and all nested
-  Markdown structural tokens (`> -`, headings, numbered bullets, etc.). Unchanged lines,
-  comments, evidence and their original line endings are preserved; browser textarea newline
-  normalization does not rewrite untouched lines. Editing a corresponding `xxx` line does
-  not restore it: stable habit IDs are matched before prose, not by replacement position.
-  Explicit submitted rejections stay attached to their lines; unrelated inserted lines do
-  not inherit rejection merely because they precede an edited rejected line. Without IDs,
-  ambiguous multi-line rewrites cannot establish correspondence; use the per-line controls
-  to reject/restore explicitly. Markers apply to one physical line, not the paragraph below.
-  A review decision is not an edit: a line whose only change is deleting `???`/`~~~`
-  (accept), optionally adding `xxx` (reject), does not receive `!!!`.
-- **Afwijzen xxx** adds a rejection marker to the selected line, replacing a `???`
-  proposal sigil when there is one; **Herstellen** removes only the three `xxx` characters.
-  **Accepteren** (shown only on `???`/`~~~` lines) deletes `???` and `~~~`, so Jaapje uses
-  the line from the next connection. None of them rewrites the line's metadata, evidence,
-  whitespace or an existing `!!!`. A separator added for a marker can remain after restoring.
-  The administrator always sees rejected, proposed and tentative lines; voice reads still
-  filter them.
+- Raw saves preserve existing sigils on corresponding lines and never automatically add
+  `!!!`. Unchanged physical bytes/line endings remain intact. Use separate marker actions:
+  **Accepteren** removes only `???`, leaving `~~~` and never adding `!!!`;
+  **Tentatief opheffen** removes only `~~~`; **Autoritatief markeren** adds `!!!`
+  without removing hiding markers. **Afwijzen** replaces `???` with `xxx`, or adds `xxx`;
+  **Herstellen** removes only `xxx`. Nested Markdown/whitespace prefixes are recognized.
+  `xxx` wins; `???` and `~~~` remain hidden even alongside `!!!`.
 - `???` lines are proposals from the nightly job (sensitive subjects, inferred habits, and
   habits derived from another `???` line); sensitivity and inference are the model's
   best-effort judgement, only inheritance from a cited `???` line is enforced by code.
@@ -165,10 +152,17 @@ is not rewritten retroactively.
 - **Analyse nu starten** posts to `/analysis/run`. `HabitAnalysis.request_run()` runs
   synchronously on the event loop and the runner owns the background task, so the
   response returns immediately without waiting for Gemini: `202` started, or `409` with a
-  clear reason when a run is already going (`busy`; never a second run), today was already
-  attempted (one attempt per local date, including manual runs and failures, with no
-  retries), or learning is disabled. If the runtime is stopping or the analysis state is
-  unreadable, the response is `503`. Watch the outcome on the Dashboard (refreshes every 10 s).
+  clear reason when a run is already going (`busy`; never a second run) or learning is
+  disabled. Explicit serialized same-day manual reruns are allowed; only scheduled runs
+  deduplicate by local date (`scheduled_date` is shown). Fixed midnight source cutoffs
+  and replay floors remain the runner's responsibility. No automatic retries. Stopping or
+  unreadable state returns `503`. Dashboard refreshes every 10 s and shows partial/uncertain
+  topics without implying complete publication.
+  Service installation uses a dedicated writable mission directory:
+  `/home/robert/.config/jaapje/mission/habit-mission.txt`. Atomic replacement creates and
+  renames a temporary file in that directory: systemd must allow the **directory**, not
+  just the existing file, via `ReadWritePaths`. Create the private directory/file before
+  service start; parent-directory ownership and mount policy still apply.
 
 ## Runtime behaviour
 
@@ -209,7 +203,7 @@ the device is the #54 acceptance step:
 Use a tailnet browser and disposable test records (or take a private backup first):
 
 1. Open **Geheugen**, then a person's record. Correct the phone number and save. Check that
-   the changed phone line has `!!!`, the revision changed, and unrelated content is intact.
+   existing sigils remain unchanged, the revision changed, and unrelated content is intact.
 2. Open **Voorkeuren**, then a habit topic. Click **Afwijzen xxx** on a habit. Check that the
    raw view retains its evidence/metadata and shows `xxx`; restore it and check that only
    that marker disappears. Leave the test habit rejected for the next-connection check.
@@ -226,10 +220,9 @@ Use a tailnet browser and disposable test records (or take a private backup firs
    and the next nightly run's rejection of pre-reset evidence. Cancel once before confirming.
 7. While speaking to Jaapje, perform the edits again and compare the audio health counters
    listed above. Verify the form layout/buttons in the actual tailnet browser (no scripts).
-8. Put a disposable `- ??? ~~~ …` line in a habit topic. The Dashboard must count one
-   proposal and one tentative line and link to that topic. Click **Accepteren**: both sigils
-   disappear, no `!!!` is added and the counts drop. On a second `- ??? …` line click
-   **Afwijzen xxx**: `???` becomes `xxx`.
+8. Put a disposable `- ??? ~~~ …` line in a habit topic. Accept removes only `???`;
+   `~~~` and hidden status remain. No `!!!` is added. Tentative removal and authoritative
+   marking require separate actions. Reject replaces only `???` with `xxx`.
 
 ### Mission and analysis device/browser acceptance (#56)
 
@@ -237,11 +230,141 @@ Use a tailnet browser and disposable test records (or take a private backup firs
    and that `habit-mission.txt` (or the configured path) contains the change with LF endings.
 2. Open **Missie** in two tabs; save in the first, then in the stale second. The second must
    show a conflict, the current text and the unsaved proposal.
-3. On a day without an attempt, click **Analyse nu starten** on the Dashboard: the page
-   returns at once with "Analyse gestart". Click again while it runs: "er is geen tweede
-   gestart". Wait for the Dashboard to show the outcome: success/skip with rejection counts
-   and topics, or a sanitized provider category such as `extraction_provider_error`.
-   Running the analysis consumes that night's attempt. Use a test runtime whose memory/logs
-   you may change; a real run sends permitted diagnostic text to Gemini.
+3. Click **Analyse nu starten**: it returns promptly. A simultaneous click is busy; after
+   completion another explicit same-day run is permitted. Manual runs do not consume the
+   scheduled date. A real run sends permitted diagnostic text to Gemini; use disposable logs.
 4. Judging whether the extracted habits are semantically right is human review in the
    habit topics, not a panel check.
+
+## Operational monitoring, restart and diagnostics
+
+Logs attach `LogRing` beside application stdout/journal logging, not console transcript
+output. Default retention is 2,000 records, at most 2,002 message characters each plus
+bounded source/severity metadata. Secrets, authorization/cookies and URL credentials/query
+strings are redacted before storage; inject exact known credential values too. Do not log
+conversation content or credentials in the first place. Responses contain at most 200 entries.
+Dedicon capability-host URLs retain only scheme/host and a redaction marker: paths
+themselves are access tokens and are never retained, even without a query string.
+Severity and case-insensitive text/logger search are bounded. Five-second cursor polling
+fetches only newer entries; a pause link freezes the cursor and disables refresh, resume
+returns to live bottom scrolling. Older pages remain subject to eviction. There is no
+per-client retained history or long-lived streaming buffer.
+Cursor links include a random ring identity. After process/ring replacement an old
+cursor resets to current recent logs instead of waiting for its previous sequence number.
+
+Playback state comes exclusively from the injected event-loop-owned runtime provider:
+host focus/players/identity/state/position/duration/queue, conversation and outage.
+Unknown/unavailable/stale fields remain labelled; browsing never changes listening.
+Dashboard includes outage/suspension. The panel, mission controls and memory worker must
+remain alive during suspension, subject to actual network reachability.
+
+Service shows startup-captured git version, PID, UTC start time and random process instance.
+Restart requires a fresh one-time instance-bound form and explicit interruption confirmation,
+same-origin POST and systemd supervision. Duplicate, superseded and stale forms cannot
+request a second restart. `202` is **accepted**, not completed. The injected callback must
+request normal orderly checkpoint/cleanup and exit status 75 (`Restart=on-failure`).
+Content restores paused and stale tools are not replayed. HTTP loss never proves success:
+the verification link compares the prior instance to the actual responder and displays
+its current version. Same instance/no response remains uncertain. A new instance proves
+only process replacement, not acoustic health or why that replacement occurred.
+
+Audio lists speech XVF3800 and hi-fi PCM2704 identities/availability. Only an explicit,
+fresh confirmed POST can request a test; load/reload/status/reconnect are silent.
+Signal: 2 seconds, 440 Hz sine, −20 dBFS peak, 20 ms fades, PCM16 little-endian;
+speech 16 kHz mono / hi-fi 44.1 kHz stereo. No fallback, loops or recovery retries.
+Admission is single-flight; content is checkpointed/paused and remains paused.
+Conversation/cues make tests busy; the injected host/HAL arbitration must fence new
+activations while rendering. Stop cancels the output; the adapter must silence before
+returning. The controller watchdog is 5 seconds plus bounded pause (2 seconds).
+Stop/close share one controller-owned shielded cleanup operation. Repeated requests
+and disconnected/cancelled HTTP waiters cannot recancel output cleanup or release its
+activation lease before the output adapter returns.
+Reported completed means output-reported frames, not proof of sound; partial frames or
+timeouts are uncertain. Confirm route/sound separately with the user present. This is not
+stereo, gapless, AEC, microphone or final acoustic qualification.
+
+Dashboard's explicit repair forms call `HabitAnalysis.repair_state()` or
+`MemoryWorker.repair_habit_state(today)` (Europe/Amsterdam date chosen by the runtime,
+never supplied by the browser). Repair claims no fabricated success. Habit repair keeps
+existing records and durably excludes all evidence through today. Busy/unavailable/uncertain
+results remain visible; after uncertainty wait and reload, do not blindly retry.
+
+Book records and `newspapers.md` are provider-owned projections. Only annotations outside
+managed blocks may be edited; managed bytes/marker edits, record resets and books-domain
+reset are refused by storage, not merely hidden buttons. Canonical correction belongs to
+validated provider/history operations with exact identity/current revision, not model tools.
+Regenerating a projection does not reset history; annotations remain separate.
+
+**Voortgang** (`/progress`), linked from Memory and managed records, offers canonical
+history corrections for the latest 100 exact displayed source items. It shows entity ID,
+kind, label, source version, completion and seconds; absent data stays unknown.
+Choose `unheard` or `completed` and explicitly confirm. Each submission uses a fresh
+one-time form bound to the displayed history revision and item allowlist. Concurrent
+player/history updates conflict rather than overwrite. Conflicts retain the proposed
+ID/revision/state and require refreshing; uncertain results warn against blind retry.
+No form invokes a model tool, memory progress writer, playback start or network operation.
+Without both provider callbacks the page is unavailable, not an independent fallback.
+
+### Runtime injection contract
+
+`AdminPanel(..., logs=LogRing, runtime_state=callable, service=ServiceInfo,
+request_restart=callable, diagnostics=AudioDiagnostics)` accepts these optional providers;
+missing providers display unavailable, never fabricated idle/success. `runtime_state()`
+executes on the event loop and returns a JSON-safe bounded mapping.
+Capture `ServiceInfo` once at startup with `capture_service_info(repository)`.
+Attach/remove `LogRing` with the runtime logging lifecycle; capture known secrets without
+printing them. `request_restart()` is synchronous, nonblocking and only signals shutdown.
+
+Canonical progress requires two **async** optional constructor callbacks:
+`progress_snapshot: Callable[[], Awaitable[dict[str, Any]]]` returns
+`{revision: int, items: [{entity_id, label, kind, completion, seconds, source_version?}],
+total?, truncated?}` from trusted provider/history only.
+`correct_progress: Callable[[str, int, str], Awaitable[dict[str, Any]]]` receives the
+exact displayed entity ID, expected revision and `unheard|completed`. It performs the
+provider's validated current-state correction and returns `status` (`ok`, `conflict`,
+`busy`, `unavailable`, `outcome_uncertain`, `partial_failure`). No source error payloads
+are rendered. The parent may wrap synchronous canonical history methods in async
+owner-loop adapters; callbacks must remain bounded and never play sound or do network I/O.
+
+
+`AudioDiagnostics(routes=..., conversation_active=..., pause_content=..., play_tone=...,
+activation_lock=shared_runtime_lock)` is event-loop-owned. `routes()` returns `RouteInfo`
+for `speech`/`hifi`; `conversation_active()` includes activation/model speech/cues.
+Pass the same `asyncio.Lock` used for wake activation. The controller holds it across
+content checkpoint/pause, the post-acquisition conversation recheck, rendering and output
+cancellation cleanup, releasing on every exit. A conversation that won the lock refuses
+the test before pause/render. Do not split acquire/release between injected callbacks.
+`await pause_content()` checkpoints/pauses content and must not reacquire that lock.
+`await play_tone(route, pcm, ToneFormat)` returns `ToneReport(outcome, rendered_frames, reason)`.
+It must exclusively lease HAL output, preserve XVF preflight, never use model/convergence
+queues, silence on cancellation, and report actual callback-consumed frames.
+Runtime cleanup must close diagnostics before HAL and close panel before memory.
+
+### Evidence limits
+
+Hermetic focused tests and a real local browser with temporary fake providers exercise
+forms/security/state transitions without physical playback. These do not establish tailnet
+isolation, actual output/audibility, durable hardware cleanup or live Gemini coexistence.
+Actual-Pi matched disabled/idle versus realistic browsing resource comparison remains an
+operator acceptance: record hardware/commit/config/workload/duration, steady/peak CPU/RSS,
+event-loop lag, capture drops, playback underruns/faults and browser responsiveness.
+Derive a practical budget from measured baseline/headroom; no invented passing thresholds.
+
+Local verification on 2026-11-16: 97 focused admin tests passed; ruff and strict pyright
+passed for admin plus the modified administrator backend. Managed Chromium exercised
+Dashboard suspension, actual fake playback fields, log filter/search, pause/resume,
+proposal acceptance retaining `~~~`, separate tentative removal, silent audio page/reload,
+confirmed fake hi-fi start/stop and confirmed fake restart. Restart stayed explicitly
+uncertain when the same instance returned. All files/providers were temporary; no HAL,
+physical playback, live Gemini, actual systemd restart or tailnet/device isolation was tested.
+
+Additional managed-Chromium `/progress` visual check used temporary fake canonical
+callbacks only: revision 7 displayed the exact source row, version, 12.5 seconds,
+`unheard` state and confirmation/select controls. Browsing/reload made no correction.
+Selecting/confirming `completed` returned `ok`; refreshing showed revision 8/completed.
+A second confirmed `unheard` proposal raced a simulated canonical update and rendered
+`conflict`, retaining exact ID/revision 8/state with no retry form; refresh showed
+revision 9 still completed. No HAL, audio/source/account calls or real provider were
+configured. Browser/fixture and temporary state were removed afterward.
+
+

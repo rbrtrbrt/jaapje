@@ -86,8 +86,13 @@ class LogTurn:
     status: str
     entries: tuple[LogEntry, ...]
     follows_heard_reply: bool
-    """The previous turn of the same session completed with assistant output:
-    a suggestion in it was heard, so this turn's user words may answer it."""
+    """The previous turn of the same session, with no ledger hole in between,
+    completed with assistant output that was rendered completely: a suggestion
+    in it may have been heard, so this turn's user words may answer it. Proves
+    no physical hearing, receipt or consent."""
+    rendered: bool = False
+    """Its single ``render_end`` record says its generated audio played out
+    uncut; absent (schema 1/2), unknown or interrupted rendering is not."""
 
     @property
     def is_evidence(self) -> bool:
@@ -95,9 +100,11 @@ class LogTurn:
 
     @property
     def heard_reply(self) -> bool:
-        """Completed (not interrupted) with assistant output."""
-        return self.status == "completed" and any(
-            e.role == "generated_not_heard" for e in self.entries
+        """Completed (not interrupted) with assistant output, rendered uncut."""
+        return (
+            self.status == "completed"
+            and self.rendered
+            and any(e.role == "generated_not_heard" for e in self.entries)
         )
 
 
@@ -158,6 +165,7 @@ def reconstruct_log(log: TranscriptLog) -> EvidenceLog:
             )
             ends = [e.status for e in group if e.event == "turn_end"]
             status = ends[0] if len(ends) == 1 else "unfinished"
+            renders = [e.render for e in group if e.event == "render_end"]
             if broken:
                 status = "incomplete_log"
                 damaged += 1
@@ -211,6 +219,7 @@ def reconstruct_log(log: TranscriptLog) -> EvidenceLog:
                 prior is not None
                 and prior[0].heard_reply
                 and not any(prior[1] < b <= first.sequence for b in breaks),
+                renders == ["completed"],
             )
             previous[session] = (turn, last.sequence)
             turns.append(turn)
@@ -237,7 +246,8 @@ attributes, speaker confusion, meta-extraction or contamination from another
 person's details.
 
 PROMPTED ANSWERS: A turn with follows_heard_reply=true directly follows, in the same
-session, a completed (not interrupted) turn with assistant output. If that output's
+session, a completed (not interrupted) turn whose assistant output was played out
+completely. If that output's
 generated_not_heard text made a suggestion, the user's answer in this turn (e.g.
 ja/nee) is evidence of accepting or declining it, read together with that suggestion
 as context. Cite the USER event id, never the assistant's, and list it in

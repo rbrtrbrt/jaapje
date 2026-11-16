@@ -1,37 +1,25 @@
-import functools
+import asyncio
 import math
-import os
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
-import test_memory
-from google.genai import types
-from test_agent import SimulatedPortAudio, make_agent
 
-from jaapje.agent import JaapjeAgent
 from jaapje.memory import (
+    ArticleProgress,
+    BookProgressSnapshot,
+    CurrentProgress,
+    EditionProgressSnapshot,
     MemoryStore,
     MemoryWorker,
-    SetNewspaperProgress,
-    UpdateBookProgress,
+    ProgressAnchor,
 )
-from jaapje.provenance import CallContext
-from jaapje.transcript import ConversationTranscript
+from jaapje.tools import create_registry, declarations
 
 NOW = datetime(2026, 10, 19, 8, 30, tzinfo=UTC)
-HEMEL = "De ontdekking van de hemel_Harry Mulisch.md"
-
-
-def at(moment: datetime) -> CallContext:
-    return CallContext(
-        input_at=moment,
-        run_id="run",
-        session_id="session",
-        turn_id="turn",
-        call_id="call",
-        actor="agent",
-    )
+TODAY = date(2026, 10, 19)
+HEMEL = "books/De ontdekking van de hemel_Harry Mulisch.md"
 
 
 def tree(root: Path) -> dict[str, bytes]:
@@ -54,402 +42,627 @@ def store(root: Path) -> MemoryStore:
     return store
 
 
-def book(
-    store: MemoryStore,
-    title: str = "De ontdekking van de hemel",
-    author: str = "Harry Mulisch",
-    chapter: float = 3,
-    position: float = 125,
-    moment: datetime = NOW,
-):
-    command = UpdateBookProgress(book=title, author=author, chapter=chapter, position=position)
-    return store.apply(command, at(moment))
+def book(revision: int = 1, **changes: object) -> BookProgressSnapshot:
+    snapshot = BookProgressSnapshot(
+        provider="passend_lezen",
+        revision=revision,
+        book_id="b-100",
+        edition_id="e-1",
+        artifact_id="a-1",
+        source_version="v1",
+        title="De ontdekking van de hemel",
+        author="Harry Mulisch",
+        state="in_progress",
+        anchor=ProgressAnchor(position_seconds=125.5, node_id="n3", node_label="Hoofdstuk 3"),
+        listened_at=NOW,
+    )
+    return replace(snapshot, **changes)  # type: ignore[arg-type]
 
 
-def paper(store: MemoryStore, source: str, day: str, article: str, moment: datetime = NOW):
-    command = SetNewspaperProgress(source=source, date=day, article_id=article)
-    return store.apply(command, at(moment))
+def article(article_id: str = "f1", state: str = "finished") -> ArticleProgress:
+    return ArticleProgress(
+        article_id=article_id,
+        source_version="s1",
+        artifact_id=f"audio-{article_id}",
+        title=f"Artikel {article_id}",
+        state=state,  # type: ignore[arg-type]
+    )
 
 
-def progress(store: MemoryStore, now: datetime = NOW) -> str:
-    prompt = store.session_context(now).prompt
-    return prompt[prompt.index("## Huidige voortgang") :]
+def edition(revision: int = 1, **changes: object) -> EditionProgressSnapshot:
+    snapshot = EditionProgressSnapshot(
+        provider="passend_lezen",
+        revision=revision,
+        publication="Trouw",
+        format="ekt",
+        edition_id="trouw-2026-10-19",
+        edition_date=TODAY,
+        source_version="s1",
+        articles=(article(),),
+        listened_at=NOW,
+    )
+    return replace(snapshot, **changes)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(
-    ("title", "author", "chapter", "position"),
-    [
-        ("", "Harry Mulisch", 1, 0),
-        ("   ", "Harry Mulisch", 1, 0),
-        ("..", "Harry Mulisch", 1, 0),
-        ("Boek/Deel 2", "Harry Mulisch", 1, 0),
-        ("Boek", "Harry\nMulisch", 1, 0),
-        ("Boek\x00", "Harry Mulisch", 1, 0),
-        ("Boek" * 70, "Harry Mulisch", 1, 0),
-        ("Boek", "Harry Mulisch", 0, 0),
-        ("Boek", "Harry Mulisch", -2, 0),
-        ("Boek", "Harry Mulisch", 1.5, 0),
-        ("Boek", "Harry Mulisch", math.nan, 0),
-        ("Boek", "Harry Mulisch", True, 0),
-        ("Boek", "Harry Mulisch", 1, -0.5),
-        ("Boek", "Harry Mulisch", 1, math.inf),
-        ("Boek", "Harry Mulisch", 1, math.nan),
-        ("Boek", "Harry Mulisch", 1, False),
-    ],
-)
-def test_book_progress_validation_rejects_without_writing(
-    store: MemoryStore, root: Path, title: str, author: str, chapter: float, position: float
-) -> None:
-    before = tree(root)
-
-    result = book(store, title, author, chapter, position)
-
-    assert result.status == "invalid_input"
-    assert "niets opgeslagen" in result.message
-    assert tree(root) == before
-
-
-@pytest.mark.parametrize(
-    ("source", "day", "article"),
-    [
-        ("NOS", "2026-10-19", "a1"),
-        ("De Telegraaf", "2026-10-19", "a1"),
-        ("Trouw", "2026-02-30", "a1"),
-        ("Trouw", "20261019", "a1"),
-        ("Trouw", "19-10-2026", "a1"),
-        ("Trouw", "2026-W43-1", "a1"),
-        ("Trouw", "2026-10-20", "a1"),
-        ("Trouw", "2026-10-12", "a1"),
-        ("Trouw", "2026-10-19", ""),
-        ("Trouw", "2026-10-19", "  "),
-        ("Trouw", "2026-10-19", "a1\n- article: a2"),
-        ("Trouw", "2026-10-19", "a" * 257),
-    ],
-)
-def test_newspaper_progress_validation_rejects_without_writing(
-    store: MemoryStore, root: Path, source: str, day: str, article: str
-) -> None:
-    before = tree(root)
-
-    result = paper(store, source, day, article)
-
-    assert result.status == "invalid_input"
-    assert tree(root) == before
-
-
-def test_book_record_is_created_then_resolved_by_title_and_author(
-    store: MemoryStore, root: Path
-) -> None:
-    created = book(store)
-    later = datetime(2026, 10, 19, 19, 5, 30, tzinfo=UTC)
-    rewound = book(store, "de ontdekking van de  HEMEL", "harry mulisch", 2, 17.25, later)
-
-    assert (created.status, created.record) == ("ok", f"books/{HEMEL}")
-    assert os.listdir(root / "books") == [HEMEL]
-    assert (rewound.status, rewound.record) == ("ok", f"books/{HEMEL}")
-    assert rewound.data == {
-        "book": "De ontdekking van de hemel",
-        "author": "Harry Mulisch",
-        "chapter": 2,
-        "position_seconds": 17.25,
-        "last_played_at": "2026-10-19T19:05:30+00:00",
+def test_no_model_facing_progress_writer_is_registered_or_declared() -> None:
+    names = {
+        declaration.name
+        for tool in declarations()
+        for declaration in tool.function_declarations or []
     }
-    assert (root / "books" / HEMEL).read_text() == (
-        "# De ontdekking van de hemel\n"
-        "- title: De ontdekking van de hemel\n"
-        "- author: Harry Mulisch\n"
-        "- chapter: 2\n"
-        "- position_seconds: 17.25\n"
-        "- last_played_at: 2026-10-19T19:05:30+00:00\n"
-    )
+    registry = create_registry(MemoryWorker(MemoryStore(Path("/nonexistent/memory"))))
+
+    for name in ("updateBookProgress", "setNewspaperProgress", "get_weather", "get_news"):
+        assert name not in names
+        assert registry.get(name) is None
 
 
-def test_other_editions_are_separate_books_never_guessed(store: MemoryStore, root: Path) -> None:
-    assert book(store).status == "ok"
-    assert book(store, "De ontdekking van de hemel (verkort)").status == "ok"
-    assert book(store, author="H. Mulisch").status == "ok"
+def test_base_tools_expose_only_time_and_the_closed_memory_surface() -> None:
+    names = {
+        declaration.name
+        for tool in declarations()
+        for declaration in tool.function_declarations or []
+    }
+    expected = {
+        "get_time", "setPreference", "setPersonality", "readMemory",
+        "setPersonFact", "addNote", "removeNote",
+    }
+    assert names == expected
+    registry = create_registry(MemoryWorker(MemoryStore(Path("/nonexistent/memory"))))
+    assert all(registry.get(name) is not None for name in expected)
+    assert registry.get("nrc_browse") is None
 
-    assert sorted(os.listdir(root / "books")) == [
-        "De ontdekking van de hemel (verkort)_Harry Mulisch.md",
-        "De ontdekking van de hemel_H. Mulisch.md",
-        HEMEL,
-    ]
 
-
-def test_reserved_filename_characters_round_trip_into_the_index(
+def test_book_snapshot_creates_one_record_holding_exact_provider_identity(
     store: MemoryStore, root: Path
 ) -> None:
-    first = book(store, "100% _Echt_", "#Anoniem")
-    again = book(store, "100% _echt_", "#anoniem", 4, 0)
+    result = store.apply_progress_snapshot(book(), NOW)
 
-    assert first.record == again.record == "books/100%25 %5FEcht%5F_%23Anoniem.md"
-    assert os.listdir(root / "books") == ["100%25 %5FEcht%5F_%23Anoniem.md"]
-    assert '(op aanvraag): "100% _Echt_" van #Anoniem' in store.session_context(NOW).prompt
-
-
-@pytest.mark.parametrize(
-    ("name", "title", "author"),
-    [
-        ("100% Liefde_Jan Jansen.md", "100% Liefde", "Jan Jansen"),
-        ("Foo%20Bar_Jan Jansen.md", "Foo%20Bar", "Jan Jansen"),
-        ("Het %5fboek_%2eJan.md", "Het _boek", ".Jan"),
-    ],
-)
-def test_caregiver_named_records_are_updated_in_place_not_duplicated(
-    store: MemoryStore, root: Path, name: str, title: str, author: str
-) -> None:
-    (root / "books" / name).write_text(f"# {title}\n")
-
-    result = book(store, title, author, 2, 30)
-
-    assert (result.status, result.record) == ("ok", f"books/{name}")
-    assert os.listdir(root / "books") == [name]
-    assert "- chapter: 2\n" in (root / "books" / name).read_text()
+    assert (result.status, result.record) == ("applied", HEMEL)
+    text = (root / HEMEL).read_text()
+    for line in (
+        "- book_id: b-100",
+        "- edition_id: e-1",
+        "- artifact_id: a-1",
+        "- source_version: v1",
+        "- revision: 1",
+        "- node_label: Hoofdstuk 3",
+        "- position_seconds: 125.5",
+    ):
+        assert line in text
+    assert store.session_context(NOW).conflicts == frozenset()
 
 
-def test_existing_record_keeps_pin_and_prose_and_changes_only_owned_values(
+def test_same_title_and_author_in_another_edition_stays_a_separate_record(
     store: MemoryStore, root: Path
 ) -> None:
-    path = root / "books" / f"_{HEMEL}"
-    original = (
-        "# De ontdekking van de hemel\r\nVoorgelezen door Jan.\r\n"
-        "- chapter:   3\r\n<!-- notitie -->\r\n- position_seconds: 125"
-    )
-    path.write_bytes(original.encode())
+    store.apply_progress_snapshot(book(), NOW)
+    other = store.apply_progress_snapshot(book(2, edition_id="e-2", artifact_id="a-9"), NOW)
 
-    result = book(store, chapter=3, position=90)
-
-    assert result.record == f"books/_{HEMEL}"
-    assert os.listdir(root / "books") == [f"_{HEMEL}"]
-    assert (
-        path.read_bytes()
-        == (
-            original.replace("125", "90") + "\r\n- last_played_at: 2026-10-19T08:30:00+00:00\r\n"
-        ).encode()
-    )
+    assert other.status == "applied"
+    assert other.record == "books/De ontdekking van de hemel_Harry Mulisch_e-2.md"
+    assert "- edition_id: e-1" in (root / HEMEL).read_text()
 
 
-@pytest.mark.parametrize(
-    ("files", "status"),
-    [
-        ({f"_{HEMEL}": "# x\n", HEMEL: "# x\n"}, "conflict"),
-        ({HEMEL: "# x\n- title: Het stenen bruidsbed\n"}, "conflict"),
-        ({HEMEL: "# x\n- chapter: 3\n- chapter: 4\n"}, "conflict"),
-        ({HEMEL: "# x\n- chapter: drie\n"}, "conflict"),
-        ({HEMEL: "# x\n- last_played_at: gisteren\n"}, "conflict"),
-        ({HEMEL: "# x\n- !!! chapter: 1\n"}, "protected"),
-        ({HEMEL: "# x\n- xxx chapter: 3\n"}, "protected"),
-    ],
-)
-def test_inconsistent_or_marked_book_records_are_never_overwritten(
-    store: MemoryStore, root: Path, files: dict[str, str], status: str
+def test_book_discovery_labels_encode_path_separators_without_changing_identity(
+    store: MemoryStore, root: Path
 ) -> None:
-    for name, text in files.items():
-        (root / "books" / name).write_text(text)
+    snapshot = book(title="Hemel/aarde", author="A\\B", edition_id="../other")
+
+    result = store.apply_progress_snapshot(snapshot, NOW)
+
+    assert result.status == "applied"
+    assert result.record == "books/Hemel%2Faarde_A%5CB.md"
+    text = (root / result.record).read_text()
+    assert "- edition_id: ../other\n" in text
+    assert "- title: Hemel/aarde\n" in text
+
+
+
+def test_unknown_book_author_is_preserved_without_inventing_a_name(
+    store: MemoryStore, root: Path
+) -> None:
+    snapshot = book(author=None)
+
+    result = store.apply_progress_snapshot(snapshot, NOW)
+
+    assert result.status == "applied"
+    prompt = store.session_context(NOW, CurrentProgress(books=(snapshot,))).prompt
+    assert "auteur onbekend" in prompt
+    assert "van None" not in prompt
+    assert "- author:" not in (root / result.record).read_text()
+
+
+def test_unversioned_newspaper_edition_keeps_exact_article_versions_without_invention(
+    store: MemoryStore, root: Path
+) -> None:
+    assert store.apply_progress_snapshot(edition(1, source_version=None), NOW).status == "applied"
+    updated = replace(article(), source_version="s2", artifact_id="new-audio")
+
+    assert store.apply_progress_snapshot(
+        edition(2, source_version=None, articles=(updated,)), NOW
+    ).status == "applied"
+
+    text = (root / "newspapers.md").read_text()
+    assert "- source_version:" not in text
+    assert "| f1 | s2 | new-audio |" in text
+
+
+def test_unheard_correction_without_artifact_clears_old_completion_and_position(
+    store: MemoryStore, root: Path
+) -> None:
+    store.apply_progress_snapshot(book(1, state="completed"), NOW)
+    path = root / HEMEL
+    path.write_text(path.read_text() + "Mijn aantekening.\n")
+    correction = book(
+        2, state="unheard", artifact_id=None, source_version=None, anchor=None,
+        origin="correction", correction_id="unheard-1",
+    )
+
+    result = store.apply_progress_snapshot(correction, NOW)
+
+    assert result.status == "applied"
+    text = path.read_text()
+    assert "- state: unheard\n" in text
+    assert "- position_seconds:" not in text and "- node_" not in text
+    assert "- artifact_id:" not in text and "- source_version:" not in text
+    assert "- correction_id: unheard-1\n" in text
+    assert text.endswith("Mijn aantekening.\n")
+    prompt = store.session_context(NOW, CurrentProgress(books=(correction,))).prompt
+    assert "niet beluisterd; positie onbekend" in prompt
+    assert "gecorrigeerd, niet per se beluisterd" in prompt
+
+
+def test_raw_book_identity_edit_rebuilds_from_exact_artifact_not_discovery_labels(
+    store: MemoryStore, root: Path
+) -> None:
+    store.apply_progress_snapshot(book(1), NOW)
+    path = root / HEMEL
+    path.write_text(path.read_text().replace("- book_id: b-100", "- book_id: caregiver") + "Eigen tekst.\n")
+
+    result = store.apply_progress_snapshot(book(2), NOW)
+
+    assert (result.status, result.record) == ("rebuilt", HEMEL)
+    assert len(list((root / "books").iterdir())) == 1
+    assert "- book_id: b-100\n" in path.read_text()
+    assert path.read_text().endswith("Eigen tekst.\n")
+
+def test_stale_equal_and_out_of_order_revisions_change_nothing(
+    store: MemoryStore, root: Path
+) -> None:
+    assert store.apply_progress_snapshot(book(5), NOW).status == "applied"
     before = tree(root)
 
-    assert book(store).status == status
+    assert store.apply_progress_snapshot(book(5), NOW).status == "unchanged"
+    assert store.apply_progress_snapshot(book(4, state="completed"), NOW).status == "stale"
+    differing = book(5, anchor=ProgressAnchor(position_seconds=1))
+    assert store.apply_progress_snapshot(differing, NOW).status == "conflict"
     assert tree(root) == before
 
 
-def test_article_marking_is_idempotent_and_papers_stay_distinct(
+def test_newer_revision_with_an_earlier_position_is_a_genuine_backward_seek(
     store: MemoryStore, root: Path
 ) -> None:
-    first = paper(store, "trouw", "2026-10-19", "art-1")
-    data = (root / "newspapers.md").read_bytes()
-    repeated = paper(store, "Trouw", "2026-10-19", "art-1")
+    store.apply_progress_snapshot(book(1), NOW)
 
-    assert (first.status, first.record) == ("ok", "newspapers.md")
-    assert first.data["source"] == "Trouw"
-    assert (repeated.status, repeated.revision) == ("ok", first.revision)
-    assert "stond al" in repeated.message
-    assert (root / "newspapers.md").read_bytes() == data
+    seek = book(2, anchor=ProgressAnchor(position_seconds=10, node_label="Hoofdstuk 1"))
+    assert store.apply_progress_snapshot(seek, NOW).status == "applied"
 
-    assert paper(store, "NRC", "2026-10-19", "art-1").status == "ok"
-    assert paper(store, "Trouw", "2026-10-18", "art-1").status == "ok"
-    assert paper(store, "Trouw", "2026-10-19", "art-2").status == "ok"
+    text = (root / HEMEL).read_text()
+    assert "- position_seconds: 10\n" in text
+    assert "Hoofdstuk 3" not in text
+
+
+def test_unknown_anchors_are_omitted_rather_than_invented(store: MemoryStore, root: Path) -> None:
+    store.apply_progress_snapshot(book(anchor=ProgressAnchor()), NOW)
+
+    text = (root / HEMEL).read_text()
+    assert "position_seconds" not in text and "node_" not in text
+
+
+def test_same_artifact_with_another_source_version_is_rejected_as_cross_version(
+    store: MemoryStore, root: Path
+) -> None:
+    store.apply_progress_snapshot(book(1), NOW)
+    before = tree(root)
+
+    assert store.apply_progress_snapshot(book(2, source_version="v2"), NOW).status == (
+        "cross_version"
+    )
+    assert tree(root) == before
+    new_artifact = book(3, artifact_id="a-2", source_version="v2")
+    assert store.apply_progress_snapshot(new_artifact, NOW).status == "applied"
+    assert "- artifact_id: a-2" in (root / HEMEL).read_text()
+
+
+def test_annotations_around_the_managed_block_are_preserved_byte_for_byte(
+    store: MemoryStore, root: Path
+) -> None:
+    store.apply_progress_snapshot(book(1), NOW)
+    path = root / HEMEL
+    head, tail = "# Mijn boek\r\nMooi begin!  \n\n", "\nAantekening: lees samen met Wim.\n  - !!! eigen\n"
+    path.write_bytes(head.encode() + path.read_bytes().split(b"\n", 2)[2] + tail.encode())
+
+    assert store.apply_progress_snapshot(book(2, state="completed"), NOW).status == "applied"
+
+    data = path.read_bytes()
+    assert data.startswith(head.encode()) and data.endswith(tail.encode())
+    assert b"- state: completed" in data
+
+
+def test_raw_edit_of_a_managed_field_is_a_surfaced_conflict_then_rebuilt(
+    store: MemoryStore, root: Path
+) -> None:
+    store.apply_progress_snapshot(book(7), NOW)
+    path = root / HEMEL
+    path.write_text(path.read_text().replace("- revision: 7", "- revision: 99") + "Notitie.\n")
+
+    assert store.session_context(NOW).conflicts == {"progress_edited:books"}
+
+    rebuilt = store.apply_progress_snapshot(book(8), NOW)
+    assert (rebuilt.status, rebuilt.reason) == ("rebuilt", "edited_projection")
+    assert "- revision: 8" in path.read_text() and path.read_text().endswith("Notitie.\n")
+    assert store.session_context(NOW).conflicts == frozenset()
+
+
+def test_unterminated_managed_block_is_never_rewritten(store: MemoryStore, root: Path) -> None:
+    store.apply_progress_snapshot(book(1), NOW)
+    path = root / HEMEL
+    path.write_text(path.read_text().replace("<!-- /jaapje:voortgang -->\n", ""))
+
+    assert "progress_malformed:books" in store.session_context(NOW).conflicts
+    before = tree(root)
+    assert store.apply_progress_snapshot(book(2), NOW).status == "conflict"
+    assert tree(root) == before
+
+
+def test_deleted_projection_is_rebuilt_from_the_next_snapshot(
+    store: MemoryStore, root: Path
+) -> None:
+    store.apply_progress_snapshot(book(3), NOW)
+    (root / HEMEL).unlink()
+
+    assert store.apply_progress_snapshot(book(4), NOW).status == "applied"
+    assert "- revision: 4" in (root / HEMEL).read_text()
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        book(schema=2),
+        book(-1),
+        book(listened_at=datetime(2026, 10, 19, 8, 30)),
+        book(title="Twee\nregels"),
+        book(book_id=""),
+        book(artifact_id="a|b"),
+        book(anchor=ProgressAnchor(position_seconds=math.nan)),
+        book(anchor=ProgressAnchor(position_seconds=-1)),
+        book(origin="correction"),
+        book(correction_id="c-1"),
+    ],
+)
+def test_invalid_snapshots_are_rejected_without_writing(
+    store: MemoryStore, root: Path, snapshot: BookProgressSnapshot
+) -> None:
+    before = tree(root)
+
+    assert store.apply_progress_snapshot(snapshot, NOW).status == "invalid"
+    assert tree(root) == before
+
+
+def test_correction_provenance_is_projected_and_not_called_listening(
+    store: MemoryStore, root: Path
+) -> None:
+    correction = book(2, state="completed", origin="correction", correction_id="corr-1")
+    store.apply_progress_snapshot(correction, NOW)
+
+    text = (root / HEMEL).read_text()
+    assert "- origin: correction" in text and "- correction_id: corr-1" in text
+    prompt = store.session_context(NOW, CurrentProgress(books=(correction,))).prompt
+    assert "gecorrigeerd, niet per se beluisterd" in prompt
+
+
+def test_editions_formats_and_repeated_fragment_ids_stay_distinct(
+    store: MemoryStore, root: Path
+) -> None:
+    assert store.apply_progress_snapshot(edition(1), NOW).status == "applied"
+    spoken = edition(2, format="spoken", edition_id="trouw-spoken-43")
+    nrc = edition(3, publication="NRC", edition_id="nrc-2026-10-19")
+    assert store.apply_progress_snapshot(spoken, NOW).status == "applied"
+    assert store.apply_progress_snapshot(nrc, NOW).status == "applied"
+
     text = (root / "newspapers.md").read_text()
-    assert text.endswith(
-        "## Trouw 2026-10-19\n- article: art-1\n- article: art-2\n\n"
-        "## NRC 2026-10-19\n- article: art-1\n\n"
-        "## Trouw 2026-10-18\n- article: art-1\n"
-    )
-    summary = progress(store)
-    assert "Trouw 2026-10-19: 2 artikel(en) gelezen, ID's: art-1, art-2." in summary
-    assert "NRC 2026-10-19: 1 artikel(en) gelezen, ID's: art-1." in summary
-    assert "2026-10-18" not in summary
+    assert text.count("| f1 | s1 |") == 3
+    for heading in ("## Trouw 2026-10-19 (ekt)", "## Trouw 2026-10-19 (spoken)", "## NRC"):
+        assert heading in text
+    assert store.apply_progress_snapshot(edition(1), NOW).status == "unchanged"
+
+
+def test_article_artifact_cannot_change_source_version_within_an_edition(
+    store: MemoryStore, root: Path
+) -> None:
+    store.apply_progress_snapshot(edition(1), NOW)
+    before = tree(root)
+    changed = replace(article(), source_version="s2")
+
+    result = store.apply_progress_snapshot(edition(2, articles=(changed,)), NOW)
+
+    assert result.status == "cross_version"
+    assert tree(root) == before
+    regenerated = replace(changed, artifact_id="new-audio")
+    assert store.apply_progress_snapshot(edition(3, articles=(regenerated,)), NOW).status == "applied"
 
 
 @pytest.mark.parametrize(
-    ("moment", "pruned", "kept"),
+    ("now", "accepted", "rejected"),
     [
-        # Autumn: 00:30 CET on 1 November is still 31 October in UTC.
-        (datetime(2026, 10, 31, 23, 30, tzinfo=UTC), "2026-10-25", "2026-10-26"),
-        # The same local day at 23:30 CET.
-        (datetime(2026, 11, 1, 22, 30, tzinfo=UTC), "2026-10-25", "2026-10-26"),
-        # Spring: 00:30 CEST on 4 April is still 3 April in UTC.
-        (datetime(2027, 4, 3, 22, 30, tzinfo=UTC), "2027-03-28", "2027-03-29"),
+        # 23:30 local on the day DST ends (CET, UTC+1): still 25 October.
+        (datetime(2026, 10, 25, 22, 30, tzinfo=UTC), date(2026, 10, 19), date(2026, 10, 18)),
+        # 00:30 local on 26 October: the horizon moved past 19 October.
+        (datetime(2026, 10, 25, 23, 30, tzinfo=UTC), date(2026, 10, 26), date(2026, 10, 19)),
+        # Spring forward: 00:30 CEST on 30 March is 22:30 UTC on 29 March.
+        (datetime(2026, 3, 29, 22, 30, tzinfo=UTC), date(2026, 3, 30), date(2026, 3, 31)),
     ],
 )
-def test_editions_outside_seven_local_calendar_days_are_pruned_on_write(
-    store: MemoryStore, root: Path, moment: datetime, pruned: str, kept: str
+def test_newspaper_horizon_is_seven_amsterdam_calendar_days_across_dst_and_midnight(
+    store: MemoryStore, root: Path, now: datetime, accepted: date, rejected: date
 ) -> None:
-    (root / "newspapers.md").write_text(
-        f"# Kranten\n\nMijn eigen uitleg.\n\n## Trouw {pruned}\n- article: oud\nopmerking\n\n"
-        f"## NRC {kept}\n- article: net\n"
-    )
+    assert store.apply_progress_snapshot(edition(1, edition_date=accepted), now).status == "applied"
+    before = tree(root)
 
-    result = paper(store, "NRC", kept, "nieuw", moment)
+    result = store.apply_progress_snapshot(edition(2, edition_date=rejected), now)
 
-    assert (result.status, result.data["pruned_editions"]) == ("ok", 1)
-    assert (root / "newspapers.md").read_text() == (
-        f"# Kranten\n\nMijn eigen uitleg.\n\n## NRC {kept}\n- article: net\n- article: nieuw\n"
-    )
+    assert result.status == "out_of_window"
+    assert tree(root) == before
 
 
-def test_malformed_or_rejected_newspaper_state_is_not_overwritten(
+def test_pruning_removes_only_old_managed_blocks_and_keeps_annotations(
     store: MemoryStore, root: Path
 ) -> None:
+    old = edition(1, edition_id="trouw-2026-10-13", edition_date=date(2026, 10, 13))
+    store.apply_progress_snapshot(old, NOW)
     path = root / "newspapers.md"
-    for text, status in (
-        ("# Kranten\n## Trouw 2026-10-19\n- article: a\n## Trouw 2026-10-19\n", "conflict"),
-        ("# Kranten\n## Trouw 2026-02-30\n- article: a\n", "conflict"),
-        ("# Kranten\n## Trouw 2026-10-19\n- xxx article: a1\n", "protected"),
-    ):
-        path.write_text(text)
-        assert paper(store, "Trouw", "2026-10-19", "a1").status == status
-        assert path.read_text() == text
+    path.write_text(path.read_text() + "\nMijn aantekening bij de krant.\n")
+
+    later = datetime(2026, 10, 20, 8, tzinfo=UTC)
+    current = edition(2, edition_id="trouw-2026-10-20", edition_date=date(2026, 10, 20))
+    assert store.apply_progress_snapshot(current, later).status == "applied"
+
+    text = path.read_text()
+    assert "2026-10-13" not in text
+    assert "## Trouw 2026-10-20 (ekt)" in text
+    assert "Mijn aantekening bij de krant.\n" in text
+    assert text.startswith("# Kranten\n")
 
 
-def test_current_book_is_the_latest_played_and_ties_are_surfaced(
+def test_summaries_come_from_trusted_current_progress_never_from_record_files(
     store: MemoryStore, root: Path
 ) -> None:
-    assert "Huidig boek: nog geen boek met opgeslagen voortgang." in progress(store)
-    evening = datetime(2026, 10, 18, 18, 42, tzinfo=UTC)
-    assert book(store, "Oud boek", "A", 9, 10, datetime(2026, 10, 1, tzinfo=UTC)).status == "ok"
-    assert book(store, moment=evening).status == "ok"
+    store.apply_progress_snapshot(book(1), NOW)
+    (root / "books" / "Zzz nieuwste_Iemand.md").write_text("# Laatst gewijzigd\n")
 
+    unknown = store.session_context(NOW).prompt
+    assert "Huidig boek: onbekend" in unknown
+    assert "Krant van vandaag (2026-10-19): onbekend" in unknown
+
+    current = CurrentProgress(books=(book(1),), newspapers=(edition(1),), focus="book")
+    prompt = store.session_context(NOW, current).prompt
     assert (
-        f'- Huidig boek: "De ontdekking van de hemel" van Harry Mulisch (books/{HEMEL}): '
-        "hoofdstuk 3, 125 seconden in het hoofdstuk, laatst gespeeld 2026-10-18 20:42."
-    ) in progress(store)
+        '- Huidig boek: "De ontdekking van de hemel" van Harry Mulisch: Hoofdstuk 3, '
+        "brontijd 2:05; laatst bijgewerkt 2026-10-19 10:30."
+    ) in prompt
+    assert "- Krant van vandaag (2026-10-19): Trouw (ekt): 1 artikel(en) uitgeluisterd." in prompt
+    assert "bied dan aan verder te gaan met het boek; begin pas nadat hij ja zegt" in prompt
+    assert "- revision:" not in prompt  # unpinned book body is not seeded
 
-    assert book(store, "Het stenen bruidsbed", "Harry Mulisch", 1, 0, evening).status == "ok"
-    summary = progress(store)
-    assert "Huidig boek onduidelijk" in summary
-    assert '"De ontdekking van de hemel"' in summary
-    assert '"Het stenen bruidsbed"' in summary
-    assert "Oud boek" not in summary
-    assert "kies niet zelf" in summary
+    none = store.session_context(NOW, CurrentProgress()).prompt
+    assert "- Huidig boek: geen boek in gebruik." in none
+    tie = store.session_context(NOW, CurrentProgress(books=(book(1), book(2, book_id="x")))).prompt
+    assert "Huidig boek onduidelijk" in tie
 
 
-def test_unreadable_progress_is_flagged_rather_than_silently_skipped(
+def test_pinned_book_bodies_stay_on_demand_while_trusted_summary_is_always_present(
     store: MemoryStore, root: Path
 ) -> None:
-    assert book(store, "Oud boek", "A", 9, 10, datetime(2026, 10, 1, tzinfo=UTC)).status == "ok"
-    (root / "books" / HEMEL).write_text("# x\n- last_played_at: gisteravond\n")
-    (root / "newspapers.md").write_bytes(b"# Kranten\n\xff\n")
+    store.apply_progress_snapshot(book(), NOW)
+    path = root / HEMEL
+    path.write_text(path.read_text() + "Privé-aantekening over dit boek.\n")
+    pinned = root / "books" / f"_{path.name}"
+    path.rename(pinned)
 
-    context = store.session_context(NOW)
-    summary = progress(store)
+    prompt = store.session_context(NOW, CurrentProgress(books=(book(),))).prompt
 
-    assert '- Huidig boek: "Oud boek" van A' in summary
-    assert f"De voortgang van books/{HEMEL} is onleesbaar" in summary
-    assert "newspapers.md kon niet gelezen worden" in summary
-    assert {"progress:books", "unreadable:newspapers.md"} <= context.conflicts
+    assert '- Huidig boek: "De ontdekking van de hemel"' in prompt
+    assert "Privé-aantekening" not in prompt
+    assert "- artifact_id:" not in prompt
+    assert "Privé-aantekening" in store.read(f"books/{pinned.name}").data["text"]
+
+
+def test_projection_failure_is_visible_in_health_and_never_raises(root: Path) -> None:
+    store = MemoryStore(root)
+    assert store.initialize(NOW).status == "ok"
+    (root / "books").rename(root / "books-old")
+    (root / "books").symlink_to(root / "books-old")
+    worker = MemoryWorker(store, clock=lambda: NOW)
+
+    async def scenario() -> tuple[str, dict[str, object]]:
+        try:
+            result = await asyncio.wrap_future(worker.submit_progress(book()))
+            return result.status, worker.snapshot()
+        finally:
+            await worker.close()
+
+    status, health = asyncio.run(scenario())
+
+    assert status == "unavailable"
+    assert health["state"] == "degraded"
+    assert health["failures"] == {"projection": "unsafe_path"}
+    assert health["projection_failures"] == 1
+
+
+def test_worker_rebuilds_summaries_from_the_progress_source_on_every_connection(
+    store: MemoryStore,
+) -> None:
+    worker = MemoryWorker(store, clock=lambda: NOW)
+    states = iter([CurrentProgress(), CurrentProgress(books=(book(),))])
+    worker.set_progress_source(lambda: next(states))
+    provide = worker.instruction_provider("Basis")
+
+    async def scenario() -> tuple[str, str]:
+        try:
+            return await provide(), await provide()
+        finally:
+            await worker.close()
+
+    first, second = asyncio.run(scenario())
+
+    assert "- Huidig boek: geen boek in gebruik." in first
+    assert '- Huidig boek: "De ontdekking van de hemel"' in second
+
+
+def test_failing_progress_source_degrades_to_unknown_summaries(store: MemoryStore) -> None:
+    worker = MemoryWorker(store, clock=lambda: NOW)
+
+    def broken() -> CurrentProgress:
+        raise RuntimeError("provider down")
+
+    worker.set_progress_source(broken)
+
+    async def scenario() -> str:
+        try:
+            return await worker.instruction_provider("Basis")()
+        finally:
+            await worker.close()
+
+    assert "Huidig boek: onbekend" in asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("edit", ["title", "revision"])
+def test_raw_projection_edit_never_allows_delayed_or_cross_version_snapshot_to_roll_back(
+    store: MemoryStore, root: Path, edit: str
+) -> None:
+    store.apply_progress_snapshot(book(7), NOW)
+    path = root / HEMEL
+    text = path.read_text()
+    text = text.replace("- title: De ontdekking van de hemel", "- title: Bewerkte titel") if edit == "title" else text.replace("- revision: 7", "- revision: 99")
+    path.write_text(text + "Eigen aantekening.\n")
+    before = tree(root)
+
+    assert store.apply_progress_snapshot(book(4), NOW).status == "stale"
+    assert tree(root) == before
+    assert store.apply_progress_snapshot(book(8, source_version="another-source"), NOW).status == "cross_version"
+    assert tree(root) == before
+    assert store.apply_progress_snapshot(book(8), NOW).status == "rebuilt"
+    assert "- revision: 8\n" in path.read_text()
+    assert path.read_text().endswith("Eigen aantekening.\n")
+
+
+@pytest.mark.parametrize("loss", ["file", "corrupt", "directory"])
+def test_initialized_projection_ordering_state_loss_refuses_only_projection(
+    store: MemoryStore, root: Path, loss: str
+) -> None:
+    import shutil
+
+    store.apply_progress_snapshot(book(7), NOW)
+    state = root / ".state" / "progress.md"
+    if loss == "corrupt":
+        state.write_bytes(b"# \xff damaged")
+    elif loss == "directory":
+        shutil.rmtree(root / ".state")
+    else:
+        state.unlink()
+    before = (root / HEMEL).read_bytes()
+    restarted = MemoryStore(root)
+
+    result = restarted.apply_progress_snapshot(book(8), NOW)
+
+    assert result.status == "unavailable"
+    assert result.reason in {"progress_state_missing", "progress_state_corrupt"}
+    assert (root / HEMEL).read_bytes() == before
+    assert restarted.read(HEMEL).status == "ok"
+
+
+def test_raw_newspaper_identity_edit_recovers_exact_article_artifacts_without_duplicates(
+    store: MemoryStore, root: Path
+) -> None:
+    original = edition(7)
+    assert store.apply_progress_snapshot(original, NOW).status == "applied"
+    path = root / "newspapers.md"
+    data = path.read_bytes().replace(
+        f"- edition_id: {original.edition_id}".encode(), b"- edition_id: caregiver"
+    )
+    annotation = b"\r\nEigen aantekening.  \r\n"
+    path.write_bytes(data + annotation)
+
+    result = store.apply_progress_snapshot(edition(8), NOW)
+
+    assert result.status == "rebuilt"
+    updated = path.read_bytes()
+    assert updated.count(b"<!-- jaapje:voortgang -->") == 1
+    assert f"- edition_id: {original.edition_id}".encode() in updated
+    assert b"- edition_id: caregiver" not in updated
+    assert updated.endswith(annotation)
+
+
+def test_chapter_progress_preserves_exact_scope_owner_and_node_identity(
+    store: MemoryStore, root: Path
+) -> None:
+    chapter = book(
+        scope="chapter", owner_book_id="owner-book", book_id="node-3", edition_id="owner-book",
+        title="Derde fragment", author=None,
+        anchor=ProgressAnchor(node_id="node-3", position_seconds=12),
+    )
+
+    result = store.apply_progress_snapshot(chapter, NOW)
+
+    assert result.status == "applied"
+    text = (root / result.record).read_text()
+    for line in (
+        "- scope: chapter", "- owner_book_id: owner-book", "- book_id: node-3",
+        "- edition_id: owner-book", "- node_id: node-3", "- title: Derde fragment",
+    ):
+        assert line in text
+    prompt = store.session_context(NOW, CurrentProgress(books=(chapter,))).prompt
+    assert 'hoofdstuk/fragment "Derde fragment"' in prompt
+    assert "owner-book" in prompt
+
+
+def test_completed_chapter_never_reports_the_whole_book_completed(store: MemoryStore) -> None:
+    chapter = book(scope="chapter", owner_book_id="owner-book", state="completed")
+
+    prompt = store.session_context(NOW, CurrentProgress(books=(chapter,))).prompt
+
+    assert "fragment afgerond" in prompt
+    assert "voortgang van het hele boek onbekend" in prompt
+    assert ": uit;" not in prompt
 
 
 @pytest.mark.parametrize(
-    "fields",
-    [
-        "- chapter: 3\n- chapter: 4\n",
-        "- chapter: drie\n",
-        "- position_seconds: -5\n",
-        "- position_seconds: 1\n- position_seconds: 2\n",
-    ],
+    "scope,owner",
+    [("chapter", None), ("chapter", ""), ("chapter", "owner\ninjected"), ("article", "owner")],
 )
-def test_malformed_chapter_or_position_is_flagged_not_shown_as_unknown(
-    store: MemoryStore, root: Path, fields: str
+def test_invalid_chapter_scope_or_missing_owner_never_creates_a_projection(
+    store: MemoryStore, root: Path, scope: str, owner: str | None
 ) -> None:
-    (root / "books" / HEMEL).write_text(f"# x\n{fields}- last_played_at: {NOW.isoformat()}\n")
+    before = tree(root)
 
-    context = store.session_context(NOW)
+    result = store.apply_progress_snapshot(book(scope=scope, owner_book_id=owner), NOW)
 
-    assert "Huidig boek: nog geen boek met opgeslagen voortgang." in context.prompt
-    assert f"De voortgang van books/{HEMEL} is onleesbaar" in context.prompt
-    assert "hoofdstuk onbekend" not in context.prompt
-    assert "positie onbekend" not in context.prompt
-    assert "progress:books" in context.conflicts
+    assert result.status == "invalid"
+    assert tree(root) == before
 
 
-def test_summaries_load_unpinned_progress_without_seeding_book_bodies(
+def test_book_and_chapter_scope_have_independent_records_and_revision_ordering(
     store: MemoryStore, root: Path
 ) -> None:
-    assert book(store).status == "ok"
-    path = root / "books" / HEMEL
-    path.write_text(path.read_text() + "Geheime aantekening van de dochter.\n")
-    assert paper(store, "Trouw", "2026-10-19", "a1").status == "ok"
+    assert store.apply_progress_snapshot(book(7), NOW).status == "applied"
+    chapter = book(1, scope="chapter", owner_book_id="owner-book", artifact_id="chapter-artifact")
 
-    prompt = store.session_context(NOW).prompt
+    projected = store.apply_progress_snapshot(chapter, NOW)
 
-    assert f"- books/{HEMEL} (op aanvraag)" in prompt
-    assert "Geheime aantekening" not in prompt
-    assert "- title:" not in prompt
-    assert "Huidig boek: " in prompt
-    assert "Trouw 2026-10-19: 1 artikel(en) gelezen" in prompt
-    tomorrow = datetime(2026, 10, 19, 22, 30, tzinfo=UTC)
-    assert "Krant van vandaag (2026-10-20): nog geen artikelen gelezen." in progress(
-        store, tomorrow
-    )
-
-
-def test_live_reconnect_context_shows_both_progress_updates(
-    monkeypatch: pytest.MonkeyPatch, root: Path
-) -> None:
-    def fixed_agent(monkeypatch: pytest.MonkeyPatch, pa: SimulatedPortAudio) -> JaapjeAgent:
-        agent = make_agent(monkeypatch, pa)
-        agent.transcript = ConversationTranscript(None, clock=lambda: NOW)
-        return agent
-
-    monkeypatch.setattr(test_memory, "make_agent", fixed_agent)
-    monkeypatch.setattr(
-        test_memory, "MemoryWorker", functools.partial(MemoryWorker, clock=lambda: NOW)
-    )
-
-    instructions, results, health = test_memory.run_live(
-        monkeypatch,
-        root,
-        [
-            (
-                "Ik ben bij hoofdstuk 3, ongeveer twee minuten erin, en lees het NRC-artikel",
-                [
-                    types.FunctionCall(
-                        name="updateBookProgress",
-                        id="book",
-                        args={
-                            "book": "De ontdekking van de hemel",
-                            "author": "Harry Mulisch",
-                            "chapter": 3,
-                            "position": 125,
-                        },
-                    ),
-                    types.FunctionCall(
-                        name="setNewspaperProgress",
-                        id="paper",
-                        args={"source": "NRC", "date": "2026-10-19", "articleId": "nrc-42"},
-                    ),
-                ],
-            )
-        ],
-    )
-
-    assert [result["status"] for result in results] == ["ok", "ok"]
-    assert health["writes"] == 2
-    first, second = instructions
-    assert "Huidig boek: nog geen boek met opgeslagen voortgang." in first
-    assert "Krant van vandaag (2026-10-19): nog geen artikelen gelezen." in first
-    assert (
-        f'Huidig boek: "De ontdekking van de hemel" van Harry Mulisch (books/{HEMEL}): '
-        "hoofdstuk 3, 125 seconden in het hoofdstuk, laatst gespeeld 2026-10-19 10:30."
-    ) in second
-    assert "NRC 2026-10-19: 1 artikel(en) gelezen, ID's: nrc-42." in second
+    assert projected.status == "applied"
+    assert projected.record != HEMEL
+    assert "- revision: 7\n" in (root / HEMEL).read_text()
+    assert store.apply_progress_snapshot(book(8), NOW).status == "applied"
+    assert store.apply_progress_snapshot(chapter, NOW).status == "unchanged"
+    assert "- revision: 1\n" in (root / projected.record).read_text()

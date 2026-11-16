@@ -1,275 +1,131 @@
-# Memory release acceptance (#31 §11, #57)
+# R1 memory, runtime and administration evidence (#93)
 
-Operator checklist for the memory system built in #42–#56 and #32. For each release
-scenario of #31 §11 and its Testing Decisions it lists what automated tests already
-prove, which throwaway smokes were run during implementation (from the ticket notes),
-and the device or live-speech steps that remain, with the expected observations.
+This is the integration evidence ledger, not a declaration that R1 is acoustically qualified. Current authority is [#67](https://github.com/rbrtrbrt/jaapje/issues/67) and owner issues #68–#94. Full memory/habits and memory/preferences/mission administration are R1; older “later release” descriptions do not narrow them.
 
-**Status:** none of the device/live-speech steps below has been run as part of this
-checklist. Record each outcome, its date, the commit, the Live model and any limits as a
-comment on #57. A hermetic test or a synthetic-log run is not evidence of live recall,
-Dutch ASR quality or semantic extraction quality.
+## Working release: 2026-11-16
 
-## Setup on the device
+Implementation is on branch `r1` in `/home/robert/jaapje-r1`, not installed over the user's existing checkout. Hardware: Raspberry Pi 4, arm64 Linux, XVF3800 enumerated, SSD mounted at `/mnt/ssd`; ALSA also reports a USB Composite Device, which is not independently verified here as an audible PCM2704 route. No live microphone recording, speaker playback, reboot, physical USB replug or service installation was authorized/performed by this implementation session.
 
-1. Work on a disposable memory root, or back up the real one first
-   (`cp -a memory memory.bak-$(date +%F)`, including `memory/.state`).
-2. Start the learning deployment:
+Historical evidence below is retained with its scope. Unfinished integration, mock-output tests and source discovery are never promoted to current physical acceptance. No owner issue should close solely because its historical component tests passed.
 
-   ```bash
-   task start -- --input-device XVF3800 --output-device XVF3800 \
-     --diagnostic-log-dir /mnt/ssd/jaapje/logs --diagnostic-mount /mnt/ssd
-   ```
+### Current implementation evidence
 
-   Add `--memory-root`/`--memory-state-dir` for a disposable root. Check the startup
-   log for the admin panel line `[Beheer] Paneel op http://100.x.y.z:8080/ (tailscale0)`.
-3. Observe with: the memory files (or the panel's **Geheugen**/**Voorkeuren** pages),
-   the `[Health]` lines (`memory`, `transcript`, `habit_analysis`), and the
-   diagnostic log's `tool_call`/`tool_result` records
-   (`jq 'select(.event=="tool_call" or .event=="tool_result")'`
-   over `/mnt/ssd/jaapje/logs/diagnostic-*.jsonl`).
-4. "Reconnect" below means: end the Live session (Ctrl+C) and start again, so the
-   next connection gets freshly assembled context.
+| Component | Build/evidence | Scope and limit |
+| --- | --- | --- |
+| Merged memory/admin baseline | `da2f570`, merged published `addin-memory` through `9b280b9` with `main` | Merge worker reported 1,027 pytest passes, ruff success and zero pyright errors; baseline only, before current-contract deltas |
+| Music vocabulary | `b206796`, incorporates published `music-playback` documentation | Vocabulary/privacy rationale, not music playback |
+| Host arbitration/outage/assets | `a0e31da`; component worker reported 61 focused cases, ruff/pyright clean | Start fencing, grace/probe/announcement policy; runtime wiring and actual acoustic timing are separate |
+| Stored-CD catalog | `aabb719`; catalog worker reported 69 focused cases, ruff/pyright clean | Synthetic FLAC/MP3/M4A-AAC tags, selections and durable emission-fed recency; no real administrator library or physical hi-fi output |
+| Supervisor template | `deploy/jaapje@.service`; `systemd-analyze verify` exited 0 | Actual systemd parser accepted the unit; not installed or started, so sandbox/start/restart/mount-failure behavior is not a deployed pass |
+| Passend Lezen source/core/local reading | Reviewed source fixes `464e54a`; subsequent core/player/authentication regressions exercised | Complete local artifacts, source identities, mutation uncertainty, cancellation, access revocation and render-derived checkpoints; real personal DAISY delivery remains blocked by upstream preparation failures |
+| Activation and process composition | Local capture, one Live per wake, content/settings/progress/admin assembly, reviewed failure regressions | No automatic replay; closing-cue/capture/cleanup failures fence starts; no actual acoustic/continuous-use qualification |
+| Memory/learning | Store worker reported 474 focused cases; chapter/order suite 52; parent projection adapter 11 | State-loss markers, explicit repairs, provider-only managed fields and real-worker result handling; selected real-user-log semantic quality remains unverified |
+| Administration | Actual Chromium with temporary fake canonical callbacks, plus hermetic security/concurrency regressions | New progress UI showed successful revision update and retained stale proposal/conflict; no deployed tailnet, real restart or audible diagnostics |
+| Actual Live declaration setup | `gemini-3.8-live`, SDK `2.18.0`, all 23 declarations accepted; both client handles closed | Bounded setup only; no microphone/user-content/tool requests, playback or billing measurement |
+| Cached wake harness | All parity/reset/latency/recorded-clip checks passed; 10/10 wake clips, zero false positives over 125 TV frames | Existing recordings, not live recall/soak; median full 387.0 ms, cached 54.7 ms under concurrent check workload |
+| Current selective-context measurement | Synthetic 73-record fixture: 36 people (6 pinned), 24 notes, one canonical book and 12 fixed topics; memory section 12,359 characters | Worker context median 22.900 ms over 20 samples; lookup 2.994 ms over 50; verified pinned inclusion, unpinned omission/on-demand read and provider-current book; not a full-system token count or cost claim |
+| Final non-acoustic repository checks | `task lint`, `task typecheck`, `task test`: all passed; **1,902 pytest cases**, 305.99 s, two dependency/intentional-fixture warnings | Strict pyright: zero errors/warnings; `task test-audio` and the acoustic part of `task check` were intentionally not run while the user was AFK |
 
-## Measurements (2026-10-20, Raspberry Pi 4, `addin-memory`)
+**Test-first process limit:** initial host/catalog workers drafted implementation before tests despite the requested TDD order. Host worker reported six deliberate mutation probes. Neither those probes nor later passing tests establish historical red-before-green. Subsequent changes require a failing behavioral test before the corresponding implementation. Reviews must inspect test assertions as well as production code; names alone are not coverage.
 
-A throwaway script (deleted afterwards) built a temporary memory root through the
-public `MemoryStore` commands: 12 people (3 pinned), 6 books, 40 notes (20 pinned),
-6 preference topics with three explicit settings, 6 habit topics with 1–3 evidence
-lines each plus one `!!!` and one `xxx` line, today's newspaper edition, the starter
-attribute registry; 72 Markdown files. It used the repository's `personality.txt`
-(934 characters).
+Reviews covered production and tests. Corrected misleading tests included alias-based playback-state comparison, missing hi-fi tone assertions, fake player callbacks hiding reentrant completion, fake checkpoint cadence hiding >5 s replay, and fake memory-result status hiding the real `ProjectionResult` contract. The integrated suite also exposed a same-basename provider collection collision; the new provider test package is explicitly namespaced.
 
-| Quantity | Result |
-|---|---|
-| Memory section of the instruction | 14,154 characters (pinned bodies ≈5.7k, filename index ≈4.9k, rules/policy ≈2.2k, progress summaries ≈0.4k) |
-| Full system instruction (personality + memory) | 15,090 characters, ≈3.8k tokens estimated as characters/4 (not counted by a tokenizer) |
-| Context assembly, `MemoryStore.session_context` | median 14–16 ms, p95 16–24 ms (2 runs × 100) |
-| Context assembly through `MemoryWorker.instruction_provider` | median 15–16 ms, p95 17–20 ms |
-| `readMemory` through `MemoryWorker.read` | median 0.8–1.8 ms, p95 ≤ 2.3 ms, max 5.6 ms (person, book, note, habit topic; 200 reads each) |
+The final scoped reviewer found no remaining hard findings in the last shared-settings authorization/revision-guard delta and its tests. This is review evidence, not a guarantee of absence of defects. Actual Live/TTS workload usage and billed-cost extrapolation remain #94 acceptance: the declaration handshake and synthetic prompt measurement do not establish them.
 
-#44 measured 10.5k characters and 4.4 ms on 71 files before people, notes, progress and
-habit sections existed. Local filesystem work stays negligible next to a model round
-trip; the real cost of an unpinned lookup is the extra Gemini tool exchange, which only
-a live session can measure (see L2).
+### Branch reuse and cutover
 
-## Scenarios from #31 §11
+| Owner issues | Relevant existing branches/artifacts | Integration decision |
+| --- | --- | --- |
+| #68–#72 | `main`, `transplant-aec-poc`, wake/spike branches and recorded fixtures | Preserve capture/gate/cue/preflight/convergence foundations and pinned cached models; replace reconnect ownership with explicit activation, not historical acoustic acceptance |
+| #73–#76 | `main` Passend Lezen recon/schema; standalone NRC from the source-control lineage | Use authenticated Passend Lezen contracts and authorized reader; retain NRC separately without an R1 fallback |
+| #77–#78 | `music-playback` at `09966c6` | Reuse published vocabulary/privacy/specification; no existing player delivery was claimed by that branch |
+| #79–#87 | `addin-memory` through `9b280b9`, merged by `da2f570` | Reuse tested store/learning substrate, then migrate authority, state-loss and current-contract behavior; remove legacy voice progress writers |
+| #88–#92 | Existing memory/admin implementation and main audio lifecycle | Reuse the panel thread/security/worker design; add actual runtime ports rather than a second service |
+| #93–#94 | Published runbooks/ADRs, `main`, `website-control` operational context | Reconcile current R1 boundaries and private roots; no checkout/service/device changes on the user's deployed instance |
 
-### S1 — Fallbacks, reconnect, ambiguity, pinning and renames
+The branch ref inventory was checked again before delivery. Integration uses the separate `r1` worktree; the user's existing checkout and uncommitted files were left untouched.
 
-- **Automated:** `tests/test_memory.py`
-  (`test_fresh_install_uses_fallbacks_without_storing_them`,
-  `test_unpinned_preference_survives_reconnect_and_is_read_on_demand`,
-  `test_live_session_write_is_in_the_rebuilt_context_after_reconnect`,
-  `test_context_seeds_only_pinned_bodies_and_indexes_every_record`,
-  `test_empty_and_unloaded_domains_render_differently`,
-  `test_unpinned_defaults_seed_their_path_and_read_instruction_not_settings`);
-  `tests/test_memory_people.py` (`test_ambiguous_names_and_relationships_never_pick_or_mutate`,
-  `test_full_name_alias_and_relationship_update_the_same_pinned_record`,
-  `test_simulated_live_fact_is_read_back_after_reconnect`);
-  `tests/test_memory_renames.py` (`test_identity_changes_rename_the_record_keeping_pin_and_contents`,
-  `test_external_renames_and_pin_toggles_are_visible_on_the_next_read`,
-  `test_administrator_pins_and_unpins_any_record_keeping_its_bytes`);
-  `tests/test_memory_progress.py` (`test_current_book_is_the_latest_played_and_ties_are_surfaced`).
-- **Smokes done:** #48 integration smoke on the public `MemoryStore` (registry writes,
-  updating a caregiver-named book with a literal `%` without duplication).
-- **Remaining (live speech):** L1–L9 below.
+### External effects and privacy
 
-### S2 — Storage failures, caregiver edits, interrupted renames
+The account was used for real authenticated source verification, not just fixtures. Exactly one narrated title was borrowed and subsequently returned; the source worker reported read-after-write confirmation and a final shelf matching its initial two loans. The initial worker made seven `createZip` preparation probes with HTTP 500/no completion; cancellation of another worker's in-flight preparation leaves a possible eighth dispatch/outcome unknown. No complete personal ZIP/download was observed. Quota/charge effects are not known: do not blindly retry preparation. A denied unauthenticated empty-body wish probe was also attempted by the predecessor despite the no-live-wish-mutation instruction; it returned HTTP 400/access denied, not evidence of a successful wish mutation.
 
-- **Automated:** `tests/test_memory.py` (`test_failure_before_replacement_reports_nothing_changed`
-  with injected `EIO`/`ENOSPC`, `test_failure_after_replacement_reports_uncertain_outcome`
-  with `EIO` on the directory fsync,
-  `test_cooperative_advisory_lock_blocks_writes`,
-  `test_worker_timeouts_report_truthfully_and_bar_mutations_until_settled`,
-  `test_symlinked_records_are_refused`);
-  `tests/test_memory_renames.py` (`test_a_crash_at_each_rename_step_is_diagnosed_and_recovered_at_startup`,
-  `test_storage_failures_during_a_rename_are_reported_truthfully_and_recovered`,
-  `test_an_edit_during_a_rename_leaves_a_pending_intent_that_blocks_only_its_domain`,
-  `test_a_caregiver_edit_between_plan_and_publish_is_a_conflict_without_overwrite`);
-  `tests/test_memory_habit_merge.py` (`test_partial_multi_topic_failure_is_reported_and_replay_safe`,
-  `test_a_caregiver_edit_during_extraction_invalidates_the_plan`);
-  `tests/test_admin_editor.py` (stale-revision and deadline tests).
-- **Not covered by a dedicated test:** a read-only, missing or truly full memory root on
-  the device filesystem (`ENOSPC`/`EIO` are injected in tests). Health never shows the
-  storage category (`storage_denied` etc.); it reports `failures.initialize: unavailable`
-  and `failures.write: write_unavailable`, while the tool result's Dutch message states
-  the cause.
-- **Remaining (device; steps 1 and 3 need a spoken request):**
-  1. Start once on a disposable root so the skeleton exists, stop, `chmod -R a-w` that
-     root and start again → startup cannot open `memory/.lock`, so health shows
-     `memory` degraded with `failures.initialize: unavailable`; voice keeps working. Ask
-     Jaapje to store a preference → it says it could not store it and why, nothing changes
-     on disk, and health adds `failures.write: write_unavailable`. Restore permissions
-     and restart → health is `ready` again (a successful write alone does not clear the
-     startup failure).
-  2. Delete the disposable root and start → the skeleton is recreated (missing parent
-     directories too; empty domains, starter registry, no fictional records). Then point
-     `--memory-root` below a directory the runtime account cannot write (e.g. a
-     root-owned `/opt/jaapje-test/`) → health shows `failures.initialize: unavailable`
-     and voice still works; a voice write is refused truthfully
-     (`failures.write: write_unavailable`).
-  3. While Jaapje runs, `flock memory/.lock sleep 30` and ask it to store a preference →
-     Jaapje says the memory is busy; nothing is written.
+The source worker observed fresh authoritative latest-edition discovery for both daily EKT publications and complete typed extraction of one article from each on 2026-11-16. This is source-worker evidence, not newspaper TTS, private-text external-processing consent, narrated-book delivery or repeated-day reliability. Real EKT bodies use encryption in the authorized Dedicon reader. Python decryption/key reverse-engineering is deliberately not implemented: headless authorized-reader rendering is the selected acquisition route.
 
-### S3 — Replay, partial publication, corroboration, pending lines
+Private article bodies, cookies, credentials, downloaded content and capability URLs must not appear in this ledger, test fixtures, public issue comments or health. Any generated narration must have the required source rights, external-processing permission and spending authorization. Synthetic announcement-generation permission is not blanket permission to upload private subscriber articles.
 
-- **Automated:** `tests/test_memory_habit_merge.py`
-  (`test_a_replayed_day_or_overlapping_window_does_not_double_count`,
-  `test_partial_multi_topic_failure_is_reported_and_replay_safe`,
-  `test_three_dates_corroborate_one_challenger_without_deleting_either_line`,
-  `test_three_same_day_events_or_different_alternatives_do_not_supersede`,
-  `test_corroboration_never_supersedes_a_protected_predecessor`);
-  `tests/test_memory_habits.py` (`test_session_context_shows_caregiver_habits_but_not_rejected_or_pending_lines`);
-  `tests/test_habit_analysis.py` (`test_scheduled_fixture_visible_in_next_connection_and_replay_deduplicated`,
-  `test_partial_publication_counts_once_and_persists_topic_results`).
-- **Remaining:** none beyond the real-log run in S5; this logic is deterministic.
+## Current ownership and invariants
 
-### S4 — Markers, protection, semantic assessments, metadata, resets
+- **Model-callable memory surface:** exactly `readMemory` plus five domain mutations: `setPersonFact`, `setPreference`, `setPersonality`, `addNote`, `removeNote`. `recordHabit` stays internal. Old `updateBookProgress`/`setNewspaperProgress` interfaces are removed rather than retained as aliases.
+- **Memory layout:** per-person/per-book/per-note Markdown records, fixed preference/habit topics, root `person-attributes.md` and `newspapers.md`. Dutch content, English structural keys. Operational Markdown state is separately configured and excluded from filename discovery. ADR-0001 remains the substrate decision; ADR-0002 remains the deliberate rich-diagnostics privacy rationale.
+- **Progress:** provider canonical history/checkpoints own exact book/edition/article/artifact/source/narration identities. Memory consumes trusted ordered snapshots; title/date/filename timestamps and raw annotations never select authority. Backward seeks require newer revisions, not invented forward-only progress. Projection loss does not erase canonical history.
+- **Preferences:** explicit preferences precede habits/defaults; pinning changes visibility only. Fresh gezellig/Trouw defaults are not fictional explicit preferences. Reading speeds must be supported finite 0.5–2.0; existing unsupported settings require correction. Shared XVF speech/reading level is separate from the canonical music attenuation store.
+- **Notes and learning state:** initialized allocation/dedup/replay/status loss must refuse affected writes/publication until explicit repair. Reads and unrelated services continue. Deleting note files does not release IDs; resetting habits does not authorize replay under another key/topic.
+- **Learning:** the existing SSD diagnostic transcript writer is the sole learning input, not an additional recorder. Schema 3 adds conservative `render_end` evidence while retaining v1/v2 readability. Generated text and correlated tool calls are not independent user evidence or physical-hearing proof. Missing/interrupted/gapped/unknown render evidence cannot establish prompted-answer provenance.
+- **Habit lifecycle:** nested sigils are parsed consistently; `xxx` wins; `???`/`~~~` remain hidden even beside `!!!`. Raw save preserves sigils. Explicit accept removes only `???`, leaves `~~~` and adds no authority. Promotion needs three distinct source dates including independent unprompted evidence. Low-evidence nights may do protected-safe >60-day tentative expiry and durable floor housekeeping, not extraction-derived publication.
+- **Schedule:** once-per-Amsterdam-date 03:00 scheduling is separate from allowed serialized same-day manual runs. Whole completed user turns and frozen cutoffs govern windows. Busy admission is not a consumed scheduled date. Healthy skips neither increment nor erase consecutive-failure alerts.
+- **Host/output:** one process owns exclusive content focus and activation generations. Wake pauses content before cloud work. SDK cleanup cannot drain/clear newly authorized local content. Recovery restores availability only; background jobs, reconnect, restart and unrelated questions never authorize playback or replay tool effects.
 
-- **Automated:** `tests/test_memory_habit_merge.py` (`test_nested_marked_lines_keep_every_byte`,
-  `test_known_rejected_identities_and_text_are_blocked_across_topics`,
-  `test_a_doubtful_candidate_is_excluded_while_an_unrelated_one_publishes`,
-  `test_removed_metadata_cannot_fabricate_or_receive_evidence`,
-  `test_deleting_a_learned_habit_floors_its_pre_reset_evidence`);
-  `tests/test_memory_habits.py` (`test_marker_after_any_whitespace_and_structural_tokens`,
-  `test_rejection_wins_over_authority`); `tests/test_admin_editor.py`
-  (`test_habit_reset_recreates_empty_topics_and_blocks_pre_reset_evidence`).
-- **Sigils `???`/`~~~` and prompted answers (automated):** `tests/test_memory_habits.py`
-  (`test_review_sigils_combine_in_any_order_and_hide_the_line`,
-  `test_rejection_beats_every_sigil`, `test_sigils_count_only_at_the_line_start`);
-  `tests/test_memory_habit_merge.py`
-  (`test_an_add_starts_tentative_and_only_unprompted_evidence_lets_it_go_live`,
-  `test_prompted_answers_alone_never_let_a_challenger_supersede`,
-  `test_a_stale_tentative_line_is_removed_and_its_old_evidence_floored`,
-  `test_a_proposal_stays_hidden_through_promotion_and_updates`);
-  `tests/test_habit_extraction.py` (`test_prompted_answers_need_a_heard_completed_suggestion`,
-  `test_sensitive_inferred_and_derived_candidates_become_proposals`);
-  `tests/test_admin_editor.py` (`test_review_decisions_in_the_editor_never_add_authority`,
-  `test_accept_and_reject_actions_on_a_proposal`); `tests/test_admin_mission.py`
-  (`test_dashboard_counts_proposals_per_record_and_tentative_lines`). Sensitivity and
-  inference flags are the model's best-effort judgement; only `???` inheritance from a cited
-  `???` line is enforced in Python.
-- **Smokes done:** #32/#52 real-Gemini harness runs on the synthetic fixture
-  (`tests/fixtures/habit_analysis/`, 21 completed turns, 3 dates): 3 valid candidates;
-  the protected paraphrase, changed-key duplicate and cross-topic contradiction did not
-  appear, and in the #32 evaluation 2 `rejected_match` + 1 `protected_conflict` were
-  excluded. Later runs with the final #32 mission ended in Gemini `ServerError`, so the
-  final mission's behaviour is **not observed**. Details: [runtime operations
-  §#52](issue-34-runtime-operations.md#issue-52-habit-extraction-inspection).
-- **#57 rerun (2026-10-20 20:42 CEST, `gemini-3.8-flash`, current `habit-mission.txt`,
-  temporary copy of the synthetic fixture, `--since 2026-10-01 --until 2026-10-20`):**
-  the log read was clean (21 completed user turns, 3 source dates, no skipped lines, gaps
-  or damaged turns), then extraction failed with `extraction_error:ServerError` after
-  about two minutes. No retry; the copied inputs stayed byte-identical.
-- **Sigil mission run (2026-10-21 10:16 CEST, `gemini-3.8-flash`, the `???`/`~~~` mission
-  and schema, temporary copy of the synthetic fixture, same window):** clean log read
-  (21 turns, 3 dates), one chunk, **3 validated, 0 rejected, 0 merge-rejected**: ADDs
-  for Mulisch after dinner, "Vraagt na het uitlezen van Trouw om NRC" (the transition's
-  condition preserved) and 15-second rewinds, each pooling all three dates, so the dry
-  run created them live (no `~~~`). No candidate was flagged sensitive, inferred or
-  prompted, and none cited a derived line (the fixture has no such material). The
-  protected paraphrase, changed-key phone duplicate, cross-topic radio contradiction,
-  jazz suggestion, generated Volkskrant arguments and interrupted Telegraaf did not
-  appear. Inputs stayed byte-identical.
-- **Remaining (network, no speech):** on real logs, check that health/finance-type
-  conclusions arrive flagged `sensitive`, rhythm inferences `inferred`, and `ja`/`nee`
-  answers in `prompted_evidence_event_ids`; list every missed paraphrase, new-key
-  duplicate and cross-topic contradiction. These flags and semantic protection stay
-  best-effort; report misses, do not claim coverage.
+## Integration evidence still required
 
-### S5 — Evidence provenance and opt-out
+For each scenario record date, exact build/configuration, observed result, failure evidence and limits. A deterministic fixture result and an observed Live/browser result are different rows, not interchangeable passes.
 
-- **Automated:** `tests/test_habit_extraction.py`
-  (`test_recorded_response_never_uses_generated_or_unfinished_evidence`,
-  `test_reconstructs_deltas_in_ledger_order_and_excludes_sequence_gaps`,
-  `test_gap_evidence_and_out_of_chunk_citations_are_rejected`);
-  `tests/test_transcript.py` (`test_tool_events_are_agent_actions_linked_to_their_turn`,
-  `test_learning_reader_ignores_opt_in_segments_in_the_same_directory`);
-  `tests/test_habit_analysis.py` (`test_optout_disables_learning_not_existing_memory`).
-- **Remaining (device):**
-  1. L10 (tagged tool records on the SSD).
-  2. After at least 10 completed user turns on 3 separate dates of real use, let the
-     03:00 run happen (or press **Analyse nu starten**). Expect on the Dashboard either
-     `success` with published topics or a healthy skip; in `habits/` only lines grounded in
-     the user's own completed words, with absolute dates; nothing from Jaapje's replies or
-     generated tool arguments. No such run has been observed yet (#53, #56 runs ended in
-     `extraction_provider_error`).
-  3. Start with `--no-transcripts`: health shows `learning: false`, the Dashboard shows
-     analysis disabled, and memory still answers (ask for a stored phone number).
+| Owner | Required integrated observation | Current evidence limit |
+| --- | --- | --- |
+| #79–#82 | Fresh selective context; unpinned settings; ambiguity/absence; people rename/pin; dated note creation/removal; no ID reuse after loss/restart | Component/reconnect fakes do not prove model recall, Dutch ASR or real caregiver behavior |
+| #80/#89 | Voice and validated browser preferences affect actual speech/reading consumers; music level unchanged; legacy unsupported speed explained before start | Stored values alone are not evidence of applied output level or speed |
+| #83/#73–#75 | Real provider snapshot → backward seek/correction → newer projection → next-connection exact summary; cache/projection deletion preserves authority and annotations | Legacy model-written progress tests cannot satisfy this contract |
+| #84/#85 | Spoken tool-call ledger plus intact actual render provenance; selected real-user-log extraction; conservative gaps/prompted evidence | Synthetic success or a provider ServerError is not real-user semantic acceptance |
+| #86/#87/#90 | Replay-safe repeated manual runs, low-evidence housekeeping, reset/repair floors, partial/uncertain outcomes, persistent failure alerts and bounded shutdown | Natural-language contradiction/proposal classification remains best-effort; it must not be described as deterministic semantic protection |
+| #88–#92 | Real tailnet browser edits/status/logs/manual-run/restart/diagnostics while deployed content/conversation/suspension are exercised | Local/headless browser and fake outputs do not prove tailnet reachability, sound or restarted production state |
+| #69/#70 | Actual local-listening/activation/command/cue/multiturn/end/content-start/outage/probe flow, observed connections and mic sends | Cached wake classifier gives no keyword endpoint; boundary-ambiguous/overflow capture must refuse upload and request repetition; cue-overlap speech remains unqualified |
+| #94 | Actual SSD/device binding, fail-closed preflight, mount failures, sandboxed signals/restart and paused exact restore | Unit parser acceptance is not a service lifecycle trial |
 
-### S6 — Clock, scheduling, alerts, cancellation
+### Single owners for physical/resource qualification
 
-- **Automated:** `tests/test_habit_analysis.py` (`test_local_midnight_and_dst_wall_schedule`,
-  `test_restart_late_catchup_runs_only_current_date`,
-  `test_manual_timer_and_direct_triggers_share_single_admission`,
-  `test_failure_alert_survives_restart_skips_preserve_and_success_clears`,
-  `test_shutdown_during_extraction_cancels_manual_task_and_closes_both_handles`,
-  `test_timer_waits_before_three_and_cutoff_frozen_across_midnight`);
-  `tests/test_memory_notes.py` (`test_request_crossing_midnight_uses_input_time_not_handler_time`,
-  `test_weekdays_and_unsupported_date_wording_require_clarification`);
-  `tests/test_admin_mission.py` (`test_run_is_admitted_immediately_and_a_concurrent_trigger_is_refused`,
-  `test_failure_alert_persists_across_restart_and_clears_only_on_success`).
-- **Smokes done:** #53 device run on copied synthetic logs and #56 headless Chromium run:
-  admission, refusal of a second trigger and a truthful `failed / extraction_provider_error`
-  with nothing published or retried.
-- **Remaining (device):** leave Jaapje running over a night and confirm one attempt at
-  ~03:00 Europe/Amsterdam in the Dashboard; restart late in the morning and confirm no
-  second attempt for that date. Measurements: see above.
+Do not duplicate their checklists here or retrospectively close them:
 
-## Testing Decisions seam (#31)
+- [#71 — conversation barge-in/AEC](https://github.com/rbrtrbrt/jaapje/issues/71): separate short-Stop/long-phrase physical-stop timing, sustained audible no-false-interruption trial, residual echo and cold-boot/replug reproducibility.
+- [#72 — idle/reading/music wake lifecycle](https://github.com/rbrtrbrt/jaapje/issues/72): actual idle, narrated book, both daily papers and external-hi-fi duration/attempt/latency gates, one music qualification run reused by #78.
+- [#88 — actual-Pi concurrent admin resources](https://github.com/rbrtrbrt/jaapje/issues/88): matched disabled/idle-versus-browsing process CPU/RAM, event-loop lag, capture/playback faults and responsiveness. Simulated request load is historical only; do not invent passing budgets.
+- #78 separately proves stereo/sample continuity and codec priming handling. Listening to a tone does not prove gaplessness, channel separation or AEC.
 
-| Requirement | Automated evidence |
-|---|---|
-| Seven mutation tools, assert file contents | `test_memory.py`, `test_memory_people.py`, `test_memory_notes.py`, `test_memory_progress.py` |
-| Pure merge with counts, marked bytes, blocking | `test_memory_habit_merge.py` |
-| Marker parsing across whitespace/structural tokens | `test_memory_habits.py` |
-| Prompt assembly (pinned only, empty vs. unloaded, `xxx`/backups excluded, summaries) | `test_memory.py`, `test_memory_habits.py`, `test_memory_progress.py` |
-| Person discovery, ambiguity, alias updates | `test_memory_people.py` |
-| Renames, pin changes, stale paths | `test_memory_renames.py`, `test_memory.py` (`test_stale_path_returns_not_found_with_the_refreshed_domain_index`) |
-| One-record reads, out-of-root paths, symlinks | `test_memory.py` (`test_read_memory_*`) |
-| Skeleton, resets, atomic writes, `.bak`, below-threshold no-op | `test_memory.py`, `test_admin_editor.py`, `test_memory_habit_merge.py`, `test_habit_analysis.py` (`test_volume_threshold_counts_completed_turns_and_distinct_dates`) |
-| Attribute registry | `test_memory_people.py` (`test_registry_*`) |
-| Registry/declaration guard, no habit writer | `test_memory_habits.py` (`test_no_live_tool_writes_habits`) |
-| Extraction harness | `task test-habit-analysis` (manual, network; see S4) |
+All physical recording/playback/conversation trials require the present user's fresh explicit approval. During AFK implementation, no hardware acceptance box is checked.
 
-Code check (#57): every memory file write goes through `jaapje.memory._storage`; no other
-module writes under the memory root, `tools.py` registers exactly the seven writers plus
-`readMemory`, and there is no `recordHabit` or legacy single-file writer.
+## Historical measurements retained, not rerun
 
-## Live-speech steps (collected from #43–#56)
+| Date/source | Observation | Limit |
+| --- | --- | --- |
+| 2026-10-19, #44 | 71 records, about 10.5k prompt characters, about 2.6k estimated tokens; median context assembly 4.4 ms and worker lookup 0.7 ms | Historical branch workload and character-based estimate, not current token count or Live compliance |
+| 2026-10-20, `addin-memory`/#57 | 72 records, 14,154-character memory section; 15,090-character full instruction; median assembly 14–16 ms, worker assembly 15–16 ms, lookup 0.8–1.8 ms | Temporary synthetic fixture, not the current provider-authority prompt or a network round trip |
+| 2026-10-20, #54/#56 | Simulated high-request-load panel tests and temporary localhost Chromium edits/mission controls | No real-Pi matched voice/content workload or tailnet acceptance |
+| 2026-10-20/#32 and 2026-10-21/#31 | Small synthetic real-Gemini extraction runs; one tuning rerun failed with ServerError | No current-mission selected real-user-log semantic pass; no broad guarantee for sensitive/inferred/prompted flags |
+| 2026-10-17–19, #33–#39 | Capture/cleanup/model/prebuffer/cue/convergence component and supervised-session evidence | Preserved historical work, not new activation/outage/provider-owner qualification |
 
-Each needs someone speaking to the device. Expected observation follows the arrow.
+Current prompt inclusion/size/assembly/lookup must be measured on representative records after integration, with actual build and workload. Do not carry these numbers forward as a new measurement.
 
-- **L1 (#43)** Say "Trouw wil ik altijd op 80% snelheid" and "praat wat korter"; reconnect →
-  `preferences/_kranten.md` has `newspaper_speed: 0.8`, `_defaults.md` has
-  `personality: kort`, and the reply style is short after reconnect. On a fresh root,
-  before any such request, `_defaults.md` holds only its heading (no stored gezellig/Trouw).
-- **L2 (#44)** Unpin `preferences/_kranten.md` (panel **Losmaken**); ask about the paper speed →
-  a `readMemory` `tool_call` for `preferences/kranten.md` precedes the answer; note the extra
-  response delay.
-- **L3 (#44)** Ask for a personal fact that is not stored → after any lookup, "Dat weet ik
-  niet"; no invented value.
-- **L4 (#44)** Unpin `preferences/_defaults.md`, reconnect, say "Jaapje" → `readMemory` of
-  `preferences/defaults.md` before the first answer, then the stored personality.
-- **L5 (#45)** "Het nummer van Wim is 06 12345678"; reconnect; "Wat is het nummer van Wim?" →
-  `+31612345678` from `people/…Wim….md`. Ask for an unknown person's number → honest
-  "weet ik niet". With two people matching "Wim" → Jaapje asks which one; no file changes.
-- **L6 (#46)** "Wim wordt ook Willy genoemd", then "Mijn zoon heet eigenlijk Willem Jansen";
-  reconnect → found by the new name, the file keeps its pin, and Jaapje uses the new path.
-- **L7 (#47)** "Onthoud dat de tandarts morgen belt"; reconnect; ask about it → the ISO date of
-  tomorrow. "Vergeet dat" → only that note file is gone. "De tandarts komt dinsdag" → Jaapje
-  offers next Tuesday's ISO date and saves only after confirmation. Pinned notes are never
-  announced unprompted.
-- **L8 (#48)** Store book progress by voice; reconnect → the current-book summary resumes it.
-  With two books tied for the latest play time → Jaapje asks which one. A newspaper article
-  marked read is not offered again after reconnect. (No playback/scraping produces these
-  calls yet; they are spoken requests only.)
-- **L9 (#50, #55)** With a caregiver `!!!` line and an `xxx` line in `habits/_dagritme.md`,
-  ask about the daily routine → the `!!!` line is used, the `xxx` line is never mentioned.
-  After a panel correction of a phone number, a reconnect gives the corrected number.
-- **L10 (#49)** Hold a conversation with a tool call under the SSD profile → the diagnostic
-  log has `tool_call`/`tool_result` records with `actor: "agent"` and `caused_by_turn_id`.
-- **L11 (#54–#56)** The tailnet browser and audio-health comparisons in
-  [admin panel § Verification](admin-panel.md#verification), its editor checklist (#55) and
-  the mission/analysis checklist (#56).
+## Operator setup and repair boundaries
+
+Use [DEPLOYMENT.md](../DEPLOYMENT.md) for the shared Testing/Production unit, explicit private SSD roots, read-only AEC preflight, secret sources, update/rollback and physical-trial prerequisites. Before changing memory/state, stop or coordinate with the single writer and take a private consistent backup. External non-cooperating SSH editors are not transactional; use the documented advisory lock and revision checks.
+
+Habit-state repair deliberately floors the whole domain so old evidence cannot resurrect conclusions under a different identity. It does not invent past success or coverage. Lost high-water identity information cannot be reconstructed from deleted files; retain intact operational state/backups. Provider correction operations, remote lending mutations, local artifact deletion and history forgetting remain separate actions.
+
+### Provisional decisions awaiting user review
+
+These were selected conservatively while the user was AFK; changes remain reviewable on `r1`, not deployed.
+
+| Question | Selected recommendation |
+| --- | --- |
+| Keep direct NRC tools out of R1 voice? | Yes; standalone CLI/library remains, with no daily-paper fallback |
+| Keep the authorized Chromium reader rather than reverse-engineering EKT decryption? | Yes |
+| Keep the bundled announcement wording/voice? | Dutch grace/lost/restored/repeat/incomplete messages, Sulafat, at remembered shared speech level |
+| Honour a pending start after failed/lost activation? | No; drop it, require a fresh explicit request |
+| Run bounded availability probes during grace as well as suspension? | Yes; 5 s exponential interval to 60 s, 15 s timeout, no standing Live session |
+| Repair lost habit state with a domain-wide replay floor? | Yes; do not reconstruct discarded history or reuse old evidence |
+| Accept the current wake boundary limit pending physical qualification? | Retain bounded known-start silence-delimited utterances; uncertain/overflow/cue-overlap capture requests repetition, with no post-keyword-only claim |
+| Enable book-download terms, continuing offline rights and private-text Gemini narration/spending? | Leave all three policy gates false until explicitly verified/authorized; credentials alone are insufficient |
+| Investigate upstream personal-DAISY preparation failures? | Use account/provider support and known operation evidence; no blind quota-consuming retries |
+| Accept model-governed proposal/prompted-evidence classification for further evaluation? | Document as best-effort; intact render provenance is necessary, not semantic proof; real-user-log review remains open |
+| Install/promote and run the physical/tailnet gates now? | No; arrange a present-user maintenance/qualification window first |
+| Persist GPT-only agent routing for future sessions? | No automatic save; current session uses GPT, global settings stay unchanged |
+
+Admin repair/restart/audio requests require explicit administrator action through the common tailnet/same-origin gate. A restart request is accepted before cleanup; only a verified new process instance proves it returned. A rendered diagnostic signal is runtime evidence, not proof a person heard it or the final acoustic gate passed.

@@ -40,7 +40,7 @@ def valid_directory(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_bundled_announcements_are_all_present_as_16khz_mono_pcm16_speech():
+def test_bundled_announcements_are_all_present_as_non_silent_16khz_mono_pcm16():
     announcements = load_announcements()
 
     assert set(announcements) == set(AnnouncementKind)

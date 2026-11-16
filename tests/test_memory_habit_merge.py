@@ -26,7 +26,7 @@ from jaapje.memory import (
     protected_habit_lines,
 )
 from jaapje.memory._habits import parse_topic, usable
-from jaapje.memory._storage import StorageError
+from jaapje.memory._storage import StorageError, root_directory
 
 NOW = datetime(2026, 10, 20, 3, 0, tzinfo=UTC)
 CUTOFF = date(2026, 10, 20)
@@ -39,8 +39,12 @@ TROUW = (
 
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
+    """Initialized memory whose (empty) habit state exists, as after any run:
+    hand-written machine metadata in a topic is then not lost state."""
     root = tmp_path / "memory"
     assert MemoryStore(root).initialize(NOW).status == "ok"
+    state_file(root).parent.mkdir(mode=0o700, exist_ok=True)
+    state_file(root).write_text("# Gewoonte-analyse\n")
     return root
 
 
@@ -809,6 +813,49 @@ def test_corrupt_analysis_state_is_refused(root: Path) -> None:
     state_file(root).write_text("# Gewoonte-analyse\n- floor x: gisteren\n")
 
     assert MemoryStore(root).read_habits() == HabitsUnreadable("state_corrupt")
+
+
+def repair(root: Path, cutoff: date) -> bool:
+    with root_directory(root, create=False) as root_fd:
+        return _habit_publish.repair_state(root_fd, MemoryStore(root).state_dir, cutoff)
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_lost_state_beside_published_habits_fails_closed_until_explicit_repair(
+    root: Path, damage: str
+) -> None:
+    add = observe(root, "radio.evening", "Luistert 's avonds.", "ADD", [D1],
+                  topic_name="radio", new_id="h7")  # fmt: skip
+    assert learn_habits(root, [add], CUTOFF).publication.outcome == "published"
+    published = topic(root, "radio.md")
+    if damage == "missing":
+        state_file(root).unlink()
+    else:
+        state_file(root).write_text("# Gewoonte-analyse\n- habit h9: x\n- floor x: gisteren\n")
+    store = MemoryStore(root)
+
+    assert store.read_habits() == HabitsUnreadable(f"state_{damage}")
+    assert store.habit_review() is None
+    assert store.read_raw("habits/radio.md").text == published  # safe reads remain
+    assert repair(root, D4) is True
+    state = state_file(root).read_text()
+    assert "- habit h7: radio.evening\n" in state
+    assert "- scope_floor habits: 2026-10-13\n" in state
+    assert f"- id_high_water: {9 if damage == 'corrupt' else 7}\n" in state
+    assert repair(root, D4) is False  # present, parseable state is never rewritten
+    # Pre-repair evidence never counts again, under the old or any new key.
+    again = observe(root, "radio.evening", "Luistert 's avonds.", "NONE", [D2, D3], target="h7",
+                    topic_name="radio")  # fmt: skip
+    renamed = observe(root, "radio.night", "Luistert 's nachts.", "ADD", [D3],
+                      topic_name="radio", new_id="h10")  # fmt: skip
+    replay = learn_habits(root, [again, renamed], D4 + timedelta(days=1))
+    assert replay.plan.rejection_counts() == {"before_floor": 2}
+    assert topic(root, "radio.md") == published
+
+
+def test_absent_state_without_published_identities_is_a_fresh_start(root: Path) -> None:
+    state_file(root).unlink()  # never ran: no state, no machine identities
+    assert isinstance(MemoryStore(root).read_habits(), HabitSnapshot)
 
 
 def test_the_worker_publishes_fixture_habits_into_the_next_session(root: Path) -> None:

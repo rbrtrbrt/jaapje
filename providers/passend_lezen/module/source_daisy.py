@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from urllib.parse import unquote
@@ -149,6 +150,10 @@ def _audio_duration(archive: zipfile.ZipFile, info: zipfile.ZipInfo, storage_dir
             if duration <= 0 or abs(expected - start - duration) > 1152 / sample_rate + 0.002:
                 raise ValueError("incomplete MP3")
             return duration
+        except FileNotFoundError:
+            raise SourceError("The local audio decoder is unavailable.", reason="decoder_unavailable") from None
+        except subprocess.TimeoutExpired:
+            raise SourceError("The complete local audio validation timed out.", reason="decoder_timeout") from None
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, ZeroDivisionError):
             raise _invalid("invalid_audio") from None
 
@@ -171,17 +176,32 @@ def _smil_root(text: str) -> ElementTree.Element:
         raise _invalid("invalid_smil") from error
 
 
-def _clip_seconds(value: str) -> float:
-    value = value.strip().removeprefix("npt=")
-    if re.fullmatch(r"\d+:\d{2}:\d{2}(?:\.\d+)?", value):
-        hours, minutes, seconds = value.split(":")
-        if int(minutes) >= 60 or float(seconds) >= 60:
+def smil_clock(value: str) -> Decimal:
+    """Parse SMIL full/partial clocks and unit counts as exact source seconds."""
+    value = value.strip().lower().removeprefix("npt=")
+    try:
+        if ":" in value:
+            match = re.fullmatch(r"(?:(\d+):)?(\d{2}):(\d{2}(?:\.\d+)?)", value)
+            if match is None:
+                raise _invalid("invalid_clip")
+            hours = Decimal(match[1] or "0")
+            minutes, seconds = Decimal(match[2]), Decimal(match[3])
+            if minutes >= 60 or seconds >= 60:
+                raise _invalid("invalid_clip")
+            result = hours * 3600 + minutes * 60 + seconds
+        else:
+            match = re.fullmatch(r"(\d+(?:\.\d+)?)(h|min|ms|s)?", value)
+            if match is None:
+                raise _invalid("invalid_clip")
+            result = Decimal(match[1]) * {
+                "h": Decimal(3600), "min": Decimal(60), "ms": Decimal("0.001"),
+                "s": Decimal(1), None: Decimal(1),
+            }[match[2]]
+        if not result.is_finite() or result < 0:
             raise _invalid("invalid_clip")
-        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)(h|min|ms|s)?", value)
-    if match is None:
-        raise _invalid("invalid_clip")
-    return float(match[1]) * {"h": 3600, "min": 60, "ms": 0.001, "s": 1, None: 1}[match[2]]
+        return result
+    except InvalidOperation:
+        raise _invalid("invalid_clip") from None
 
 
 def validate_daisy_zip(path: Path) -> DaisyReport:
@@ -296,9 +316,9 @@ def validate_daisy_zip(path: Path) -> DaisyReport:
         for target, element in clips:
             if target not in durations:
                 raise _invalid("invalid_audio")
-            begin = _clip_seconds(element.get("clip-begin") or element.get("clipBegin") or "0")
+            begin = float(smil_clock(element.get("clip-begin") or element.get("clipBegin") or "0"))
             end_value = element.get("clip-end") or element.get("clipEnd")
-            end = _clip_seconds(end_value) if end_value is not None else durations[target]
+            end = float(smil_clock(end_value)) if end_value is not None else durations[target]
             if not 0 <= begin < end <= durations[target] + 0.001:
                 raise _invalid("invalid_clip")
         return DaisyReport(

@@ -112,8 +112,8 @@ class PassendLezenSource:
 
     def __init__(
         self,
-        email: Secret,
-        password: Secret,
+        email: Secret | None,
+        password: Secret | None,
         *,
         http: httpx.AsyncClient | None = None,
         reader: ReaderRenderer | None = None,
@@ -228,7 +228,10 @@ class PassendLezenSource:
 
     async def authenticate(self, *, force: bool = False) -> None:
         """Sign in (or refresh by signing in again; the website has no refresh endpoint)."""
+        # Unconfigured providers remain constructible; only authenticated work is unavailable.
         async with self._auth_lock:
+            if self._email is None or self._password is None:
+                raise AuthenticationError("Passend Lezen credentials are not configured.", reason="not_configured")
             if (
                 not force
                 and self._grant is not None

@@ -13,7 +13,7 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,6 +26,8 @@ from ._context import UNAVAILABLE_INSTRUCTION
 from ._habit_merge import HabitPlan, HabitSnapshot
 from ._habit_publish import HabitPublication, HabitsUnreadable
 from ._habits import HabitReview
+from ._preferences import EffectivePreference
+from ._progress import CurrentProgress, ProgressSnapshot, ProjectionResult
 from ._results import (
     MemoryContext,
     MemoryResult,
@@ -44,8 +46,10 @@ each fsynced, on the SD card: far more than one voice write."""
 QUEUE_CAPACITY = 8
 
 type _Job = tuple[Callable[[MemoryStore], Any], concurrent.futures.Future[Any]]
-type _Channel = Literal["initialize", "write", "read", "lookup"]
-"""``read`` is session-context assembly; ``lookup`` is ``readMemory``."""
+type _Channel = Literal["initialize", "write", "read", "lookup", "projection", "progress"]
+"""``read`` is session-context assembly; ``lookup`` is ``readMemory``;
+``projection`` provider progress projection; ``progress`` the trusted
+current-progress source of the summaries."""
 type AnalysisWrite = Literal["ok", "busy", "unavailable", "uncertain"]
 """``busy``: refused before anything was written (an unsettled mutation, a
 full or closing queue, or a deadline before the write started), so a retry
@@ -113,7 +117,11 @@ class MemoryWorker:
             "rejected": 0,
             "read_failures": 0,
             "lookup_failures": 0,
+            "projections": 0,
+            "projection_failures": 0,
+            "progress_failures": 0,
         }
+        self._progress_source: Callable[[], CurrentProgress] | None = None
         self._thread = threading.Thread(target=self._run, name="memory-storage", daemon=True)
         self._thread.start()
 
@@ -192,12 +200,34 @@ class MemoryWorker:
                 self._failures.pop("write", None)
         return result
 
+    def set_progress_source(self, source: Callable[[], CurrentProgress] | None) -> None:
+        """The host/provider callable returning trusted current progress for
+        each connection's summaries (focus and last-emitted state). Called on
+        the event loop before every context assembly; it must not block. A
+        source that raises makes the summaries say "unknown"."""
+        self._progress_source = source
+
+    def _current_progress(self) -> CurrentProgress | None:
+        source = self._progress_source
+        if source is None:
+            return None
+        try:
+            progress = source()
+        except Exception as exc:
+            logger.warning("[Geheugen] Voortgang onbekend (%s)", type(exc).__name__)
+            self._failed("progress", "progress_unavailable", "progress_failures")
+            return None
+        with self._condition:
+            self._failures.pop("progress", None)
+        return progress
+
     async def session_context(self) -> MemoryContext | None:
         """The current memory context, or None when storage cannot be read."""
         now = self._clock()
+        progress = self._current_progress()
         try:
             context: MemoryContext = await self._submit(
-                lambda store: store.session_context(now), mutation=False
+                lambda store: store.session_context(now, progress), mutation=False
             )
         except Exception as exc:
             category = exc.category if isinstance(exc, _RejectedError) else "read_unavailable"
@@ -208,6 +238,79 @@ class MemoryWorker:
             self._context_conflicts = context.conflicts
             self._failures.pop("read", None)
         return context
+
+    def submit_progress(
+        self, snapshot: ProgressSnapshot
+    ) -> concurrent.futures.Future[ProjectionResult]:
+        """Queue one trusted provider snapshot for projection; callable from
+        any thread, never blocks or raises. The returned future always
+        resolves to a ``ProjectionResult`` (failures included) and every
+        failure shows in health (channel ``projection``). Provider history
+        stays the authority: a dropped or failed projection is rebuilt by a
+        later snapshot for the same identity."""
+        outcome: concurrent.futures.Future[ProjectionResult] = concurrent.futures.Future()
+        job: concurrent.futures.Future[ProjectionResult] = concurrent.futures.Future()
+        with self._condition:
+            if self._closing:
+                refused = "closed"
+            elif self._unsettled:
+                refused = "busy"
+            elif len(self._queue) >= self._capacity:
+                refused = "queue_full"
+            else:
+                refused = None
+                now = self._clock()
+                self._queue.append(
+                    (lambda store: store.apply_progress_snapshot(snapshot, now), job)
+                )
+                self._condition.notify()
+        if refused is not None:
+            outcome.set_result(self._projected(ProjectionResult(status="unavailable", reason=refused)))
+            return outcome
+
+        def settle(done: concurrent.futures.Future[ProjectionResult]) -> None:
+            try:
+                result = done.result()
+            except Exception as exc:
+                logger.error("[Geheugen] Voortgang projecteren mislukt (%s)", type(exc).__name__)
+                result = ProjectionResult(status="unavailable", reason="projection_error")
+            outcome.set_result(self._projected(result))
+
+        job.add_done_callback(settle)
+        return outcome
+
+    def _projected(self, result: ProjectionResult) -> ProjectionResult:
+        with self._condition:
+            if result.failed:
+                self._failures["projection"] = result.reason or result.status
+                self._counters["projection_failures"] += 1
+            elif result.status != "stale":
+                self._failures.pop("projection", None)
+                self._counters["projections"] += 1
+        return result
+
+    async def effective_preference(self, key: str) -> EffectivePreference:
+        """``MemoryStore.effective_preference`` for consumers (players, host);
+        ``unavailable`` when storage cannot be read in time."""
+        try:
+            return await self._submit(
+                lambda store: store.effective_preference(key), mutation=False
+            )
+        except (_RejectedError, _DeadlineError, OSError) as exc:
+            logger.warning("[Geheugen] Voorkeur lezen mislukt (%s)", type(exc).__name__)
+            return EffectivePreference(
+                key=key, status="unavailable", message="De voorkeuren konden niet gelezen worden."
+            )
+
+    async def repair_note_state(self, next_id: int) -> MemoryResult:
+        """Administrator repair of note allocation state (``MemoryStore``),
+        serialized with every other writer; never exposed to Gemini."""
+        return await self._write(lambda store: store.repair_note_state(next_id))
+
+    async def repair_habit_state(self, today: date) -> MemoryResult:
+        """Administrator repair of habit analysis state (``MemoryStore``),
+        serialized with every other writer; never exposed to Gemini."""
+        return await self._write(lambda store: store.repair_habit_state(today))
 
     async def read(self, indexed_path: str) -> MemoryResult:
         """``readMemory`` (health channel ``lookup``). Reads are never barred by

@@ -1,6 +1,6 @@
 # Passend Lezen voice-tool interface
 
-**Status: design, not an implemented or registered provider.** This specifies the intended Python module's model-facing interface. Verified source behavior is in the [recon](../../../docs/passend-lezen-recon-2026-10.md); the [142-intent catalogue](../../../docs/passend-lezen-voice-intents-2026-10.md) defines the user scope. [Canonical input schema](tool-calling-schema.json) and [examples/coverage ledger](tool-calling-examples.json) accompany this contract. Schema validation is not proof of website reliability, playback, remote mutations or Live-model acceptance.
+**Status: published normative contract; Python core and explicit source/player ports implemented, runtime/source/audio acceptance separate.** Verified source behavior is in the [recon](../../../docs/passend-lezen-recon-2026-10.md); the [142-intent catalogue](../../../docs/passend-lezen-voice-intents-2026-10.md) defines the user scope. [Canonical input schema](tool-calling-schema.json) and [examples/coverage ledger](tool-calling-examples.json) accompany this contract. Schema and hermetic core tests do not prove website reliability, physical playback, remote mutations or Live-model acceptance.
 
 ## Decision: eight tools; combine workflows, not unrelated commands
 
@@ -293,3 +293,68 @@ Repository compatibility: task check passed Ruff, strict Pyright (0 errors/warni
 ### Declaration boundary
 
 The JSON Schema file is the canonical **local validator**, not a claim that Gemini Live accepts every $ref/oneOf/conditional keyword unchanged. Runtime integration must reuse NRC's declaration-projection convention for these same eight tool names/descriptions, expose the selector/action rules to the model and validate every call against the canonical schema before semantic resolution. A less expressive model declaration never relaxes host validation or consent. Actual Live declaration acceptance is a later integration check, not exercised by this design.
+
+## Implemented Python integration seam
+
+- `module.service.PassendLezenProvider` requires real `SourcePort`, `NarrationPort` and
+  `PlayerPort` instances, an SSD `ArtifactStore` and independent `HistoryStore`.
+  `await provider.call(tool, arguments, invocation=Invocation(...))` validates every
+  call; `module.validation.declarations()` exposes exactly the same eight names.
+  Trusted invocation metadata carries call/idempotency identity, activation and input
+  timestamp separately from model arguments.
+- `module.source_adapter.SourceAdapter(PassendLezenSource(...),
+  download_conditions_accepted=...)` bridges the real authenticated client.
+  Personal-download conditions and offline access are explicit trusted host policies;
+  neither borrowing consent nor an existing file grants them. Unsupported renewal,
+  source previews, formats and source filters return explicit capability outcomes.
+  No direct-site/stream/source-substitution route exists.
+- `module.daisy_package.prepare_daisy` retains the complete watermarked original ZIP,
+  validates every MP3 and writes flat immutable local audio plus
+  `daisy-playback.json`: ordered `clips` with file clip and cumulative source-time
+  ranges, real navigation `nodes`, source SHA256 and duration. It neither concatenates
+  nor transcodes books. Selected ranges pass an explicit end to `PlayableMedia`.
+- Register `provider.content_players(ContentUnavailable)` with the process content
+  host through a `HostLink` adapter. The standalone host is for explicit standalone
+  callers/tests, not production process arbitration. Drain the bounded `events`
+  queue only when output permits; completions are correlated host events, never
+  another FunctionResponse. Call `poll_timers()` from the process clock.
+- Before any resume/start, call `provider.apply_preferences(book_speed=...,
+  newspaper_speed=..., speech_volume=...)` with trusted canonical preferences.
+  Optional `book_speed_state`, `newspaper_speed_state`, `speech_volume_state` preserve
+  canonical `explicit|fallback|needs_correction|conflict|unavailable` states; omitted
+  state infers explicit for numeric values and unavailable for None. Unreadable or
+  conflicting values never become claims of an invalid stored value. Repeating an
+  unchanged preference refresh has no output or playback-revision effect.
+  Speech/reading uses one shared gain; call `preview_settings(arguments)` to validate
+  and calculate normalized absolute settings without effects, persist authorized
+  canonical changes, then dispatch absolute values rather than applying a delta twice.
+  Different all-default speed baselines require explicit owner clarification.
+  Music attenuation is independent.
+- History publishes `HistorySnapshot` through `SnapshotPublisher` after commit.
+  Rows preserve exact source/artifact/narration identities, source-backed author and
+  optional edition version, with correction ID/provenance. Missing metadata stays
+  unknown. Snapshots are bounded complete projections of their returned window,
+  not commands or authority to rewrite history; consumers reject stale revisions.
+  Projection failure cannot block checkpointing. Restore is paused.
+- Administrator-only `progress_snapshot()` exposes at most 100 canonical rows with
+  a global history revision. `correct_progress(entity_id=..., expected_revision=...,
+  state="unheard"|"completed")` uses validated `pl_history` marking and atomically
+  binds the exact stored identity/revision. Results are `ok|conflict|unavailable`.
+  It records administrator provenance, preserves bookmarks/annotations and performs
+  no network, loan, artifact, seek or playback operation. Like voice history marks,
+  later real player checkpoints may supersede a correction of the active item.
+- Lending writes acquire an uncertainty ledger entry and conflicting-write fence
+  before dispatch. Cancellation never implies remote rollback; an uncertain
+  dispatched write remains explicitly reconcilable without another mutation.
+  Known return/unsubscribe/access denial is retained separately and blocks local
+  resume without a new network check.
+- Artifact retention defaults to 80% of filesystem usage; configured byte caps also
+  count staged bytes before publication. Current/focused/use-leased versions survive
+  pressure. Newspaper expiry refuses expired queued/resumed audio and evicts an
+  expired playing article only after it finishes. History is never cache data.
+
+Hermetic provider, schema-example, history, artifact, retention and adapter tests
+exercise these seams with deterministic fake ports. Actual Live declaration
+acceptance, fresh source journeys, complete real-book acquisition and user-present
+acoustic qualification remain separate verification gates; no such claims follow
+from the Python checks.

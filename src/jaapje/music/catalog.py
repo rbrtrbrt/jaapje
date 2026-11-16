@@ -68,7 +68,7 @@ UNSUPPORTED_AUDIO_EXTENSIONS = frozenset(
 )
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _DISC_DIRECTORY = re.compile(r"^(cd|disc|disk|schijf)[\s._-]*\d{1,3}$", re.IGNORECASE)
 
 type StatKey = tuple[int, int, int, int]
@@ -563,9 +563,7 @@ def _work_key(tags: TrackTags) -> tuple[str, ...]:
 def _credit_key(tags: TrackTags) -> tuple[str, ...]:
     conductors = sorted(fold(name) for name in tags.conductors)
     ensembles = sorted(fold(name) for name in tags.ensembles)
-    performers: list[str] = []
-    if not conductors and not ensembles:
-        performers = sorted(fold(name) for name in tags.performer_names)
+    performers = sorted(fold(name) for name in tags.performer_names)
     return ("c", *conductors, "e", *ensembles, "p", *performers)
 
 

@@ -154,7 +154,7 @@ def test_conversation_orders_deltas_and_completed_terminal(tmp_path: Path) -> No
     assert [event["actor"] for event in events[1:5]] == ["user", "user", "agent", "agent"]
     assert events[5]["status"] == "completed"
     assert all(event["text_source"] == "generated_not_heard" for event in events[3:5])
-    assert all(event["schema_version"] == 2 for event in events)
+    assert all(event["schema_version"] == 3 for event in events)
     assert [event["kind"] for event in events] == ["lifecycle"] + ["content"] * 4 + [
         "lifecycle"
     ] * 2
@@ -680,6 +680,7 @@ def test_cancelled_tool_call_is_recorded_before_the_session_ends(tmp_path: Path)
     writer = TranscriptWriter(TranscriptConfig(tmp_path))
     conversation = ConversationTranscript(writer)
     started = asyncio.Event()
+    other_requests: list[bool] = []
 
     async def stuck(_args: dict[str, Any], _context: object) -> str:
         started.set()
@@ -695,6 +696,8 @@ def test_cancelled_tool_call_is_recorded_before_the_session_ends(tmp_path: Path)
         say=lambda _text: None,
         cancelled_tool_calls=set(),
         conversation_active=False,
+        activation=None,
+        record_other_request=lambda: other_requests.append(True),
     )
 
     async def run() -> None:
@@ -702,7 +705,11 @@ def test_cancelled_tool_call_is_recorded_before_the_session_ends(tmp_path: Path)
         conversation.input("Doe iets")
         call = ToolCall((FunctionCallRequest("stuck", {}, "call-9"),))
         task = asyncio.create_task(agent_module._handle_tool_calls(None, call, agent))
-        await started.wait()
+        async with asyncio.timeout(2):
+            while not started.is_set():
+                if task.done():
+                    await task
+                await asyncio.sleep(0)
         # Session teardown cancels the receiver before ending the ledger session.
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -759,7 +766,7 @@ def test_reader_normalizes_v1_records_and_counts_unreadable_lines(tmp_path: Path
     log = read_transcripts(tmp_path, profile="opt_in")
     assert log.skipped_lines == 3
     old = [event for event in log.events if event.schema_version == 1]
-    new = [event for event in log.events if event.schema_version == 2]
+    new = [event for event in log.events if event.schema_version == 3]
     # Runs are ordered by their first event; the v1 run is older.
     assert log.events[: len(old)] == tuple(old)
     assert [(event.event, event.kind, event.actor) for event in old] == [
@@ -1021,3 +1028,71 @@ def test_learning_reader_ignores_opt_in_segments_in_the_same_directory(tmp_path:
     for profile in ("diagnostic", "opt_in"):
         log = read_transcripts(tmp_path, profile=profile)
         assert [event.text for event in log.events if event.text] == [profile]
+
+
+def test_render_terminal_is_recorded_once_and_only_for_the_finished_turn(tmp_path: Path) -> None:
+    writer = TranscriptWriter(TranscriptConfig(tmp_path))
+    conversation = ConversationTranscript(writer)
+    conversation.rendered("completed")  # no session: nothing to attach to
+    conversation.start_session()
+    conversation.input("Lees de krant voor")
+    conversation.output("Zal ik beginnen met Trouw?")
+    conversation.rendered("completed")  # turn still open: playback may continue
+    conversation.complete_turn()
+    conversation.rendered("completed")
+    conversation.rendered("interrupted")  # a later cut cannot rewrite the terminal
+    conversation.input("Ja")
+    conversation.rendered("completed")  # the new turn is open: no stale drain
+    conversation.output("Goed.")
+    conversation.complete_turn()
+    conversation.end_session()
+    conversation.rendered("completed")  # after the session: nothing
+    assert close(writer)
+    saved = records(tmp_path)
+    assert {record["schema_version"] for record in saved} == {3}
+    renders = [record for record in saved if record["event"] == "render_end"]
+    assert len(renders) == 1
+    first_turn = next(record["turn_id"] for record in saved if record["event"] == "text_delta")
+    assert renders[0] | {"timestamp_utc": None, "run_id": None, "session_id": None} == {
+        "schema_version": 3,
+        "run_id": None,
+        "session_id": None,
+        "turn_id": first_turn,
+        "sequence": 5,
+        "timestamp_utc": None,
+        "event": "render_end",
+        "kind": "lifecycle",
+        "actor": None,
+        "status": "completed",
+    }
+    log = read_transcripts(tmp_path, profile="opt_in")
+    assert log.skipped_lines == 0
+    (event,) = (event for event in log.events if event.event == "render_end")
+    assert (event.render, event.status, event.actor) == ("completed", None, None)
+
+
+def test_reader_refuses_render_end_in_older_schemas_and_unknown_render_status(
+    tmp_path: Path,
+) -> None:
+    base = {
+        "run_id": "r1",
+        "session_id": "s1",
+        "turn_id": "t1",
+        "sequence": 1,
+        "timestamp_utc": "2026-10-17T08:00:00.000+00:00",
+        "event": "render_end",
+        "kind": "lifecycle",
+        "actor": None,
+    }
+    lines = [
+        base | {"schema_version": 3, "status": "interrupted"},
+        base | {"schema_version": 2, "status": "completed", "sequence": 2},
+        base | {"schema_version": 3, "status": "heard", "sequence": 3},
+        base | {"schema_version": 3, "status": "completed", "actor": "agent", "sequence": 4},
+    ]
+    (tmp_path / segment_name(1, "diagnostic")).write_text(
+        "\n".join(json.dumps(line) for line in lines) + "\n"
+    )
+    log = read_transcripts(tmp_path)
+    assert log.skipped_lines == 3
+    assert [(event.sequence, event.render) for event in log.events] == [(1, "interrupted")]

@@ -422,6 +422,55 @@ def test_one_album_holding_two_performances_of_a_work_groups_them_by_credits(
     assert all(r.completeness is Completeness.UNKNOWN for r in catalog.recordings.values())
 
 
+def test_same_conductor_and_orchestra_keep_different_soloists_complete_recordings(
+    seeds: Seeds, tmp_path: Path
+) -> None:
+    common = {
+        "album": "Piano Concerto Performances",
+        "albumartist": "Berliner Philharmoniker",
+        "work": "Piano Concerto No. 1",
+        "composer": "Beethoven",
+        "conductor": "Herbert von Karajan",
+        "ensemble": "Berliner Philharmoniker",
+        "disc": 1,
+        "disctotal": 1,
+        "tracktotal": 6,
+        "movementtotal": 3,
+    }
+    for offset, soloist in enumerate(("Glenn Gould", "András Schiff")):
+        for movement in range(1, 4):
+            track = offset * 3 + movement
+            put(
+                seeds,
+                tmp_path,
+                f"concerto/{track}.flac",
+                track=track,
+                movement=movement,
+                performer=f"{soloist} (piano)",
+                **common,
+            )
+
+    catalog = scan_library(tmp_path)
+
+    assert len(catalog.albums) == 1
+    (work,) = catalog.works.values()
+    assert len(work.recording_ids) == 2
+    recordings = {recording.performers: recording for recording in catalog.recordings.values()}
+    assert set(recordings) == {("Glenn Gould",), ("András Schiff",)}
+    for performers, paths in (
+        (("Glenn Gould",), ["concerto/1.flac", "concerto/2.flac", "concerto/3.flac"]),
+        (("András Schiff",), ["concerto/4.flac", "concerto/5.flac", "concerto/6.flac"]),
+    ):
+        recording = recordings[performers]
+        assert recording.conductors == ("Herbert von Karajan",)
+        assert recording.ensembles == ("Berliner Philharmoniker",)
+        assert [catalog.tracks[track].relpath for track in recording.track_ids] == paths
+        assert recording.completeness is Completeness.COMPLETE
+        assert recording.missing_movements == recording.excluded_movements == ()
+        assert all(catalog.tracks[track].recording_id == recording.id for track in recording.track_ids)
+    assert not catalog.diagnostics
+
+
 def test_track_with_only_a_file_and_no_optional_tags_is_published_standalone(
     seeds: Seeds, tmp_path: Path
 ) -> None:
@@ -560,6 +609,20 @@ def test_symlinked_files_and_folders_are_refused_and_never_followed(
         "a/2.flac",
         "linked-folder",
     }
+
+
+def test_fifo_named_as_audio_is_reported_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    import sys
+    os.mkfifo(tmp_path / "song.flac")
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; from pathlib import Path; from jaapje.music import scan_library; "
+         "c=scan_library(Path(sys.argv[1])); "
+         "assert not c.tracks; assert any(d.code == 'not_regular_file' for d in c.diagnostics)",
+         str(tmp_path)],
+        capture_output=True, timeout=3,
+    )
+    assert result.returncode == 0, result.stderr.decode()
 
 
 def test_identically_titled_albums_in_different_folders_are_not_merged(

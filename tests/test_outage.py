@@ -516,3 +516,21 @@ def test_health_snapshot_is_json_safe_and_never_contains_exception_messages():
         await rig.controller.close()
 
     run(scenario)
+
+
+def test_close_during_restored_message_cancels_prober_and_never_restores_host():
+    async def scenario() -> None:
+        rig = Rig()
+        await rig.controller.report_failure(FailureKind.LIVE_CONNECT_FAILED)
+        await rig.clock.advance_to(130.0)
+        rig.probe_ok = True
+        await rig.clock.advance_to(136.0)
+        assert rig.announcements()[-1] == "announce:connection_restored"
+
+        await rig.controller.close()
+        await rig.clock.advance_to(600.0)
+
+        assert "restore" not in [name for _, name in rig.events]
+        assert not rig.controller.accepts_activation()
+        assert not [task for task in asyncio.all_tasks() if task.get_name() == "outage-probe"]
+    run(scenario)

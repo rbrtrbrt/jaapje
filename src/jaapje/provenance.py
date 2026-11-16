@@ -22,3 +22,4 @@ class CallContext:
     turn_id: str
     call_id: str | None
     actor: Literal["user", "agent"]
+    activation_id: int | None = None

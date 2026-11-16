@@ -30,6 +30,10 @@ class RecencyError(Exception):
     """Recency could not be read or written; the message says what to do."""
 
 
+class RecencyDurabilityError(RecencyError):
+    """The new timestamps are published, but crash durability is uncertain."""
+
+
 class RecencyStore:
     """Thread-safe last-played store backed by one private JSON file.
 
@@ -80,8 +84,9 @@ class RecencyStore:
         """Record that ``track_id`` actually began emitting at ``when`` (aware).
 
         Keeps the later of the stored and the given time, and persists before
-        returning. Raises ``RecencyError`` when the store is degraded or the
-        write fails (the in-memory state is then unchanged).
+        returning. Pre-publication failures raise ``RecencyError`` without changing
+        memory. ``RecencyDurabilityError`` means replacement is visible and the
+        live snapshot agrees, but directory crash durability could not be confirmed.
         """
         if when.tzinfo is None or when.utcoffset() is None:
             raise ValueError("emission time must be timezone-aware")
@@ -93,13 +98,22 @@ class RecencyStore:
             if current is not None and current >= when:
                 return
             updated = {**self._played, track_id: when}
-            self._write(updated)
+            try:
+                self._write(updated)
+            except RecencyDurabilityError:
+                self._played = updated
+                raise
             self._played = updated
 
     def reset(self) -> None:
         """Administrator reset: forget all recency (also recovers a corrupt file)."""
         with self._lock:
-            self._write({})
+            try:
+                self._write({})
+            except RecencyDurabilityError:
+                self._played = {}
+                self._problem = None
+                raise
             self._played = {}
             self._problem = None
 
@@ -150,8 +164,11 @@ def _write_atomic(path: Path, data: bytes) -> None:
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        raise RecencyDurabilityError("recency published; directory durability is uncertain") from exc

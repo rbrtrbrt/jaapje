@@ -154,14 +154,34 @@ PASSEND_LEZEN_EMAIL="your-Passend-Lezen-login"
 PASSEND_LEZEN_PASSWORD="your-Passend-Lezen-password"
 JAAPJE_GEMINI_MODEL="gemini-3.8-live"
 JAAPJE_ADMIN_INTERFACE="tailscale0"
+JAAPJE_PL_DOWNLOAD_CONDITIONS_ACCEPTED=false
+JAAPJE_PL_OFFLINE_AUTHORIZED=false
+JAAPJE_TTS_AUTHORIZED=false
 ```
 
 CLI arguments override environment settings; environment settings override shipped defaults. The checkout-root `.env` does not overwrite an already supplied environment value. Keep credentials, calibration and explicit model selection identical between Testing and Production. Invalid models fail visibly; there is no automatic substitute. Standalone NRC credentials remain separate and are not a daily-paper fallback for R1.
 
+Content tools are installed only when `--data-dir`/`JAAPJE_DATA_DIR` is supplied. The unit supplies the instance root; leaving it unset is the supported wake/time/memory-only development mode. Missing Passend Lezen credentials remain an explicit source-local authentication failure, not anonymous login or a shutdown of music/voice/admin.
+
+| Setting | Environment | Default / constraint |
+| --- | --- | --- |
+| `--data-dir` | `JAAPJE_DATA_DIR` | Unset; explicit absolute private instance root required for content |
+| `--storage-mount` | `JAAPJE_STORAGE_MOUNT` | `/mnt/ssd`; must be an actual mounted filesystem before content directories are created |
+| `--pl-data-dir` | `PL_DATA_DIR` | `<data-dir>/passend-lezen`, within the instance/SSD |
+| `--music-state-dir` | `MUSIC_STATE_DIR` | `<data-dir>/music`, within the instance/SSD |
+| `--music-root` | `MUSIC_ROOT` | `/mnt/ssd/music`; administrator library, separate from writable instance state |
+| `--music-device` | `JAAPJE_MUSIC_DEVICE` | `USB Composite Device`; verify the actual PCM2704 route, never assume it from this fragment |
+| `--cache-cap-percent` | `JAAPJE_CACHE_CAP_PERCENT` | `80`, filesystem cap; protected artifacts are not eviction candidates |
+| `--tts-authorized` | `JAAPJE_TTS_AUTHORIZED` | `false`; CLI accepts `true` or `false` |
+| Download terms | `JAAPJE_PL_DOWNLOAD_CONDITIONS_ACCEPTED` | `false`; set true only after the actual account terms are accepted |
+| Offline source rights | `JAAPJE_PL_OFFLINE_AUTHORIZED` | `false`; possession of cached bytes does not establish continuing rights |
+
+External narration stays disabled until source rights, Gemini text processing and spending are explicitly authorized. Narration uses only `gemini-3.8-flash-tts`, never a substitute. Download/offline policy values accept explicit `true/false` or `1/0`; invalid policy configuration fails visibly. These gates are not inferred from supplied credentials.
+
 | Data | Deployment location | Ownership |
 | --- | --- | --- |
 | Human-editable Markdown | `/mnt/ssd/jaapje/<instance>/memory` | Memory worker; pinning is visibility, not authority |
-| Allocation, rename, habit and analysis state | `.../state/memory` | Operational state, excluded from discovery; loss is not a reset |
+| Allocation, rename, habit, analysis and projection-order state | `.../state/memory` plus hidden initialization/high-water markers under the memory root | Operational state, excluded from discovery; loss is not a reset |
 | Authorized artifacts and canonical reading history | `.../passend-lezen` | Provider; evictable artifacts never own progress |
 | Exact music plan, recency and level | `.../music` | Music player; restart restores paused |
 | Administrator-supplied music | `/mnt/ssd/music` | Administrator; service sandbox is read-only here |
@@ -172,6 +192,8 @@ CLI arguments override environment settings; environment settings override shipp
 Private text, cookies, capability URLs, listening history and backups are sensitive. No application-level disk encryption is provided. Do not delete operational state to clear a dashboard alert: use the explicit repair operation and retain its conservative replay floor. Do not merge Testing state into Production.
 
 Book cache pressure uses its independent configurable 80% filesystem cap and protection rules; newspaper narration has seven-day expiry. Neither policy deletes music, human memory or canonical progress. Source authorization is separate from file existence. Confirm account rights and the external Gemini text-processing/spending policy before real article generation.
+
+Backups must retain hidden root markers, including `.habit-identities`, `.habit-analysis-initialized` and `.progress-initialized`, together with the external state directory. Empty habit topics do not mean operational state may be discarded. Known missing/corrupt initialized state refuses only the affected writes/publication until explicit repair.
 
 ### 5. Install the shared supervisor template
 

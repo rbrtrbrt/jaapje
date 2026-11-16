@@ -239,9 +239,10 @@ def test_run_is_admitted_immediately_and_a_concurrent_trigger_is_refused(tmp_pat
             assert "habits/boeken" in dashboard  # published topics are listed
 
             again, page = await post(panel, "/analysis/run", {"action": "run"})
-            assert again == 409
-            assert "Vandaag is al een analyse geprobeerd" in page
-            assert runtime.client.calls == 1
+            assert again == 202
+            assert "Analyse gestart" in page
+            await settled(analysis)
+            assert runtime.client.calls == 2
 
     asyncio.run(scenario())
 
@@ -379,3 +380,27 @@ def test_mission_saves_never_touch_memory_write_health(tmp_path: Path) -> None:
 
     asyncio.run(failing_voice_write_stays_degraded())
     asyncio.run(failing_mission_save_leaves_memory_ready())
+
+
+def test_repair_controls_require_confirmation_and_restore_unavailable_analysis_state(tmp_path: Path) -> None:
+    runtime = Runtime(tmp_path, Client())
+
+    async def scenario() -> None:
+        async with serving(runtime):
+            pass
+        (tmp_path / "state" / "habit-analysis.md").write_text("corrupt")
+        async with serving(runtime) as (panel, analysis):
+            assert analysis.snapshot()["state"] == "unavailable"
+            status, body = await get(panel, "/")
+            assert status == 200 and 'action="/analysis/repair"' in body
+            assert 'action="/habits/repair"' in body
+            assert (await post(panel, "/analysis/repair", {}))[0] == 400
+            assert analysis.snapshot()["state"] == "unavailable"
+            status, body = await post(panel, "/analysis/repair", {"confirm": "repair"})
+            assert status == 200 and "ok" in body and analysis.snapshot()["state"] != "unavailable"
+            assert (await post(panel, "/habits/repair", {"confirm": "repair"}, {}))[0] == 403
+            assert (await post(panel, "/habits/repair", {}))[0] == 400
+            status, body = await post(panel, "/habits/repair", {"confirm": "repair"})
+            assert status == 200 and "Herstel" in body
+
+    asyncio.run(scenario())

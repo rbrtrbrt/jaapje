@@ -2,10 +2,11 @@
 
 Two profiles share one writer: #34's opt-in transcript (30 days/100 MiB) and the
 #49 SSD diagnostic profile (12 months/5 GB), the only permitted learning input.
-``read_transcripts`` is the offline reader for both schema versions.
+``read_transcripts`` is the offline reader for schema versions 1 to 3.
 
 Text records describe model transcription/generation, never proof of physical
-playback. Accepted records are best effort (no fsync/durability guarantee).
+playback; only a schema-3 ``render_end`` records how a finished turn's audio
+played out. Accepted records are best effort (no fsync/durability guarantee).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 _RECORD_LIMIT = 64 * 1024
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DIAGNOSTIC_RETENTION_DAYS = 365
 DIAGNOSTIC_MAX_TOTAL_BYTES = 5 * 1000**3
 
@@ -35,6 +36,8 @@ type TranscriptProfile = Literal["opt_in", "diagnostic"]
 type Actor = Literal["user", "agent"]
 type EventKind = Literal["content", "lifecycle"]
 type TurnStatus = Literal["completed", "interrupted", "unfinished"]
+type RenderStatus = Literal["completed", "interrupted", "unknown"]
+"""How a terminal turn's generated audio played out (``render_end``)."""
 type ToolOutcome = Literal["ok", "error", "unknown_tool", "cancelled"]
 """``cancelled``: the result was never observed; side effects may still have happened."""
 
@@ -516,6 +519,7 @@ class ConversationTranscript:
         self._sequence = 0
         self._terminal = False
         self._interrupted = False
+        self._rendered = False
 
     def start_session(self) -> str:
         self.end_session()
@@ -523,6 +527,7 @@ class ConversationTranscript:
         self._turn_id = None
         self._terminal = False
         self._interrupted = False
+        self._rendered = False
         self._emit("session_start", "lifecycle")
         return self._session_id
 
@@ -600,6 +605,23 @@ class ConversationTranscript:
             self._finish("interrupted")
             self._interrupted = True
 
+    def rendered(self, status: RenderStatus) -> None:
+        """Record how the just-finished turn's generated audio was played out.
+
+        ``completed``: every generated sample of that turn physically left the
+        speaker queue without being cut. Call after ``complete_turn`` once
+        playback has drained, ``interrupted`` when it was cut, or ``unknown``.
+        Only the first call for a terminal turn counts; it is a no-op while the
+        turn is still open or after a newer turn began, so a late drain never
+        attaches to the wrong turn. Rendering proves no hearing or consent.
+        """
+        if self._session_id is None or self._turn_id is None or not self._terminal:
+            return
+        if self._rendered:
+            return
+        self._rendered = True
+        self._emit("render_end", "lifecycle", status=status)
+
     def end_session(self) -> None:
         if self._session_id is None:
             return
@@ -614,6 +636,7 @@ class ConversationTranscript:
             self._input_at = None
             self._terminal = False
             self._interrupted = False
+            self._rendered = False
 
     def _finish(self, status: TurnStatus) -> None:
         if self._turn_id is None or self._terminal:
@@ -662,8 +685,10 @@ _EVENT_KINDS: dict[int, dict[str, EventKind]] = {
     },
 }
 _EVENT_KINDS[2] = {**_EVENT_KINDS[1], "tool_call": "content", "tool_result": "content"}
+_EVENT_KINDS[3] = {**_EVENT_KINDS[2], "render_end": "lifecycle"}
 _ACTORS = frozenset({"user", "agent"})
 _TURN_STATUSES = frozenset({"completed", "interrupted", "unfinished"})
+_RENDER_STATUSES = frozenset({"completed", "interrupted", "unknown"})
 _TOOL_OUTCOMES = frozenset({"ok", "error", "unknown_tool", "cancelled"})
 
 
@@ -688,6 +713,8 @@ class TranscriptEvent:
     text: str | None = None
     text_source: str | None = None
     status: TurnStatus | None = None
+    render: RenderStatus | None = None
+    """``render_end`` only: the playback terminal of its turn."""
     call_id: str | None = None
     name: str | None = None
     arguments: dict[str, object] | None = None
@@ -880,6 +907,11 @@ def _parse_record(line: bytes) -> TranscriptEvent | None:
             status=(
                 cast(TurnStatus, _member(record, "status", _TURN_STATUSES))
                 if event == "turn_end"
+                else None
+            ),
+            render=(
+                cast(RenderStatus, _member(record, "status", _RENDER_STATUSES))
+                if event == "render_end"
                 else None
             ),
             call_id=_optional(record, "call_id") if is_tool else None,

@@ -18,6 +18,8 @@ from jaapje.admin import AdminPanel, _panel
 from jaapje.habit_analysis import HabitAnalysis
 from jaapje.health import RuntimeHealth
 from jaapje.memory import (
+    ArticleProgress,
+    EditionProgressSnapshot,
     EditRecord,
     HabitObservation,
     HabitSnapshot,
@@ -27,15 +29,12 @@ from jaapje.memory import (
     RenamePerson,
     ResetDomain,
     ResetRecord,
-    SetNewspaperProgress,
     SourceEvent,
     merge_habits,
     protected_habit_lines,
 )
 from jaapje.memory._habits import parse_topic
 from jaapje.memory._layout import FIXED_TOPICS
-from jaapje.memory._newspapers import parse_newspapers
-from jaapje.provenance import CallContext
 
 NOW = datetime(2026, 10, 20, 9, tzinfo=UTC)
 PERSON = "people/_Willem Janssen_Wim_(zoon).md"
@@ -108,14 +107,16 @@ def test_edit_and_marker_splices_preserve_unrelated_bytes(store: MemoryStore) ->
     # A browser normalizes textarea line endings; untouched lines retain their bytes.
     submitted = original.decode().replace("\r\n", "\n").replace("Leest Trouw.", "Leest NRC.")
     result = store.admin_apply(EditRecord(HABIT, current_revision(store, HABIT), submitted), NOW)
-    expected = original.replace(b"Leest Trouw.", b"!!! Leest NRC.")
+    expected = original.replace(b"Leest Trouw.", b"Leest NRC.")
     assert result.status == "ok"
     assert path.read_bytes() == expected
     edited = parse_topic(expected.decode())[2]
-    assert edited.prefix.marker == "authoritative"
+    assert edited.prefix.marker is None
     assert edited.metadata is not None and edited.metadata.habit_id == "h1"
 
-    rejected = store.admin_apply(MarkLine(HABIT, result.revision or "", 3, "reject"), NOW)
+    authoritative = store.admin_apply(MarkLine(HABIT, result.revision or "", 3, "authoritative"), NOW)
+    assert authoritative.status == "ok"
+    rejected = store.admin_apply(MarkLine(HABIT, authoritative.revision or "", 3, "reject"), NOW)
     marked = path.read_bytes()
     assert rejected.status == "ok"
     assert b"!!! Leest NRC." in marked  # rejecting does not destroy authority
@@ -128,7 +129,7 @@ def test_edit_and_marker_splices_preserve_unrelated_bytes(store: MemoryStore) ->
     assert b"\t* xxx  Oude afwijzing.\r\n<!-- bewaar: spaties  -->\r\n" in path.read_bytes()
 
 
-def test_noop_save_preserves_all_bytes_and_only_inserted_lines_gain_authority(
+def test_noop_save_preserves_bytes_and_new_lines_never_gain_implicit_authority(
     store: MemoryStore,
 ) -> None:
     path = store.root / HABIT
@@ -147,12 +148,12 @@ def test_noop_save_preserves_all_bytes_and_only_inserted_lines_gain_authority(
     saved = store.admin_apply(EditRecord(HABIT, noop.revision or "", submitted), NOW)
     assert saved.status == "ok"
     data = path.read_bytes()
-    assert b"- Gewoon.\r\n  1. !!! Nieuw.\r\n" in data
+    assert b"- Gewoon.\r\n  1. Nieuw.\r\n" in data
     assert parse_topic(data.decode())[2].prefix.marker == "rejected"
-    assert "!!!" in parse_topic(data.decode())[2].prefix.markers
+    assert "!!!" not in parse_topic(data.decode())[2].prefix.markers
     restored = store.admin_apply(MarkLine(HABIT, saved.revision or "", 3, "restore"), NOW)
     assert restored.status == "ok"
-    assert parse_topic(path.read_bytes().decode())[2].prefix.marker == "authoritative"
+    assert parse_topic(path.read_bytes().decode())[2].prefix.marker is None
 
 
 PROPOSAL = (
@@ -161,29 +162,17 @@ PROPOSAL = (
 )
 
 
-@pytest.mark.parametrize(
-    ("edited", "expected"),
-    [
-        ("- ~~~ Slikt", "- ~~~ Slikt"),  # accept the proposal, keep it tentative
-        ("- Slikt", "- Slikt"),  # accept both
-        ("-  ~~~ Slikt", "-  ~~~ Slikt"),
-        ("- xxx ~~~ Slikt", "- xxx ~~~ Slikt"),  # reject: ??? replaced by xxx
-        ("- ??? Slikt", "- ??? Slikt"),  # early accept of the tentative line only
-        ("- Slikt soms", "- !!! Slikt soms"),  # a real rewrite gains authority
-        ("- !!! ~~~ Slikt", "- !!! ~~~ Slikt"),
-    ],
-)
-def test_review_decisions_in_the_editor_never_add_authority(
-    store: MemoryStore, edited: str, expected: str
+@pytest.mark.parametrize("submitted_markers", ["", "???", "~~~"])
+def test_raw_editor_preserves_existing_proposal_and_tentative_sigils(
+    store: MemoryStore, submitted_markers: str
 ) -> None:
     path = store.root / HABIT
     path.write_text(f"# Kranten\n{PROPOSAL}\n")
-    submitted = f"# Kranten\n{PROPOSAL.replace('- ??? ~~~ Slikt', edited, 1)}\n"
-
+    submitted = f"# Kranten\n{PROPOSAL.replace('??? ~~~', submitted_markers)}\n"
     saved = store.admin_apply(EditRecord(HABIT, current_revision(store, HABIT), submitted), NOW)
-
     assert saved.status == "ok"
-    assert path.read_text() == f"# Kranten\n{PROPOSAL.replace('- ??? ~~~ Slikt', expected, 1)}\n"
+    assert parse_topic(path.read_text())[1].prefix.markers == {"???", "~~~"}
+    assert "!!!" not in path.read_text()
 
 
 def test_accept_and_reject_actions_on_a_proposal(store: MemoryStore) -> None:
@@ -197,9 +186,9 @@ def test_accept_and_reject_actions_on_a_proposal(store: MemoryStore) -> None:
 
     assert rejected.status == restored.status == accepted.status == "ok"
     assert rejected_text == f"# Kranten\n{PROPOSAL.replace('???', 'xxx', 1)}\n"
-    assert path.read_text() == f"# Kranten\n{PROPOSAL.replace('??? ~~~', ' ', 1)}\n"
+    assert path.read_text() == f"# Kranten\n{PROPOSAL.replace('???', '', 1)}\n"
     (line,) = [line for line in parse_topic(path.read_text()) if line.metadata]
-    assert line.live and not line.prefix.markers
+    assert not line.live and line.prefix.markers == {"~~~"}
 
 
 @pytest.mark.parametrize("with_ids", [False, True])
@@ -221,13 +210,13 @@ def test_multiline_edit_keeps_rejection_on_corresponding_habit(
     assert saved.status == "ok"
     data = (store.root / HABIT).read_bytes()
     lines = parse_topic(data.decode())
-    assert lines[1].marker == "authoritative" and lines[1].live
+    assert lines[1].marker is None and lines[1].live
     assert lines[2].marker == "rejected" and not lines[2].live
     assert (
         data
         == (
-            "# Kranten\r\n- !!! Nieuw.\r\n"
-            f"- !!! xxx Gewijzigd oud.{metadata}\r\n<!-- bewaar  -->\r\n"
+            "# Kranten\r\n- Nieuw.\r\n"
+            f"- xxx Gewijzigd oud.{metadata}\r\n<!-- bewaar  -->\r\n"
         ).encode()
     )
 
@@ -242,13 +231,13 @@ def test_multiline_edit_matches_stable_ids_instead_of_positions(store: MemorySto
     assert saved.status == "ok"
     lines = parse_topic((store.root / HABIT).read_text())
     assert [line.marker for line in lines[1:-1]] == [
-        "authoritative",
-        "authoritative",
+        None,
+        None,
         "rejected",
     ]
     assert (store.root / HABIT).read_bytes() == (
-        f"# Kranten\n- !!! Veranderd ander.{second}\n- !!! Nieuw.\n"
-        f"- !!! xxx Veranderd oud.{first}\n"
+        f"# Kranten\n- Veranderd ander.{second}\n- Nieuw.\n"
+        f"- xxx Veranderd oud.{first}\n"
     ).encode()
 
 
@@ -276,7 +265,7 @@ def test_editor_covers_every_domain_and_allowlisted_root_files(
         NOW,
     )
     assert result.status == "ok"
-    assert target.read_bytes() == original + b"!!! Nieuwe notitie.\n"
+    assert target.read_bytes() == original + b"Nieuwe notitie.\n"
 
 
 def test_nightly_publish_between_read_and_save_conflicts_without_losing_publication(
@@ -324,7 +313,7 @@ def test_pin_preserves_note_bytes_and_revision_checked_person_rename_preserves_p
     assert renamed.status == "ok" and renamed.record == "people/_Willem Jansen_Wim_(zoon).md"
     assert not (store.root / PERSON).exists()
     text = (store.root / renamed.record).read_text(encoding="utf-8")
-    assert "!!! full_name: Willem Jansen" in text
+    assert "full_name: Willem Jansen" in text
     assert "- phone: +31612345678\n\nKomt op zondag.\n" in text
     # The administrator can correct the authoritative identity a second time.
     again = store.admin_apply(
@@ -448,31 +437,47 @@ def test_admin_writes_share_the_cooperative_maintenance_lock(store: MemoryStore)
     assert (store.root / PERSON).read_bytes() == before
 
 
-def test_marked_newspaper_headings_remain_recognized_and_rejection_blocks_live_recreation(
+def test_managed_newspaper_projection_allows_annotations_but_refuses_progress_edits_and_reset(
     store: MemoryStore,
 ) -> None:
-    path = "newspapers.md"
-    original = "# Kranten\n\n## NRC 2026-10-19\n- article: a1\n"
-    (store.root / path).write_text(original)
-    edited = store.admin_apply(
-        EditRecord(path, current_revision(store, path), original.replace("10-19", "10-20")), NOW
+    projection = EditionProgressSnapshot(
+        provider="passend_lezen", revision=1, publication="NRC", format="ekt",
+        edition_id="nrc-2026-10-20", edition_date=NOW.date(), source_version="v1",
+        articles=(ArticleProgress(article_id="a1", source_version="v1", artifact_id=None,
+                                  title="Artikel", state="finished"),),
+        listened_at=NOW,
     )
-    assert edited.status == "ok"
-    papers = parse_newspapers((store.root / path).read_text())
-    assert papers.on(NOW.date())[0].articles == ("a1",)
-    rejected = store.admin_apply(MarkLine(path, edited.revision or "", 3, "reject"), NOW)
-    assert rejected.status == "ok"
-    assert not parse_newspapers((store.root / path).read_text()).on(NOW.date())
-    context = CallContext(
-        input_at=NOW, run_id="test", session_id="test", turn_id="test", call_id="test", actor="user"
+    result = store.apply_progress_snapshot(projection, NOW)
+    assert result.status in {"applied", "rebuilt"}
+    raw = store.read_raw("newspapers.md")
+    assert raw.status == "ok"
+    saved = store.admin_apply(
+        EditRecord(raw.path, raw.revision or "", raw.text + "Eigen aantekening.\n"), NOW
     )
-    result = store.apply(
-        SetNewspaperProgress(source="NRC", date=NOW.date().isoformat(), article_id="a1"), context
+    assert saved.status == "ok"
+    annotated = store.read_raw(raw.path)
+    assert annotated.text == raw.text + "Eigen aantekening.\n"
+    refused = store.admin_apply(
+        EditRecord(raw.path, annotated.revision or "", annotated.text.replace("Artikel", "Vervalsing")),
+        NOW,
     )
-    assert result.status == "protected"
-    restored = store.admin_apply(MarkLine(path, rejected.revision or "", 3, "restore"), NOW)
-    assert restored.status == "ok"
-    assert parse_newspapers((store.root / path).read_text()).on(NOW.date())[0].articles == ("a1",)
+    assert refused.status == "protected"
+    assert store.admin_apply(ResetRecord(raw.path, annotated.revision or ""), NOW).status == "protected"
+    assert store.read_raw(raw.path).text == annotated.text
+
+
+def test_raw_save_preserves_sigils_and_accept_only_removes_proposal_marker(store: MemoryStore) -> None:
+    original = "# Kranten\n  > - ??? ~~~ !!! Voorstel.\n"
+    (store.root / HABIT).write_text(original)
+    saved = store.admin_apply(
+        EditRecord(HABIT, current_revision(store, HABIT), original.replace("Voorstel", "Correctie")), NOW
+    )
+    assert saved.status == "ok"
+    assert store.read_raw(HABIT).text == original.replace("Voorstel", "Correctie")
+    accepted = store.admin_apply(MarkLine(HABIT, saved.revision or "", 2, "accept"), NOW)
+    assert accepted.status == "ok"
+    assert store.read_raw(HABIT).text == "# Kranten\n  > -  ~~~ !!! Correctie.\n"
+
 
 
 class Forms(HTMLParser):
@@ -576,7 +581,7 @@ def test_real_forms_edit_reject_restore_pin_and_rename_and_refresh_context(
             target, fields = Forms(html).action("save")
             fields["text"] = fields["text"].replace("+31612345678", "+31687654321")
             status, html, _ = await fetch(target, fields=fields)
-            assert status == 200 and "!!! phone: +31687654321" in html
+            assert status == 200 and "- phone: +31687654321" in html
             target, fields = Forms(html).action("rename")
             fields.update(attribute="aliases", value="Willy")
             status, html, _ = await fetch(target, fields=fields)
@@ -594,7 +599,7 @@ def test_real_forms_edit_reject_restore_pin_and_rename_and_refresh_context(
             status, html, _ = await fetch(target, fields=fields)
             # A new habit is tentative (~~~): hidden until corroborated or accepted.
             assert status == 200 and "Trouw" not in str((await worker.read(HABIT)).data)
-            target, fields = Forms(html).action("accept")
+            target, fields = Forms(html).action("clear_tentative")
             assert fields["line"] == "2"  # offered only on the ~~~ line
             status, _, _ = await fetch(target, fields=fields)
             assert status == 200 and "Trouw" in str((await worker.read(HABIT)).data)
@@ -605,7 +610,7 @@ def test_real_forms_edit_reject_restore_pin_and_rename_and_refresh_context(
             assert status == 200
             context = await worker.session_context()
             assert context is not None
-            assert "!!! phone: +31687654321" in context.prompt
+            assert "- phone: +31687654321" in context.prompt
             assert "Willy" in context.prompt and "### notes/_42 Tandarts.md" in context.prompt
             status, html, _ = await fetch("/preferences")
             assert status == 200 and "habits/kranten.md" in html and PERSON not in html
@@ -628,7 +633,7 @@ def test_http_stale_editor_shows_current_revision_and_keeps_unsaved_proposal(
             status, conflict, _ = await asyncio.to_thread(request, panel.port, target, fields=stale)
             assert status == 409 and current.revision in conflict
             assert "Niet opgeslagen voorstel" in conflict and "Mijn oude voorstel." in conflict
-            assert "!!! Nieuw." in conflict
+            assert "Nieuw." in conflict
             assert "Mijn oude voorstel" not in (store.root / HABIT).read_text()
 
     asyncio.run(scenario())
@@ -700,7 +705,7 @@ def test_panel_write_deadline_preserves_proposal_and_reports_uncertainty(
             finally:
                 release.set()
             current = await worker.read_raw(HABIT)
-            assert current.status == "ok" and "!!! Mijn correctie <blijft>." in current.text
+            assert current.status == "ok" and "Mijn correctie <blijft>." in current.text
 
     asyncio.run(scenario())
 
@@ -810,5 +815,5 @@ def test_explicit_rejection_does_not_spill_to_similar_inserted_prose(
     saved = store.admin_apply(EditRecord(HABIT, current_revision(store, HABIT), submitted), NOW)
     assert saved.status == "ok"
     lines = parse_topic((store.root / HABIT).read_text())
-    assert lines[1].marker == "authoritative" and lines[1].live
+    assert lines[1].marker is None and lines[1].live
     assert lines[2].marker == "rejected" and not lines[2].live

@@ -97,3 +97,17 @@ def test_failed_write_leaves_the_previous_recency_in_memory_and_on_disk(tmp_path
 
     assert store.snapshot() == {T1: NOON}
     assert RecencyStore(directory / "r.json").snapshot() == {T1: NOON}
+
+
+def test_directory_fsync_failure_reports_uncertainty_but_snapshot_matches_published_file(tmp_path, monkeypatch):
+    import os
+    store = RecencyStore(tmp_path / "recency.json")
+    real_fsync = os.fsync
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("injected directory durability failure")
+        real_fsync(fd)
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    with pytest.raises(RecencyError, match="durability|duurzaam"):
+        store.record_emitted(T1, NOON)
+    assert store.snapshot() == RecencyStore(store.path).snapshot() == {T1: NOON}
