@@ -376,6 +376,7 @@ class AudioHAL:
             "opening_cues": 0,
             "closing_cues": 0,
             "cue_capture_discarded": 0,
+            "recording_observer_errors": 0,
         }
         self._status_counts = [0] * len(_STATUS_FLAGS)
         self._unknown_status_events = 0
@@ -428,6 +429,9 @@ class AudioHAL:
         self._opening_cue_pcm = opening_cue(cfg.playback_hardware_rate)
         self._closing_cue_pcm = closing_cue(cfg.playback_hardware_rate)
         self._model_audio_observer: Callable[[int, PCMFormat], None] | None = None
+        self._conversation_capture: Callable[[bytes, int], None] | None = None
+        self._conversation_playback: Callable[[bytes, int], None] | None = None
+        self._conversation_loss: Callable[[str], None] | None = None
         self._playback_meta_lock = threading.Lock()
         self._playback_started_at: float | None = None
         self._play_last_enqueue: float = 0.0
@@ -456,6 +460,56 @@ class AudioHAL:
         and must not perform control I/O.
         """
         self._model_audio_observer = observer
+
+    def set_conversation_audio_observers(
+        self,
+        *,
+        capture: Callable[[bytes, int], None] | None,
+        playback: Callable[[bytes, int], None] | None,
+        loss: Callable[[str], None] | None = None,
+    ) -> None:
+        """Attach bounded recording producers, never storage work, to the HAL.
+
+        Input is processed ASR before speech gating; output is final post-gain
+        mono handed to the speech device. Recording admission belongs to its
+        owner, independently of capture, playback and convergence.
+        """
+        cfg = self.config
+        if (capture is not None or playback is not None) and (
+            cfg.input_sample_rate != 16000 or cfg.playback_hardware_rate != 16000
+            or cfg.channels != 1 or cfg.sample_width != 2
+        ):
+            raise ValueError("conversation recording requires 16 kHz mono PCM16")
+        self._conversation_capture = capture
+        self._conversation_playback = playback
+        self._conversation_loss = loss
+
+    def _record_conversation_input(self, pcm: bytes, captured_at_ns: int) -> None:
+        observer = self._conversation_capture
+        if observer is None:
+            return
+        try:
+            observer(pcm, captured_at_ns)
+        except Exception:
+            # A diagnostic failure cannot unwind the native audio callback.
+            self._conversation_capture = None
+            with self._health_lock:
+                self._health_counts["recording_observer_errors"] += 1
+
+    def _record_conversation_output(self, pcm: bytes, timing: Mapping[str, float]) -> None:
+        observer = self._conversation_playback
+        if observer is None:
+            return
+        queued = max(
+            0.0, timing.get("output_buffer_dac_time", 0.0) - timing.get("current_time", 0.0)
+        )
+        rendered_at_ns = time.monotonic_ns() + int(queued * 1_000_000_000)
+        try:
+            observer(pcm, rendered_at_ns)
+        except Exception:
+            self._conversation_playback = None
+            with self._health_lock:
+                self._health_counts["recording_observer_errors"] += 1
 
     @property
     def model_output_loss_count(self) -> int:
@@ -637,6 +691,17 @@ class AudioHAL:
             # PortAudio's priming flag describes initialization, not a fault.
             if status & ~0x10:
                 self._last_audio_fault_ns = time.monotonic_ns()
+        observer = self._conversation_loss
+        if observer is not None:
+            try:
+                if status & pyaudio.paInputOverflow:
+                    observer("input_overflow")
+                if status & pyaudio.paOutputUnderflow:
+                    observer("output_underflow")
+            except Exception:
+                self._conversation_loss = None
+                with self._health_lock:
+                    self._health_counts["recording_observer_errors"] += 1
 
     def _observe_capture_publish(self, result: CapturePublishResult, captured_at_ns: int) -> None:
         with self._health_lock:
@@ -1043,6 +1108,7 @@ class AudioHAL:
             if cue.data is not None:
                 data = apply_gain(cue.data, self._speech_gain)
                 self._observe_output(data, _frame_count, _time_info)
+                self._record_conversation_output(data, _time_info)
                 return (data, pyaudio.paContinue)
             render = self._playback.render(chunk_size)
             self._observe_playback(render)
@@ -1057,7 +1123,9 @@ class AudioHAL:
                 local_data = apply_gain(local.data, self._speech_gain)
                 self._observe_output(local_data, _frame_count, _time_info)
                 if local.emitted_model_audio:
+                    self._record_conversation_output(local_data, _time_info)
                     return (local_data, pyaudio.paContinue)
+            self._record_conversation_output(data, _time_info)
             if render.queued_bytes == 0:
                 with self._playback_meta_lock:
                     last_enqueue = self._play_last_enqueue
@@ -1134,6 +1202,7 @@ class AudioHAL:
                     channels=cfg.xvf3800_hardware_channels,
                     sample_width=cfg.sample_width,
                 )
+                self._record_conversation_input(near, reservation.captured_at_ns)
                 result = bridge.publish(
                     data=near,
                     format=self._capture_format,
@@ -1143,6 +1212,7 @@ class AudioHAL:
                 )
                 self._observe_capture_publish(result, reservation.captured_at_ns)
 
+            self._record_conversation_output(mono, _time_info)
             return (
                 mono_pcm16_to_stereo(mono, output_sample_width=cfg.sample_width),
                 pyaudio.paContinue,
@@ -1214,6 +1284,7 @@ class AudioHAL:
             reservation = bridge.reserve()
             self._observe_callback_status(_status)
             if in_data:
+                self._record_conversation_input(in_data, reservation.captured_at_ns)
                 result = bridge.publish(
                     data=in_data,
                     format=self._capture_format,
@@ -1334,6 +1405,7 @@ class AudioHAL:
             data = callback()
             if data is None:
                 return (b"", pyaudio.paComplete)
+            self._record_conversation_output(data, _time_info)
             return (data, pyaudio.paContinue)
 
         self._output_stream = pa.open(

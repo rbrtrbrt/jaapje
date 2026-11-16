@@ -84,6 +84,13 @@ Local speech uses its own bounded 1 MiB HAL queue, outside the 50 MB model ring.
 
 **Health/transcripts**: persistence stays opt-in (`--transcript-dir` or SSD `--diagnostic-log-dir` + `--diagnostic-mount`). Schema 3 adds `render_end`: completed only after the completed turn's model output physically drains, interrupted on cut-off, unknown when completion is unproved. Generated text is never proof of hearing. For storage/privacy, sink failures, cleanup deadlines and live limits, read [runtime operations](docs/issue-34-runtime-operations.md).
 
+**Conversation archive** (`conversation_archive.py`, #117): separately opt-in, private SSD
+audio for active wake interactions; `transcript.py` remains the sole text/learning recorder.
+HAL observers capture processed mic before gate and final post-gain rendered speech/cues
+without storage I/O in callbacks. Never archive idle-room audio or generated-but-unplayed
+replies. For persistent admin consent, inspection/streaming, retention, approximate timing,
+failure/cleanup and privacy limits, read [conversation recording](docs/admin-panel.md#conversation-recording-and-inspection-117).
+
 **Admin panel** (`admin/`, #54–#56; [editor/security/device verification](docs/admin-panel.md), [ADR-0003](docs/adr/0003-admin-panel-stdlib-thread.md)): Dashboard (`agent.health_snapshot()` plus `HabitAnalysis.snapshot()` status/alert and a manual-run button admitted by `request_run()` on the loop), raw Memory/Preferences editors and the mission editor (`analysis.mission` only, via `MemoryWorker.read_mission`/`save_mission`), served by stdlib `ThreadingHTTPServer` (at most 16 connection threads; routing serialized under one lock). It reads health via `run_coroutine_threadsafe` and memory only via `MemoryWorker`, off event-loop/PortAudio threads. It binds only `--admin-interface` (default `tailscale0`), fails closed into health without stopping voice, and has no auth (PRD R7). Every request passes `_network.admit` (Host, same-origin non-GET/HEAD, body cap) before `_panel.AdminPanel._route(Request)`. Script-free HTML forms carry revisions for saves, line markers, pins, person renames, confirmed resets and mission saves.
 
 **Wake word** (`wake_word.py`, `wakeword-training/`, `configs/`): a custom-trained Dutch ONNX model ("Jaapje") via LiveKit WakeWord — see `docs/spike-7-findings.md` for the underlying evaluation. Three detector implementations share one interface:
@@ -134,6 +141,7 @@ Vocabulary:
 - **Habit analysis job** — nightly background Gemini text call, split into **extraction** (LLM, governed by the editable *mission prompt* `habit-mission.txt`) and **merge** (pure function, no network). The split is architectural: it makes the merge testable offline and makes extraction failure a safe no-op.
 - **Sigils** — `!!!` explicitly marks authority (live writers return `protected`); ordinary administrator saves do not add it. `xxx` rejects a line; exact identity/text rejection is deterministic, paraphrase detection is best-effort. The nightly job writes `???` proposals and `~~~` tentative habits. Accepting `???` leaves any `~~~`; authority is separate. Markers follow whitespace/Markdown structural tokens, combine in any order, and `xxx` wins; `???`/`~~~` hide lines even beside `!!!`.
 - **Diagnostic log** — the SSD diagnostic transcript profile (`--diagnostic-log-dir`): rich JSONL including ASR transcripts, response text, tool calls/results, and an `actor: user | agent` tag; the only learning input. Deliberately not privacy-minimized; see ADR-0002.
+- **Conversation recording** — caregiver diagnostic audio of an activated interaction, not continuous room recording, source-content cache, model-generation log or proof of hearing. Canonical text transcripts and audio recordings have separate controls and retention.
 
 ## Conventions
 

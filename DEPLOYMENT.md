@@ -133,6 +133,7 @@ for instance in testing production; do
     "/mnt/ssd/jaapje/$instance/passend-lezen" \
     "/mnt/ssd/jaapje/$instance/music" \
     "/mnt/ssd/jaapje/$instance/diagnostics" \
+    "/mnt/ssd/jaapje/$instance/recordings" \
     "/mnt/ssd/jaapje/$instance/tmp" \
     "/mnt/ssd/jaapje/$instance/cache"
 done
@@ -202,10 +203,27 @@ when deliberately changing the assistant voice, then repeat acoustic qualificati
 | Exact music plan, recency and level | `.../music` | Music player; restart restores paused |
 | Administrator-supplied music | `/mnt/ssd/music` | Administrator; service sandbox is read-only here |
 | Rich diagnostic learning ledger | `.../diagnostics` | Existing transcript writer; separate 12-month/5-GB budget |
+| Optional conversation audio | `.../recordings` | Persistent admin opt-in, initially off; 14 days/20 GiB, separate from text |
 | Browser scratch/cache | `.../tmp`, `.../cache` | Private, bounded work; not durable history |
 | Editable extraction mission | `/home/robert/.config/jaapje/mission/habit-mission.txt` | Administrator; read afresh each analysis run |
 
 Private text, cookies, capability URLs, listening history and backups are sensitive. No application-level disk encryption is provided. Do not delete operational state to clear a dashboard alert: use the explicit repair operation and retain its conservative replay floor. Do not merge Testing state into Production.
+
+The tracked service configures `--conversation-recording-dir /mnt/ssd/jaapje/%i/recordings`
+and `--conversation-recording-mount /mnt/ssd`; this makes the **Gesprekken** controls
+available but does not enable recording. For a manual launch, the equivalent environment
+variables are `JAAPJE_CONVERSATION_RECORDING_DIR` and
+`JAAPJE_CONVERSATION_RECORDING_MOUNT`; CLI flags win. Both paths must be absolute and
+the recording root must be below the real mounted SSD. Missing/unsafe storage refuses
+recording, never falls back to SD. Do not enable before the user/other participants'
+recording consent is settled. Audio is local caregiver diagnostics, not new learning input.
+
+See [conversation inspection](docs/admin-panel.md#conversation-recording-and-inspection-117)
+for the persisted switch, partial recordings, playback/download and independent retention.
+Turning it off does not delete old recordings or stop canonical text logging. Conversely,
+`--no-transcripts` disables text persistence/learning, not separately enabled audio.
+Back up recording settings and private audio only under the intended retention/access policy;
+backups/downloads are not deleted by the application's automatic retention.
 
 Book cache pressure uses its independent configurable 80% filesystem cap and protection rules; newspaper narration has seven-day expiry. Neither policy deletes music, human memory or canonical progress. Source authorization is separate from file existence. Confirm account rights and the external Gemini text-processing/spending policy before real article generation.
 

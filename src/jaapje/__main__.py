@@ -38,6 +38,7 @@ from .config import ConfigurationError, ContentConfig, GateConfig, HardwareConfi
 from .console import ConsoleSink
 from .content_host import ContentHost
 from .content_runtime import ContentRuntime, open_content
+from .conversation_archive import ArchiveConfig, ConversationArchive
 from .habit_analysis import HabitAnalysis
 from .habit_extraction import DEFAULT_MODEL as ANALYSIS_MODEL
 from .habit_extraction import MISSION_PATH, ExtractionConfig
@@ -49,6 +50,7 @@ from .provenance import CallContext
 from .tools import create_registry
 from .transcript import (
     ConversationTranscript,
+    TranscriptBrowser,
     TranscriptConfig,
     TranscriptWriter,
     disabled_snapshot,
@@ -239,6 +241,18 @@ async def main_async() -> None:
         help="mount point (the SSD) that must hold --diagnostic-log-dir; if it is not "
         "mounted, nothing is logged (no SD-card fallback)",
     )
+    parser.add_argument(
+        "--conversation-recording-dir", type=Path,
+        default=Path(os.environ["JAAPJE_CONVERSATION_RECORDING_DIR"])
+        if os.getenv("JAAPJE_CONVERSATION_RECORDING_DIR") else None,
+        help="private conversation audio directory; enables admin controls, not recording",
+    )
+    parser.add_argument(
+        "--conversation-recording-mount", type=Path,
+        default=Path(os.environ["JAAPJE_CONVERSATION_RECORDING_MOUNT"])
+        if os.getenv("JAAPJE_CONVERSATION_RECORDING_MOUNT") else None,
+        help="required SSD mount for conversation audio; no SD-card fallback",
+    )
     admin = parser.add_mutually_exclusive_group()
     admin.add_argument(
         "--admin-interface",
@@ -280,6 +294,7 @@ async def main_async() -> None:
 
     try:
         transcript_config(args)  # Reject inconsistent flags before touching hardware.
+        recording_config(args)
         memory_store(args)
         content_config(args)
         await _run(args)
@@ -328,6 +343,27 @@ def transcript_config(args: argparse.Namespace) -> TranscriptConfig | None:
     if args.transcript_dir is not None:
         return TranscriptConfig(directory=args.transcript_dir.expanduser())
     return None
+
+
+def recording_config(args: argparse.Namespace) -> ArchiveConfig | None:
+    """Configure the mounted archive capability; persisted admin consent is separate."""
+    directory, mount = args.conversation_recording_dir, args.conversation_recording_mount
+    if (directory is None) != (mount is None):
+        raise ConfigurationError(
+            "--conversation-recording-dir and --conversation-recording-mount go together"
+        )
+    if directory is None:
+        return None
+    directory, mount = directory.expanduser(), mount.expanduser()
+    if not directory.is_absolute() or not mount.is_absolute():
+        raise ConfigurationError("conversation recording paths must be absolute")
+    directory, mount = Path(os.path.abspath(directory)), Path(os.path.abspath(mount))
+    if directory == mount or not directory.is_relative_to(mount):
+        raise ConfigurationError("recording directory must be inside its mount point")
+    try:
+        return ArchiveConfig(directory=directory, mount_point=mount)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from None
 
 
 async def _run_monitored_session(
@@ -451,6 +487,7 @@ async def _run(args: argparse.Namespace) -> None:
     health = RuntimeHealth()
     hal: AudioHAL | None = None
     writer: TranscriptWriter | None = None
+    recordings: ConversationArchive | None = None
     memory: MemoryWorker | None = None
     agent: JaapjeAgent | None = None
     host = ContentHost()
@@ -458,6 +495,7 @@ async def _run(args: argparse.Namespace) -> None:
     outage: OutageController | None = None
     internet_task: asyncio.Task[None] | None = None
     panel: AdminPanel | None = None
+    transcript_browser: TranscriptBrowser | None = None
     health_task: asyncio.Task[None] | None = None
     analysis: HabitAnalysis | None = None
     analysis_task: asyncio.Task[None] | None = None
@@ -497,6 +535,8 @@ async def _run(args: argparse.Namespace) -> None:
             await stages.run("audio diagnostics", diagnostics.close(), timeout=6)
         if panel is not None:
             await stages.run("admin panel", panel.close(), timeout=6)
+        if transcript_browser is not None:
+            await stages.run("transcript browser", blocking(transcript_browser.close))
         await stages.tasks(tuple(task for task in (internet_task, content_task) if task is not None))
         if content is not None:
             await stages.run("local content", content.close(), timeout=20)
@@ -548,6 +588,9 @@ async def _run(args: argparse.Namespace) -> None:
         persistence = transcript_config(args)
         if persistence is not None:
             writer = TranscriptWriter(persistence)
+        archive_config = recording_config(args)
+        if archive_config is not None:
+            recordings = ConversationArchive(archive_config)
         logger.info(
             "[Jaapje] Transcripts: %s; learning input %s",
             persistence.profile if persistence else "disabled",
@@ -634,6 +677,7 @@ async def _run(args: argparse.Namespace) -> None:
             activation_lock=activation_lock,
             repeat_guidance=lambda: announcer(AnnouncementKind.REPEAT),
             announce=announcer,
+            recordings=recordings,
         )
         agent.print_devices()
         if args.input_device is not None:
@@ -750,12 +794,19 @@ async def _run(args: argparse.Namespace) -> None:
         if args.no_admin_panel:
             health.admin_panel("disabled")
         else:
+            live_writer = writer
+            transcript_browser = TranscriptBrowser(
+                persistence,
+                current_segment=(lambda: live_writer.current_segment)
+                if live_writer is not None else None,
+            )
             panel = AdminPanel(
                 health, agent.health_snapshot, memory, analysis=analysis, loop=loop,
                 logs=logs, runtime_state=runtime_state, service=service_info,
                 request_restart=request_restart, diagnostics=diagnostics,
                 progress_snapshot=admin_progress_snapshot if content is not None else None,
                 correct_progress=admin_correct_progress if content is not None else None,
+                recordings=recordings, transcripts=transcript_browser,
             )
             panel.start(args.admin_interface, args.admin_port)
         health_task = asyncio.create_task(agent.report_health(), name="runtime-health")
@@ -790,6 +841,9 @@ async def _run(args: argparse.Namespace) -> None:
         if writer is not None and not await writer.close():
             health.fault("transcript_failure")
             cleanup.errors.append(RuntimeError("transcript persistence or flush failed"))
+        if recordings is not None and not await recordings.close():
+            health.fault("conversation_recording_failure")
+            cleanup.errors.append(RuntimeError("conversation recording persistence or flush failed"))
         if cleanup.errors:
             health.increment("cleanup_failures", len(cleanup.errors))
         health.connection("stopped")

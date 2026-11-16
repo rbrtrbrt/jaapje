@@ -6,7 +6,7 @@ For the ordered operator/user gates before first handover, use the [R1 first-rel
 
 ## Working release: 2026-11-16
 
-Implementation is on branch `r1` in `/home/robert/jaapje-r1`, not installed over the user's existing checkout. Hardware: Raspberry Pi 4, arm64 Linux, XVF3800 enumerated, SSD mounted at `/mnt/ssd`; ALSA also reports a USB Composite Device, which is not independently verified here as an audible PCM2704 route. No live microphone recording, speaker playback, reboot, physical USB replug or service installation was authorized/performed by this implementation session.
+Implementation continues on uppercase branch `R1` in `/home/robert/jaapje-r1`, not installed over the user's existing checkout. Hardware: Raspberry Pi 4, arm64 Linux, XVF3800 enumerated, SSD mounted at `/mnt/ssd`; ALSA also reports a USB Composite Device, which is not independently verified here as an audible PCM2704 route. No live microphone recording, speaker playback, reboot, physical USB replug or service installation was performed by this implementation session.
 
 Historical evidence below is retained with its scope. Unfinished integration, mock-output tests and source discovery are never promoted to current physical acceptance. No owner issue should close solely because its historical component tests passed.
 
@@ -223,3 +223,59 @@ An intact render record supports timing/provenance, not proof the user heard or 
 the suggestion. Real-user-log review remains necessary before claiming learning quality.
 
 Admin repair/restart/audio requests require explicit administrator action through the common tailnet/same-origin gate. A restart request is accepted before cleanup; only a verified new process instance proves it returned. A rendered diagnostic signal is runtime evidence, not proof a person heard it or the final acoustic gate passed.
+
+## Optional caregiver conversation recording (#117)
+
+Implemented on uppercase `R1`, separate from the deployed checkout. The persistent
+**Gesprekken** switch starts off; enabling applies from the next activation and disabling
+immediately fences new audio while retaining old recordings. Default audio policy:
+14 days/20 GiB and two-hour interaction limit, private SSD only. The archive captures
+processed mic before the playback gate plus final post-gain HAL speech/cues, not idle-room
+audio or generated-but-unplayed model replies. A missed wake that opens no activation
+cannot be diagnosed from an audio recording. Canonical JSONL remains the sole text and
+habit-learning recorder, with independent retention/opt-in.
+
+Tests were written before implementation and failing public storage/HTTP/HAL/activation/CLI
+tracers were observed. Independent reviewers inspected implementation and test names/
+assertions. Added regression fixes cover next-activation consent, jittered live-before-
+preroll ordering, durable active/finalized transcript bindings, inactive retention,
+bounded directory discovery and expiring cursor cleanup, hardware-loss metadata,
+explicit media Origin refusal and descriptor closure on validation failure/disconnect.
+
+An isolated managed-Chromium session used real archive/text/panel modules with synthetic
+text/PCM only: saved on then off, inspected linked actor/time/generated-not-heard and
+interrupted evidence, opened readable speech with technical records in closed details,
+decoded a one-second stereo WAV through native controls without autoplay, and downloaded
+64,044 bytes. The browser was muted; no HAL/native device or real conversation ran.
+Preview, generated data and download were removed.
+
+The tracked supervisor's new flags passed `systemd-analyze verify`; 19 deployment Bash
+blocks passed syntax-only parsing. This does not establish installed startup, consent,
+actual SSD throughput/audio coexistence, acoustic timing or tailnet isolation. The
+[first-release plan](r1-first-release-plan.md) now includes recording-enabled/disabled
+resource comparison and caregiver/user recording review before handover. Recordings,
+downloads and transcripts remain sensitive; backups/downloads are outside app retention.
+
+Cached-wake harness under concurrent full-suite/strict-typecheck load: exact parity/reset,
+10/10 recorded wake clips at 0.4 and zero false positives over 125 TV frames passed;
+latency failed its <80-ms target (124.1 ms cached, 668.9 ms full). This is a failed
+loaded measurement, not a release pass or proof recording caused a detector regression.
+Keep it distinct from any subsequent isolated run and from actual recording-enabled
+device qualification. Ruff passed; the first final typecheck attempt timed out under
+concurrent load and supplies no typing-pass claim.
+
+Final feature verification: **57 focused tests passed** (one SDK deprecation warning);
+repository Ruff passed, strict Pyright reported **0 errors/0 warnings**, and the final
+test-only correction passed focused Ruff. Full hermetic run: **2,003 passed /1 failed**,
+two warnings, 488.66 seconds. Its one failure was the new late-binding test assuming
+an asynchronous inode-checked metadata read could never be temporarily unavailable.
+The test now waits for the exact published identity without treating unavailability
+as success, proves a separate recording is unchanged, and always closes its resources.
+All 57 feature cases then passed; the full suite was not rerun after this test-only fix.
+No physical `task test-audio`/`task check` was run unattended.
+
+Subsequent isolated cached-wake harness: **ALL PASS**. Exact cached/full parity and
+reset checks passed; cached median **24.4 ms** versus full **313.4 ms**, 10/10 recorded
+wake clips at 0.4, zero false positives over 125 TV frames (48.41 seconds overall).
+The earlier loaded 124.1-ms failure remains recorded above; neither run measures actual
+recording-enabled acoustic/resource coexistence.

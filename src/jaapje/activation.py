@@ -200,6 +200,13 @@ class LocalWakeListener:
     def retained_through(self) -> int:
         return self._frames[-1].chunk.sequence if self._frames else -1
 
+    def recording_preroll(self) -> tuple[CapturedAudio, ...]:
+        """Snapshot only the validated active utterance, without consuming it."""
+        if not self._active:
+            return ()
+        self.check()
+        return tuple(self._frames)
+
     def check(self) -> None:
         if self._fatal is not None:
             raise RuntimeError(self._fatal)

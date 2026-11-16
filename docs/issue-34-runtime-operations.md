@@ -19,7 +19,9 @@ component evidence, not qualification of the new wake lifecycle.
    no word alignment, so retained PCM includes the wake word; this is **not proof
    of exact post-keyword-only isolation**. Saturated/ambiguous boundaries and
    capture gaps fail closed. Setup retention is capped at 500 frames (20 seconds,
-   640,000 PCM bytes), never persisted or carried into another activation.
+   640,000 PCM bytes) and never carried into another activation. It stays in RAM
+   unless the independent caregiver conversation archive is explicitly enabled;
+   then only the validated current utterance is copied into that local archive.
 4. Connection setup proceeds while capture retains the command. The rising cue
    waits for 400 ms of initial-utterance quiet. Cue output and its 250-ms tail are
    tagged in capture rather than erased; these samples are not clean user input.
@@ -95,6 +97,27 @@ that saves terminal output can therefore retain conversation contents independen
 of transcript settings; configure its access and retention accordingly. Health
 snapshots themselves contain no text, PCM, tool arguments/results, credentials, or
 exception payloads. Transcripts are records, not agent memory.
+
+### Optional caregiver conversation audio
+
+The [Gesprekken page](admin-panel.md#conversation-recording-and-inspection-117)
+can independently enable local SSD audio recording when its storage capability is
+configured. Text flags above are not an audio-off switch. Audio begins only for a
+new authorized activation; off fences new capture immediately without deleting history.
+Processed microphone is captured before the playback gate, including speech suppressed
+from Gemini; speech-device samples are captured after gain at actual callback rendering,
+including cues. Neither is an acoustic recording of what the person heard.
+
+Recordings use stereo 16-kHz PCM16 WAV on one approximate shared timeline (microphone
+left, device output right), bounded producers and a daemon storage writer, never
+filesystem I/O in PortAudio callbacks. Callback anchor jitter is reconciled with
+sample continuity; missing data, hardware overflow/underflow and queue/storage failures
+remain explicit rather than silently claiming a complete conversation. Recording stops
+at the interaction handoff, before deferred content; it does not archive ordinary
+book/newspaper/music playback or idle room audio. The default 14-day/20-GiB audio policy
+is separate from canonical text retention, and recordings are not habit-learning input.
+
+### Canonical text writer storage
 
 The writer creates nested directories as needed, secures the selected directory to
 `0700` and matching files to `0600`, and rejects symlink paths, foreign-owned

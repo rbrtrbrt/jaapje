@@ -40,6 +40,7 @@ def page(
         f"<title>Jaapje beheer: {escape(title)}</title>{meta}<style>{_STYLE}</style></head>"
         '<body><nav><a href="/">Dashboard</a><a href="/playback">Afspelen</a>'
         '<a href="/logs">Logs</a><a href="/memory">Geheugen</a>'
+        '<a href="/conversations">Gesprekken</a>'
         '<a href="/preferences">Voorkeuren</a><a href="/mission">Missie</a>'
         '<a href="/progress">Voortgang</a><a href="/audio">Audio</a>'
         '<a href="/service">Service</a></nav>'

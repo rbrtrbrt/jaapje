@@ -11,6 +11,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from google import genai
@@ -23,6 +24,7 @@ from .capture import CaptureBridgeClosed
 from .config import JAAPJE_VOICE
 from .console import ConsoleSink
 from .content_host import Activation, ActivationEvent, ContentHost
+from .conversation_archive import ConversationArchive
 from .gemini_events import (
     GoAway,
     InputTranscriptDelta,
@@ -113,6 +115,7 @@ class JaapjeAgent:
         inactivity_seconds: float = 30.0,
         announce: Callable[[AnnouncementKind], Awaitable[None]] | None = None,
         extra_declarations: list[types.Tool] | None = None,
+        recordings: ConversationArchive | None = None,
     ) -> None:
         self.hal = hal
         self.registry = registry
@@ -127,6 +130,14 @@ class JaapjeAgent:
         self.gate = gate
         self.health = health or RuntimeHealth()
         self.transcript = transcript or ConversationTranscript(None)
+        self.recordings = recordings
+        self._recording_id: str | None = None
+        self._recording_attempted = False
+        if recordings is not None:
+            self.hal.set_conversation_audio_observers(
+                capture=recordings.capture_input, playback=recordings.capture_output,
+                loss=recordings.mark_incomplete,
+            )
         self.console = console
         self.memory = memory
         self._stop = asyncio.Event()
@@ -264,6 +275,7 @@ class JaapjeAgent:
         assert self.listener is not None
         self.activation = self.host.begin_activation()
         activation = self.activation
+        self._recording_attempted = False
         self._end.clear()
         self.last_activity = time.monotonic()
         self.live_failed = False
@@ -272,10 +284,12 @@ class JaapjeAgent:
         self.clear_volume_input()
         self._volume_exclusive = True
         lost = True
+        recording_outcome = "completed"
         connection: asyncio.Task[None] | None = None
         stopped: asyncio.Task[bool] | None = None
         try:
             self.listener.activate(wake)
+            self._begin_recording()
             connection = asyncio.create_task(self._connection(), name="activated-live")
             stopped = asyncio.create_task(self._stop.wait(), name="activation-stop")
             done, _ = await asyncio.wait(
@@ -300,10 +314,13 @@ class JaapjeAgent:
                         self.host.announcement_rendered(ticket, kind, success=success)
             lost = self._shutdown or self._closing_cue_failed
         except CommandUnavailableError:
+            recording_outcome = "incomplete"
+            self._begin_recording(retained=False)
             self.health.fault("activation_input_unavailable")
             if self.repeat_guidance is not None:
                 await self.repeat_guidance()
         except Exception:
+            recording_outcome = "failed"
             self.health.increment("session_failures")
             if self._shutdown:
                 raise
@@ -352,6 +369,11 @@ class JaapjeAgent:
                         break
                     if primary is None:
                         primary = error
+            if recording_outcome == "completed" and (
+                lost or primary is not None or cleanup.errors
+            ):
+                recording_outcome = "interrupted"
+            self._finish_recording(recording_outcome)
             self.listener.release()
             try:
                 self.host.end_activation(
@@ -361,6 +383,41 @@ class JaapjeAgent:
                 self.activation = None
                 self.clear_volume_input()
             cleanup.finish(primary)
+
+    def _begin_recording(self, *, retained: bool = True) -> None:
+        archive = self.recordings
+        if archive is None or self._recording_attempted or self.activation is None:
+            return
+        self._recording_attempted = True
+        try:
+            if not archive.snapshot().get("enabled"):
+                return
+            frames = (
+                self.listener.recording_preroll()
+                if retained and self.listener is not None else ()
+            )
+            now_ns = time.monotonic_ns()
+            origin = frames[0].chunk.captured_at_ns if frames else now_ns
+            started = datetime.now(UTC) - timedelta(
+                microseconds=max(0, (now_ns - origin) // 1000)
+            )
+            self._recording_id = archive.begin(
+                str(self.activation.id), started_at_ns=origin,
+                timestamp_utc=started.isoformat(),
+            )
+            if self._recording_id is not None:
+                for captured in frames:
+                    archive.capture_input(captured.chunk.data, captured.chunk.captured_at_ns)
+        except Exception:
+            self.health.fault("conversation_recording_failure")
+
+    def _finish_recording(self, outcome: str) -> None:
+        recording_id, self._recording_id = self._recording_id, None
+        if recording_id is not None and self.recordings is not None:
+            try:
+                self.recordings.finish(recording_id, outcome)
+            except Exception:
+                self.health.fault("conversation_recording_failure")
 
     def request_end(self) -> None:
         """Semantic end, released only after required foreground responses."""
@@ -561,6 +618,13 @@ class JaapjeAgent:
             self.health.connection("connected")
             self.health.increment("sessions")
             self.transcript.start_session()
+            if self.recordings is not None and self._recording_id is not None:
+                identity = self.transcript.session_identity
+                if identity is not None:
+                    try:
+                        self.recordings.bind_transcript(self._recording_id, *identity)
+                    except Exception:
+                        self.health.fault("conversation_recording_failure")
             if self.listener is not None:
                 try:
                     await self.listener.wait_initial_quiet()
@@ -660,6 +724,12 @@ class JaapjeAgent:
         if self.outage is not None:
             snapshot["outage"] = self.outage.health_snapshot()
         degraded = audio["state"] == "degraded" or bool(transcript.get("failure_reason"))
+        if self.recordings is not None:
+            recordings = self.recordings.snapshot()
+            snapshot["recordings"] = recordings
+            degraded = degraded or bool(recordings.get("failure_reason")) or bool(
+                audio.get("recording_observer_errors")
+            )
         if self.memory is not None:
             memory = self.memory.snapshot()
             snapshot["memory"] = memory

@@ -369,3 +369,78 @@ revision 9 still completed. No HAL, audio/source/account calls or real provider 
 configured. Browser/fixture and temporary state were removed afterward.
 
 
+## Conversation recording and inspection (#117)
+
+Open **Gesprekken** (`/conversations`) to inspect canonical text sessions and optional
+audio recordings. This is private caregiver diagnostics, not a second recorder for habit
+learning. Old text remains inspectable with audio off; an audio recording may have no
+transcript when Live setup failed or text persistence was disabled.
+
+### On/off and storage
+
+The deployed template supplies a private per-instance SSD recording root and required
+mount. Manual launches use paired `--conversation-recording-dir` and
+`--conversation-recording-mount` flags (or the corresponding
+`JAAPJE_CONVERSATION_RECORDING_DIR` / `JAAPJE_CONVERSATION_RECORDING_MOUNT` variables).
+The capability is unavailable when not configured; nothing falls back to SD storage.
+
+Recording is initially **off**. Select **Aan**, explicitly confirm and save the current
+revision. The setting persists across restart and applies to the **next** activation,
+not halfway through an existing conversation. **Uit** immediately fences new audio,
+finalizes any captured portion and preserves old recordings. Conflicting edits require
+reload; uncertain/partial persistence must not be blindly retried. Unsafe/corrupt/lost
+initialized settings refuse recording instead of guessing that consent remains valid.
+Text logging/learning has its own flags; audio off does not disable it, and
+`--no-transcripts` does not turn separately enabled audio off.
+
+Default audio retention: **14 days or 20 GiB**, whichever is reached first, plus a
+two-hour per-interaction limit. Active files are protected; saturation/queue/storage
+failure is visible, not permission to slow voice or call an incomplete file complete.
+Age cleanup also runs while recording is off. Canonical text, music, memory and provider
+history are outside audio pruning. Downloaded copies/backups are outside this policy.
+
+### What the WAV means
+
+Each interaction is a stereo, 16-kHz PCM16 WAV:
+
+- **Left:** processed XVF3800 ASR microphone, before playback gating. It can contain
+  attempted interruptions Gemini never received, nearby speakers and residual echo.
+- **Right:** final post-gain speech-device PCM rendered by HAL, including listening cues
+  and local feedback within the interaction. Generated/queued-but-unplayed model audio
+  is not archived.
+
+Ordinary idle-room audio and uninterrupted book/newspaper/music playback are not
+archived. Only the validated current wake utterance may be included before detection;
+an uncertain boundary is not permission to save earlier room conversation. Failed
+activation may therefore contain feedback/missing context rather than the lost command.
+Turning off/new activation/cleanup fences prevent later room audio entering the file.
+
+The common timeline is approximate callback/DAC scheduling evidence. Sample continuity
+reconciles small callback jitter; explicit gap reasons, hardware overflow/underflow,
+partial/recovered outcomes and unknown provenance remain visible. A waveform is not an
+external acoustic recording or proof the user heard it. Muted output remains silent in
+the right channel. For latency qualification use the separate consented measurement.
+
+### Inspecting and downloading
+
+1. Choose an audio recording to view time, duration, outcome, gaps and association.
+2. Finalized audio offers native **play/pause/seek** controls and **WAV downloaden**.
+   Nothing autoplays; page load/reload never plays through Jaapje or changes its focus.
+   Browser playback is on the administrator's device. Active/unsafe/missing audio says
+   unavailable rather than serving a half-written file.
+3. Follow **Gekoppeld canoniek transcript**, or choose a text session directly. Actor,
+   time, tool outcomes and interrupted/unfinished/render state are shown as escaped
+   canonical records. Generated text is labelled as not proven heard.
+4. Follow continuation pages for more records. Discovery/body/output work and issued
+   cursors are bounded; pages report examined coverage, not a complete global chronology.
+   Reload the list if a cursor expired. Missing history is not fabricated as an empty
+   successful conversation.
+
+Audio supports private GET/HEAD/byte-range streaming without loading the whole WAV or
+holding serialized page routing during a slow transfer. Host/common same-origin controls,
+explicit cross-site media refusal, no-store/nosniff and script-free CSP remain enforced.
+Opaque issued IDs never name arbitrary filesystem paths. Tailscale is still the access
+boundary; there is no new password or at-rest encryption. Obtain participants' recording
+consent and keep downloads/screenshots private. Real-device coexistence, actual consent
+and tailnet validation remain part of first-release acceptance.
+

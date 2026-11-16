@@ -12,6 +12,8 @@ played out. Accepted records are best effort (no fsync/durability guarantee).
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
 import json
 import os
 import re
@@ -20,7 +22,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -232,6 +234,11 @@ class TranscriptWriter:
             await asyncio.sleep(min(0.01, remaining))
         with self._condition:
             return self._state == "closed"
+
+    @property
+    def current_segment(self) -> str | None:
+        """Writer-owned basename hint only; no filesystem work or global history scan."""
+        return self._current
 
     def snapshot(self) -> dict[str, object]:
         with self._condition:
@@ -520,6 +527,13 @@ class ConversationTranscript:
         self._terminal = False
         self._interrupted = False
         self._rendered = False
+
+    @property
+    def session_identity(self) -> tuple[str, str] | None:
+        """Current ledger identity, without opening a session or a turn."""
+        if self._session_id is None:
+            return None
+        return self._run_id, self._session_id
 
     def start_session(self) -> str:
         self.end_session()
@@ -949,3 +963,335 @@ def _member(record: dict[str, object], key: str, allowed: frozenset[str]) -> str
     if value not in allowed:
         raise ValueError
     return value
+
+
+@dataclass
+class _BrowserScan:
+    root: int
+    identity: tuple[int, int]
+    entries: Iterator[os.DirEntry[str]]
+    close_entries: Callable[[], None]
+    hint: str | None = None
+    segment: str | None = None
+    offset: int | None = None
+    discarding: bool = False
+    previous: tuple[str, str] | None = None
+
+    def close(self) -> None:
+        try:
+            self.close_entries()
+        finally:
+            os.close(self.root)
+
+
+class TranscriptBrowser:
+    """Bounded canonical JSONL inspection with issued, single-use scan cursors.
+
+    Discovery advances at most 32 directory entries per request, with at most
+    2 MiB of body reads. A writer hint exposes the current segment first; other
+    segments follow filesystem discovery order, not globally newest/oldest.
+    At most eight scans retain directory handles, expiring after 60 seconds.
+    Call ``close`` after HTTP serving stops to release abandoned scan handles.
+    """
+
+    _SCAN_BYTES = 2 * 1024 * 1024
+    _SCAN_SEGMENTS = 32
+    _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+
+    _CURSOR_TTL_SECONDS = 60.0
+    _MAX_SCANS = 8
+    _config: TranscriptConfig | None
+    _current_segment: Callable[[], str | None] | None
+    _scans: dict[str, tuple[str, _BrowserScan, threading.Timer]]
+
+    def __init__(
+        self, config: TranscriptConfig | None, *,
+        current_segment: Callable[[], str | None] | None = None,
+    ) -> None:
+        self._config = config
+        self._current_segment = current_segment
+        self._key = os.urandom(32)
+        self._scan_lock = threading.RLock()
+        self._scans = {}
+        self._closed = False
+
+    def close(self) -> None:
+        """Idempotently close every issued directory scan and expiry timer."""
+        with self._scan_lock:
+            self._closed = True
+            for _, scan, timer in self._scans.values():
+                timer.cancel()
+                scan.close()
+            self._scans.clear()
+
+    def _expire(self, token: str) -> None:
+        with self._scan_lock:
+            entry = self._scans.pop(token, None)
+            if entry is not None:
+                entry[1].close()
+
+    def _issue(self, scope: str, scan: _BrowserScan) -> str:
+        while len(self._scans) >= self._MAX_SCANS:
+            oldest = next(iter(self._scans))
+            _, old_scan, timer = self._scans.pop(oldest)
+            timer.cancel()
+            old_scan.close()
+        token = uuid.uuid4().hex
+        cursor = self._encode({"scope": scope, "token": token})
+        timer = threading.Timer(self._CURSOR_TTL_SECONDS, self._expire, args=(token,))
+        timer.daemon = True
+        self._scans[token] = (scope, scan, timer)
+        try:
+            timer.start()
+        except RuntimeError:
+            self._scans.pop(token)
+            raise
+        return cursor
+
+    @classmethod
+    def _identity(cls, value: object) -> None:
+        # Historic schemas used shorter identities; no paths or arbitrary prose.
+        if not isinstance(value, str) or not cls._IDENTITY.fullmatch(value):
+            raise ValueError("invalid transcript identity")
+
+    def _decode(self, cursor: object, scope: str) -> str | None:
+        if cursor is None:
+            return None
+        if not isinstance(cursor, str) or not 1 <= len(cursor) <= 2048:
+            raise ValueError("invalid transcript cursor")
+        try:
+            data = base64.b64decode(cursor, altchars=b"-_", validate=True)
+            signature, payload = data[:32], data[32:]
+            if not hmac.compare_digest(signature, hmac.digest(self._key, payload, "sha256")):
+                raise ValueError
+            value: object = json.loads(payload)
+            if not isinstance(value, dict) or value.get("scope") != scope:
+                raise ValueError
+            result = cast(dict[str, object], value)
+            token = result.get("token")
+            if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+                raise ValueError
+            return token
+        except (ValueError, TypeError, RecursionError):
+            raise ValueError("invalid transcript cursor") from None
+
+    def _encode(self, value: dict[str, object]) -> str:
+        data = json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
+        return base64.urlsafe_b64encode(hmac.digest(self._key, data, "sha256") + data).decode()
+
+    def sessions(self, *, cursor: str | None = None, limit: int = 25) -> dict[str, object]:
+        return self._page(None, None, cursor, limit)
+
+    def events(
+        self, run_id: str, session_id: str, *, cursor: str | None = None, limit: int = 100
+    ) -> dict[str, object]:
+        self._identity(run_id)
+        self._identity(session_id)
+        return self._page(run_id, session_id, cursor, limit)
+
+    def _page(
+        self, run_id: str | None, session_id: str | None, cursor: str | None, limit: int
+    ) -> dict[str, object]:
+        from .conversation_archive import (
+            StorageRefusedError,
+            open_private_file,
+            open_private_root,
+        )
+
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid transcript page size")
+        scope = "sessions" if run_id is None else f"events:{run_id}:{session_id}"
+        token = self._decode(cursor, scope)
+        empty: dict[str, object] = {
+            "items": [], "next_cursor": None, "unavailable": True,
+            "coverage": "unavailable", "truncated": False, "skipped_lines": 0,
+            "navigation": "continuation",
+            "order": "segment_discovery; newest_within_segment" if run_id is None else
+                     "segment_discovery; chronological_within_segment",
+            "ordering_complete": False,
+        }
+        config = self._config
+        with self._scan_lock:
+            if config is None or self._closed:
+                return empty
+            scan: _BrowserScan | None = None
+            root: int | None = None
+            try:
+                if token is not None:
+                    issued: tuple[str, _BrowserScan, threading.Timer] | None = self._scans.pop(token, None)
+                    if issued is None:
+                        return {**empty, "coverage": "cursor_expired"}
+                    _, scan, timer = issued
+                    timer.cancel()
+                elif len(self._scans) >= self._MAX_SCANS:
+                    oldest = next(iter(self._scans))
+                    _, old_scan, timer = self._scans.pop(oldest)
+                    timer.cancel()
+                    old_scan.close()
+                root = open_private_root(config.directory, config.mount_point, create=False)
+                info = os.fstat(root)
+                identity = (info.st_dev, info.st_ino)
+                if scan is not None:
+                    if scan.identity != identity:
+                        return {**empty, "coverage": "storage_changed"}
+                    os.close(root)
+                    root = None
+                else:
+                    entries = os.scandir(root)
+                    scan = _BrowserScan(root, identity, entries, entries.close)
+                    root = None
+                    if self._current_segment is not None:
+                        hint = self._current_segment()
+                        if hint is not None:
+                            if not _SEGMENTS[config.profile].fullmatch(hint):
+                                raise ValueError("invalid current transcript segment hint")
+                            scan.hint = hint
+                            scan.segment = hint
+                items: list[dict[str, object]] = []
+                seen: set[tuple[str, str]] = set()
+                skipped = scanned = visited = discovered = 0
+                exhausted = False
+                stopped = False
+                scan_entries = scan.entries
+                scan_root = scan.root
+                while not stopped:
+                    if visited >= self._SCAN_SEGMENTS or scanned >= self._SCAN_BYTES:
+                        break
+                    if scan.segment is None:
+                        if discovered >= self._SCAN_SEGMENTS:
+                            break
+                        try:
+                            entry = next(scan_entries)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        discovered += 1
+                        name = entry.name
+                        if name == scan.hint or not _SEGMENTS[config.profile].fullmatch(name):
+                            continue
+                        scan.segment = name
+                        scan.offset = None
+                        scan.discarding = False
+                    name = scan.segment
+                    segment_start = len(items)
+                    try:
+                        fd = open_private_file(scan_root, name)
+                    except FileNotFoundError:
+                        skipped += 1
+                        scan.segment = None
+                        continue
+                    try:
+                        visited += 1
+                        size = os.fstat(fd).st_size
+                        offset = size if scan.offset is None else scan.offset
+                        if offset > size:
+                            return {**empty, "coverage": "storage_changed"}
+                        while offset > 0:
+                            budget = self._SCAN_BYTES - scanned
+                            if budget <= 0:
+                                stopped = True
+                                break
+                            amount = min(offset, 128 * 1024, budget)
+                            start = offset - amount
+                            data = os.pread(fd, amount, start)
+                            scanned += len(data)
+                            if len(data) != amount:
+                                return {**empty, "coverage": "storage_changed"}
+                            if scan.discarding:
+                                boundary = data.rfind(b"\n")
+                                offset = start + boundary + 1 if boundary >= 0 else start
+                                scan.discarding = boundary < 0 and offset > 0
+                                continue
+                            if start:
+                                boundary = data.find(b"\n")
+                                if boundary < 0 or (
+                                    boundary == len(data) - 1 and amount > _RECORD_LIMIT
+                                ):
+                                    skipped += 1
+                                    offset = start
+                                    scan.discarding = True
+                                    continue
+                                start += boundary + 1
+                                data = data[boundary + 1:]
+                            lines = data.splitlines(keepends=True)
+                            line_end = offset
+                            for line in reversed(lines):
+                                line_start = line_end - len(line)
+                                line_end = line_start
+                                event = (
+                                    _parse_record(line)
+                                    if line.endswith(b"\n") and len(line) <= _RECORD_LIMIT else None
+                                )
+                                if event is None:
+                                    skipped += 1
+                                    continue
+                                if event.session_id is None:
+                                    continue
+                                try:
+                                    self._identity(event.run_id)
+                                    self._identity(event.session_id)
+                                except ValueError:
+                                    skipped += 1
+                                    continue
+                                event_identity = (event.run_id, event.session_id)
+                                if run_id is None:
+                                    if event_identity in seen or event_identity == scan.previous:
+                                        continue
+                                    seen.add(event_identity)
+                                    scan.previous = event_identity
+                                    items.append({
+                                        "run_id": event.run_id, "session_id": event.session_id,
+                                        "timestamp_utc": event.timestamp.isoformat(),
+                                        "status": "ended" if event.event == "session_end" else "unknown",
+                                    })
+                                elif event_identity == (run_id, session_id):
+                                    items.append(self._event_dict(event))
+                                if len(items) == limit:
+                                    offset = line_start
+                                    stopped = True
+                                    break
+                            if stopped:
+                                break
+                            offset = start
+                        scan.offset = offset
+                        if offset == 0:
+                            scan.segment = None
+                            scan.offset = None
+                            scan.discarding = False
+                    finally:
+                        os.close(fd)
+                        if run_id is not None:
+                            items[segment_start:] = reversed(items[segment_start:])
+                # Do not consume an extra entry merely to prove exhaustion.
+                continuation = None
+                if not exhausted:
+                    continuation = self._issue(scope, scan)
+                    scan = None
+                return {
+                    **empty, "items": items, "next_cursor": continuation, "unavailable": False,
+                    "coverage": "partial" if continuation is not None or skipped else "available_history",
+                    "truncated": bool(continuation is not None or skipped), "skipped_lines": skipped,
+                    "scanned_bytes": scanned, "scanned_segments": visited,
+                    "discovered_entries": discovered,
+                }
+            except (OSError, StorageRefusedError):
+                return empty
+            finally:
+                if scan is not None:
+                    scan.close()
+                if root is not None:
+                    os.close(root)
+
+    @staticmethod
+    def _event_dict(event: TranscriptEvent) -> dict[str, object]:
+        return {
+            "schema_version": event.schema_version, "run_id": event.run_id,
+            "session_id": event.session_id, "turn_id": event.turn_id,
+            "sequence": event.sequence, "timestamp_utc": event.timestamp.isoformat(),
+            "event": event.event, "kind": event.kind, "actor": event.actor,
+            "text": event.text, "text_source": event.text_source,
+            "status": event.render if event.event == "render_end" else event.status,
+            "call_id": event.call_id, "name": event.name, "arguments": event.arguments,
+            "result": event.result, "outcome": event.outcome,
+            "caused_by_turn_id": event.caused_by_turn_id,
+        }

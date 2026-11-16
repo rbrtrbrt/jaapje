@@ -1,11 +1,12 @@
 """The panel's HTTP server: stdlib ``http.server``, one thread per connection,
-one request processed at a time.
+one page routed at a time, with bounded independent audio streaming.
 
 Each connection gets its own daemon thread (``ThreadingHTTPServer``), so a
 browser's idle pre-opened connection or a slow client never delays another
 request; at most ``MAX_CONNECTIONS`` are held. Admitted requests are then
-routed one at a time under a single lock, so panel work is bounded to one
-request in flight and never runs on the event loop that feeds Gemini, nor on
+routed one at a time under a single lock; finalized WAV transfers instead use
+bounded chunks outside that lock and remain subject to the same connection cap.
+Page/storage work never runs on the event loop that feeds Gemini, nor on
 the PortAudio callback thread. Runtime state is read on the event loop
 (``run_coroutine_threadsafe``) and memory and the mission file only through
 ``MemoryWorker``, so the panel occupies at most one storage-queue slot. Manual
@@ -26,7 +27,7 @@ from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, unquote
 
 from ..habit_analysis import HabitAnalysis, StartResult
@@ -44,12 +45,16 @@ from ..memory import (
     ResetDomain,
     ResetRecord,
 )
-from . import _operations, _pages
+from . import _conversations, _operations, _pages
 from ._audio_diag import ROUTES, AudioDiagnostics, Route
 from ._logs import LogRing
 from ._network import SAFE_METHODS, Refusal, Request, admit, interface_address
 from ._progress import ProgressControl
 from ._service import RestartControl, ServiceInfo
+
+if TYPE_CHECKING:
+    from ..conversation_archive import ConversationArchive
+    from ..transcript import TranscriptBrowser
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +69,7 @@ _POLL_SECONDS = 0.1
 _HEADERS = (
     ("Content-Type", "text/html; charset=utf-8"),
     ("Cache-Control", "no-store"),
-    ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"),
+    ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; media-src 'self'"),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
     ("X-Frame-Options", "DENY"),
@@ -158,6 +163,8 @@ class AdminPanel:
         diagnostics: AudioDiagnostics | None = None,
         progress_snapshot: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         correct_progress: Callable[[str, int, str], Awaitable[dict[str, Any]]] | None = None,
+        recordings: ConversationArchive | None = None,
+        transcripts: TranscriptBrowser | None = None,
     ) -> None:
         self._health = health
         self._snapshot = snapshot
@@ -171,6 +178,8 @@ class AdminPanel:
         self._diagnostics = diagnostics
         self._audio_token: str | None = None
         self._progress = ProgressControl(progress_snapshot, correct_progress)
+        self._recordings = recordings
+        self._transcripts = transcripts
         self._hostname = socket.gethostname().split(".")[0]
         self._serial = threading.Lock()
         self._server: _Server | None = None
@@ -226,6 +235,22 @@ class AdminPanel:
         )
         if isinstance(admitted, Refusal):
             status, html = admitted.status, _pages.message("Geweigerd", admitted.reason)
+        elif admitted.path.startswith("/conversations/audio/"):
+            try:
+                values = _query(admitted.query, {"download"})
+                identifier = admitted.path.removeprefix("/conversations/audio/")
+                if not identifier.endswith(".wav"):
+                    raise ValueError("Ongeldige audio-identiteit.")
+            except ValueError as exc:
+                status, html = _form_refused(exc)
+            else:
+                try:
+                    _conversations.audio(
+                        handler, admitted, self._recordings, identifier.removesuffix(".wav"), values,
+                    )
+                except OSError:
+                    logger.warning("[Beheer] Audio-overdracht afgebroken")
+                return
         else:
             try:
                 with self._serial:
@@ -292,6 +317,29 @@ class AdminPanel:
                 "Niet toegestaan", "Gebruik GET voor lezen of POST voor een formulier."
             )
         path = request.path
+        if path.startswith("/conversations/recordings/"):
+            try:
+                _query(request.query, set())
+                return _conversations.recording(
+                    self._recordings, path.removeprefix("/conversations/recordings/")
+                )
+            except ValueError as exc:
+                return _form_refused(exc)
+        if path == "/conversations" or path.startswith("/conversations/transcripts/"):
+            try:
+                if path == "/conversations":
+                    return _conversations.overview(
+                        self._recordings, self._transcripts,
+                        _query(request.query, {"text_cursor", "audio_cursor"}),
+                    )
+                parts = path.removeprefix("/conversations/transcripts/").split("/")
+                if len(parts) != 2:
+                    raise ValueError("Ongeldige transcriptidentiteit.")
+                return _conversations.transcript(
+                    self._transcripts, parts[0], parts[1], _query(request.query, {"cursor"})
+                )
+            except ValueError as exc:
+                return _form_refused(exc)
         if path == "/":
             return HTTPStatus.OK, _pages.dashboard(*self._on_loop(self._current_snapshot))
         if path == "/logs":
@@ -510,6 +558,11 @@ class AdminPanel:
         return HTTPStatus.OK, _pages.reset_domain(current)
 
     def _post(self, request: Request) -> tuple[HTTPStatus, str]:
+        if request.path == "/conversations/recording":
+            try:
+                return _conversations.setting(self._recordings, _form_fields(request))
+            except (UnicodeError, ValueError) as exc:
+                return _form_refused(exc)
         if request.path == "/progress":
             return self._progress_action(request)
         if request.path == "/service/restart":

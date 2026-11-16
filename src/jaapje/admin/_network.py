@@ -112,6 +112,14 @@ def admit(
         )
     if method not in SAFE_METHODS and not _same_origin(headers, address, port, hostname):
         return Refusal(HTTPStatus.FORBIDDEN, "Wijzigingen kunnen alleen vanuit het paneel zelf.")
+    # Browsers without Fetch Metadata may still disclose a cross-site Origin.
+    # Contradictory metadata must not override that explicit origin.
+    if (
+        urlsplit(target).path.startswith("/conversations/audio/")
+        and "origin" in headers
+        and not _same_origin({"origin": headers["origin"]}, address, port, hostname)
+    ):
+        return Refusal(HTTPStatus.FORBIDDEN, "Audio kan alleen vanuit het paneel worden geladen.")
     if "transfer-encoding" in headers:
         return Refusal(HTTPStatus.LENGTH_REQUIRED, "Stuur een Content-Length.")
     length_text = headers.get("content-length", "0")

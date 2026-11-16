@@ -6,7 +6,7 @@ Jaapje is a custom hardware device — a Pi in a lasercut plywood enclosure with
 
 ## Status
 
-R1 implementation is integrated on branch `r1`; it is not yet a physically qualified deployment. Current evidence and open device/live gates are recorded in the [release ledger](docs/memory-release-acceptance.md).
+R1 implementation is integrated on branch `R1`; it is not yet a physically qualified deployment. Current evidence and open device/live gates are recorded in the [release ledger](docs/memory-release-acceptance.md).
 
 - Local cached/pinned wake activation with disconnected idle listening, a bounded command buffer and healthy multi-turn Gemini conversations. Runtime lifecycle tests are hardware-free; end-to-end wake/acoustic qualification remains open.
 - Voice tools for time, memory, conversation/content ownership, Passend Lezen and local music. Weather/RSS and direct `nrc_*` voice bindings are removed.
@@ -20,6 +20,7 @@ R1 implementation is integrated on branch `r1`; it is not yet a physically quali
   - Book/chapter/newspaper progress is projected from canonical provider history, not model-written. Exact source identities, corrections and backward seeks survive; chapter completion never implies whole-book completion. User annotations are separate from managed fields.
   - Supervised nightly/manual habit learning uses the SSD diagnostic log, editable mission and deterministic protected merge. Hermetic evaluation does not establish extraction quality on real user logs; those semantic gates remain open.
 - Tailnet-only administration includes bounded sanitized logs, actual playback status, memory/preferences/mission editing, canonical progress corrections, manual analysis, confirmed restart and explicit two-route audio diagnostics. Local Chromium/fake-output checks are not deployed tailnet or acoustic acceptance.
+- Optional caregiver conversation audio on SSD, off initially, with a persistent **Gesprekken** admin switch and private transcript/WAV inspection. Audio records active interactions only; it is separate from text/learning and has its own retention. See [recording controls and limits](docs/admin-panel.md#conversation-recording-and-inspection-117).
 
 Phone calls, radio, physical controls and final on-device wake/reading/music/AEC qualification remain outside the implemented runtime evidence. See [the R1 acceptance map](../../issues/67) and [runtime limits](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle); historical component trials do not qualify the new lifecycle.
 
@@ -85,6 +86,16 @@ A rising two-note cue follows connection readiness and initial-command quiet; a 
 Capture buffers now contain 640 samples at 16 kHz (40 ms), matching the speech gate's calibrated frame duration. The gate retains the unchanged -26 dBFS / 600 ms window / 280 ms active / 800 ms pre-roll defaults. When the gate confirms speech during playback, Jaapje clears its playback queue locally instead of waiting for Gemini's interruption event. Its confirmation log reports captured PCM duration, **not** speech-onset-to-speaker-silence latency. **Known limit:** a short interjection such as “Stop” is too brief for the gate. In the measured trial, Jaapje stopped about 1.3 s after speech began. See [timing correction and trial results](docs/issue-34-runtime-operations.md#issue-36-capturegate-duration-correction) and [issue #36](../../issues/36).
 
 Text persistence is off by default. To enable it on the SSD, add `--transcript-dir /mnt/ssd/jaapje/transcripts`; the learning deployment instead uses the SSD diagnostic profile `--diagnostic-log-dir /mnt/ssd/jaapje/logs --diagnostic-mount /mnt/ssd` (12 months/5 GB, nothing written if the SSD is not mounted). `--no-transcripts` explicitly keeps persistence and learning disabled. Interactive terminal output still contains conversation text. See [privacy, retention, health reports, shutdown, and the known audible barge-in limit](docs/issue-34-runtime-operations.md) before deploying under a supervisor.
+
+Conversation audio is independently opt-in through **Gesprekken**, after configuring
+`--conversation-recording-dir` and `--conversation-recording-mount` (the service
+template supplies per-instance SSD paths). Enabling starts with the next activation;
+disabling stops new audio immediately and retains old recordings. Stereo WAV separates
+processed microphone (left) from actual rendered speech/cues (right), with approximate
+timing and honest gap/interruption metadata. No continuous idle-room recording, no
+archive of generated-but-unplayed replies, no new cloud transcription/learning source.
+Audio defaults to 14 days/20 GiB; text keeps its independently configured policy.
+`--no-transcripts` is not an audio-off switch. Obtain participants' consent before use.
 
 ### Memory
 
