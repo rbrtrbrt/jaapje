@@ -1,0 +1,17 @@
+
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+    <!DOCTYPE smil PUBLIC "-//W3C//DTD SMIL 1.0//EN" "http://www.w3.org/TR/REC-SMIL/SMIL10.dtd"><smil><head>
+  <meta content="DTBook2D02" name="ncc:generator"/>
+  <meta content="627030226" name="dc:identifier"/>
+  <meta content="Binnenland 002" name="title"/>
+  <layout><region id="txtView"/></layout>
+</head><body><seq dur="0.000s">
+                    <par endsync="last" id="txt_d1e20">
+                        <text id="ncc_d1e20" src="d1e20-content.html#d1e20"/>
+                    </par>
+                    <par endsync="last" id="txt_d1e23">
+                        <text id="ncc_d1e23" src="d1e20-content.html#d1e23"/>
+                    </par>
+                    <par endsync="last" id="txt_d1e46">
+                        <text id="ncc_d1e46" src="d1e20-content.html#d1e46"/>
+                    </par></seq></body></smil>

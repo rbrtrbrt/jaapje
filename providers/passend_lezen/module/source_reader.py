@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from .source_models import Secret, SourceError, StorageError
+from .source_models import ArticleRef, Secret, SourceError, StorageError
 
 LOG = logging.getLogger("providers.passend_lezen.reader")
 
@@ -34,34 +34,55 @@ TOC_ITEMS = "li.toc-list__item--subsection--level-1"
 # One navigation group: click its contents entry in the ordinary reader menu, wait until
 # every expected article anchor is rendered, then return each article's direct children.
 _GROUP_SCRIPT = """
-async ({index, label, fragments, timeoutMs}) => {
+async ({index, label, articles, selected, timeoutMs}) => {
+  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
   const items = [...document.querySelectorAll('li.toc-list__item--subsection--level-1')];
   if (items.length <= index) return {error: 'toc_missing'};
   const button = items[index].querySelector('button.toc-list__section-button');
-  if (!button) return {error: 'toc_missing'};
-  const text = (button.textContent || '').replace(/\\s+/g, ' ').trim();
-  if (!text.endsWith(label)) return {error: 'toc_label_mismatch'};
+  if (!button || !norm(button.textContent).endsWith(label)) return {error: 'toc_label_mismatch'};
   button.click();
   const deadline = Date.now() + timeoutMs;
-  const rendered = (f) => { const e = document.getElementById(f); return e && e.closest('.text-content'); };
-  while (!fragments.every(rendered)) {
-    if (Date.now() > deadline) return {error: 'timeout', missing: fragments.filter(f => !rendered(f))};
-    await new Promise(r => setTimeout(r, 100));
-  }
-  return {articles: fragments.map(f => {
-    const article = document.getElementById(f).closest('div.article');
-    if (!article) return {fragment: f, error: 'no_article_container'};
-    return {
-      fragment: f,
-      container_id: article.id,
-      blocks: [...article.children].map(c => ({
+  const pause = () => new Promise(r => setTimeout(r, 100));
+  const results = [];
+  let currentFile = articles.length ? articles[0].content_file : null;
+  for (let position = 0; position < articles.length; position++) {
+    const ref = articles[position];
+    if (!selected.includes(ref.anchor)) continue;
+    // Source navigation position disambiguates repeated fragments in different files.
+    const entries = [...items[index].querySelectorAll('li.toc-list__item--subsection--level-2')];
+    const entry = entries[position];
+    const control = entry && entry.querySelector('button.toc-list__section-button');
+    if (!control || !norm(control.textContent).endsWith(ref.title)) return {error: 'article_navigation_mismatch'};
+    const previous = [...document.querySelectorAll('.text-content [id]')]
+      .filter(e => e.id === ref.fragment).map(e => e.closest('div.article'));
+    const fileChanged = currentFile !== ref.content_file;
+    control.click();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    let container;
+    while (true) {
+      const matches = [...document.querySelectorAll('.text-content [id]')]
+        .filter(e => e.id === ref.fragment)
+        .map(e => e.closest('div.article'))
+        .filter(e => e && (!fileChanged || !previous.includes(e))
+          && norm((e.querySelector('.articleTitle') || {}).textContent) === norm(ref.title));
+      const unique = [...new Set(matches)];
+      if (unique.length === 1) { container = unique[0]; break; }
+      if (Date.now() > deadline) return {error: 'timeout'};
+      await pause();
+    }
+    currentFile = ref.content_file;
+    results.push({
+      anchor: ref.anchor, content_file: ref.content_file, fragment: ref.fragment,
+      container_id: container.id,
+      blocks: [...container.children].map(c => ({
         tag: c.tagName.toLowerCase(),
         role: (typeof c.className === 'string' ? c.className : '').trim(),
         text: c.textContent || ''
       })),
-      full_text: article.textContent || ''
-    };
-  })};
+      full_text: container.textContent || ''
+    });
+  }
+  return {articles: results};
 }
 """
 
@@ -70,7 +91,8 @@ async ({index, label, fragments, timeoutMs}) => {
 class GroupRequest:
     index: int
     label: str
-    fragments: tuple[str, ...]
+    articles: tuple[ArticleRef, ...]
+    selected: tuple[str, ...]
 
 
 class ReaderRenderer(Protocol):
@@ -226,7 +248,11 @@ class ChromiumReader:
                 {
                     "index": group.index,
                     "label": group.label,
-                    "fragments": list(group.fragments),
+                    "articles": [
+                        {"anchor": a.anchor, "title": a.title, "content_file": a.content_file, "fragment": a.fragment}
+                        for a in group.articles
+                    ],
+                    "selected": list(group.selected),
                     "timeoutMs": int(self._group_timeout * 1000),
                 }
             )

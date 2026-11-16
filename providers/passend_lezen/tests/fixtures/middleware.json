@@ -1,0 +1,360 @@
+{
+  "_comment": "Sanitized middleware.passendlezen.nl envelopes recorded 2026-11-16. Shapes and field names are as observed; ids, names, tokens, dates and text are synthetic.",
+  "login_success": {
+    "status": "success",
+    "data": {
+      "result@login": {
+        "id__user": "u-synthetic",
+        "username__person": "lezer",
+        "email__person": "lezer@example.invalid",
+        "fullname__person": "Synthetische Lezer",
+        "firstname__person": "Synthetische",
+        "infix__person": "",
+        "lastname__person": "Lezer",
+        "login__status": "success",
+        "timestamp__expiry": 1794841577,
+        "usermode__login": "website",
+        "checksum__login": "c0ffee00",
+        "type__account": "",
+        "roles__authentication": ["borrower"],
+        "errormessage__login": "",
+        "token__login": "{\"body\":\"v1:SYNTHETIC-TOKEN-BODY\",\"algo\":\"sb\",\"version\":\"2\"}"
+      }
+    },
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-login"
+  },
+  "login_failed": {
+    "status": "success",
+    "data": {
+      "result@login": {
+        "login__status": "login_failed",
+        "timestamp__expiry": 0,
+        "usermode__login": "website",
+        "checksum__login": "",
+        "roles__authentication": [],
+        "type__account": 0,
+        "errormessage__login": "De combinatie is niet geldig (synthetisch).",
+        "token__login": null,
+        "id__user": 0
+      }
+    },
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-login-failed"
+  },
+  "login_two_factor": {
+    "status": "success",
+    "data": {"result@login": {"login__status": "ask2fa", "timestamp__expiry": 0, "token__login": null}},
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-login-2fa"
+  },
+  "not_logged_in": {
+    "status": "success",
+    "data": {"notlogged@in": true},
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-anon"
+  },
+  "session_expired": {
+    "status": "error",
+    "data": null,
+    "errors": [{"message": "De sessie is verlopen. Log opnieuw in.", "code": "user_not_logged_in", "path": "failure.user_not_logged_in"}],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-expired"
+  },
+  "access_denied": {
+    "status": "error",
+    "data": null,
+    "errors": [{"message": "Not allowed to execute task vsmart-loans", "code": "access_denied"}],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-denied"
+  },
+  "parameter_missing": {
+    "status": "error",
+    "data": null,
+    "errors": [{"message": "Parameter id__book in query is required, but missing", "property": "id__book", "code": "query_parameter_required", "path": "query.id__book"}],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-param"
+  },
+  "search_page_1": {
+    "status": "success",
+    "data": [
+      {
+        "name__product": "Het synthetische boek",
+        "summary__book": "Een verzonnen samenvatting voor tests.",
+        "name__author": "Auteur Een",
+        "urlcover__book": "https://covers.example.invalid/one.png",
+        "url__book": "/zoeken/boeken/2.10001/auteur-een/het-synthetische-boek",
+        "productform__book": ["Gesproken", "Braille"],
+        "is__braillelezen": true,
+        "is__audiolezen": true,
+        "is__letterlezen": false,
+        "is__combilezen": false,
+        "is__archivalrecord": false,
+        "is__inproductionmisc": [false],
+        "genresoutput__book": ["Psychologische roman"],
+        "productcategoriecodes__book": ["dc", "as", "br"],
+        "is__allinproduction": false,
+        "is__someinproduction": false,
+        "score__result": 39.1,
+        "loisids__result": ["a900001", "a900001s", "b900001"]
+      },
+      {
+        "name__product": "Het synthetische boek",
+        "summary__book": "Hoorspel - een tweede vorm met dezelfde titel.",
+        "name__author": "Auteur Een",
+        "urlcover__book": "https://covers.example.invalid/two.png",
+        "url__book": "/zoeken/boeken/2.10002/auteur-een/het-synthetische-boek",
+        "productform__book": ["Gesproken"],
+        "is__braillelezen": false,
+        "is__audiolezen": true,
+        "is__letterlezen": false,
+        "is__combilezen": false,
+        "is__archivalrecord": true,
+        "is__inproductionmisc": [false],
+        "genresoutput__book": [],
+        "productcategoriecodes__book": ["as"],
+        "is__allinproduction": false,
+        "is__someinproduction": true,
+        "score__result": 12.0,
+        "loisids__result": ["a900002s"]
+      }
+    ],
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-search-1"
+  },
+  "facets": {
+    "status": "success",
+    "data": {
+      "agecategories__book": [
+        {"value__option": "Volwassenen", "label__option": "Volwassenen", "amount__results": 40, "readableamount__results": "40"},
+        {"value__option": "Jeugd", "label__option": "Jeugd", "amount__results": 22, "readableamount__results": "22"}
+      ],
+      "genres__book": [
+        {"value__option": "Psychologische roman", "label__option": "Psychologische roman", "amount__results": 7, "readableamount__results": "7"}
+      ],
+      "types__voice": [
+        {"value__option": "v", "label__option": "v", "amount__results": 30, "readableamount__results": "30"},
+        {"value__option": "m", "label__option": "m", "amount__results": 25, "readableamount__results": "25"}
+      ],
+      "total__available": [
+        {"value__option": "1", "label__option": "1", "amount__results": 62, "readableamount__results": "62"}
+      ]
+    },
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-facets"
+  },
+  "variants_book": {
+    "status": "success",
+    "data": [
+      {
+        "id__basic": 2000001, "name__basic": "Streaming", "loisid__book": "a900001s", "loisidwebsite__book": "a900001",
+        "annotationnote__object": "", "category__product": 27593, "categoryreflabel__product": "Streaming", "categorycode__product": "as",
+        "is__audio": true, "is__physical": false, "is__digital": true, "is__returnable": true, "is__downloadable": true, "is__playable": true,
+        "language__audio": 1618998, "languagereflabel__audio": "Nederlandse stem", "parts__product": 1, "gender__narrator": "Vrouwelijk",
+        "duration__audio": "1:39", "dateadded__book": 381452400, "dateaddedreflabel__book": "dinsdag 2 februari 1982", "available__book": true,
+        "in__production": false, "is__produced": true, "expecteddatereflabel__availability": "", "servicecode__periodical": "",
+        "archivalrecord__product": false, "languagelabel__audio": "Nederlandse stem", "producttyperefcode__variant": "AL"
+      },
+      {
+        "id__basic": 2000002, "name__basic": "Daisy-cd", "loisid__book": "a900001", "loisidwebsite__book": "a900001",
+        "annotationnote__object": "", "category__product": 27592, "categoryreflabel__product": "Daisy-cd", "categorycode__product": "dc",
+        "is__audio": true, "is__physical": false, "is__digital": true, "is__returnable": false, "is__downloadable": false, "is__playable": false,
+        "language__audio": 1618998, "languagereflabel__audio": "Nederlandse stem", "parts__product": 1, "gender__narrator": "Vrouwelijk",
+        "duration__audio": "1:39", "available__book": true, "in__production": false, "servicecode__periodical": "", "producttyperefcode__variant": "AL"
+      }
+    ],
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-variants"
+  },
+  "variants_nrc": {
+    "status": "success",
+    "data": [
+      {"name__basic": "Streaming", "loisid__book": "a000060s", "loisidwebsite__book": "a000060", "categoryreflabel__product": "Streaming", "categorycode__product": "as",
+       "is__digital": true, "is__physical": false, "is__playable": true, "is__downloadable": true, "is__returnable": true, "available__book": true, "in__production": false,
+       "duration__audio": "3:30", "languagereflabel__audio": "Nederlandse stem", "gender__narrator": "", "annotationnote__object": "Verschijnt elke week - Weekselectie",
+       "servicecode__periodical": "KT060streaming"},
+      {"name__basic": "Elektronisch K&T", "loisid__book": "t000627", "loisidwebsite__book": "t000627", "categoryreflabel__product": "Elektronisch K&T", "categorycode__product": "dx",
+       "is__digital": true, "is__physical": false, "is__playable": true, "is__downloadable": false, "is__returnable": true, "available__book": true, "in__production": false,
+       "duration__audio": "", "languagereflabel__audio": "", "gender__narrator": "", "annotationnote__object": "Verschijnt zes keer per week - Bevat alleen redactionele artikelen",
+       "servicecode__periodical": "KT627"}
+    ],
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-variants-nrc"
+  },
+  "loans_shelf": {
+    "status": "success",
+    "data": [
+      {
+        "id__book": "LOIS.a900003", "parsedid__book": "LOIS.a900003s", "loisid__book": "a900003s", "date__loan": "20261020", "date__return": "20261219",
+        "readabledate__return": "zaterdag 19 december 2026", "readabledate__loan": "20 oktober 2026", "category__product": "dc^a900003^1^AL^a900003",
+        "id__basic": 2000003, "loisidwebsite__book": "a900003", "product__variant": 1000003, "productreflabel__variant": "Synthetisch geleend boek",
+        "producttype__variant": 1619004, "producttyperefcode__variant": "AL", "categorycode__product": "as", "url__productphoto": "https://covers.example.invalid/3.png",
+        "name__author": "Auteur Drie", "summary__book": "Verzonnen.", "url__book": "/zoeken/boeken/2.10003/auteur-drie/synthetisch-geleend-boek",
+        "is__audio": true, "is__braille": false, "is__letterlezen": false, "is__combilezen": false, "in__production": false, "is__physical": false,
+        "is__digital": true, "is__returnable": true, "is__downloadable": true, "is__playable": true, "archivalrecord__product": false, "genres__book": [],
+        "sortingname__author": "Drie, Auteur"
+      }
+    ],
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-shelf"
+  },
+  "loan_history": {
+    "status": "success",
+    "data": [
+      {
+        "id__book": "LOIS.a900004", "parsedid__book": "LOIS.a900004", "loisid__book": "a900004", "date__loan": "20261001", "date__return": "",
+        "readabledate__return": "", "readabledate__loan": "1 oktober 2026", "category__product": "dc^a900004^1^AL^a900004", "loisidwebsite__book": "a900004",
+        "productreflabel__variant": "Eerder geleend boek", "producttyperefcode__variant": "AL", "categorycode__product": "dc", "name__author": "Auteur Vier",
+        "url__book": "/zoeken/boeken/2.10004/auteur-vier/eerder-geleend-boek", "is__returnable": false, "is__downloadable": false, "is__playable": false
+      }
+    ],
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-history"
+  },
+  "empty_list": {"status": "success", "data": [], "errors": [], "logs": [], "version": "2.0.0", "requestid": "req-empty"},
+  "account_state": {
+    "status": "success",
+    "data": {
+      "list@reservations": [],
+      "list@wishes": [],
+      "list@bookshelf": [
+        {"id@book": "LOIS.a900003", "strippedloisid@book": "a900003", "loisid@book": "a900003s", "id@checkout": "c-synth-1", "date@loan": "20261020", "category@product": "dc^a900003^1^AL^a900003", "status@checkout": "Processed"}
+      ],
+      "list@currentloans": [],
+      "list@subscriptions": [
+        {"id@service": "KT627", "label@service": "NRC Handelsblad (EKT)", "duedate@service": "20271020", "fromdate@service": "20261020", "materialtypearray@service": {"MaterialType": "DX"}, "category@product": "dx", "categoryarray@service": {"ProdCat": ["dx"]}, "stopdate@service": ""},
+        {"id@service": "KT057streaming", "label@service": "Trouw", "duedate@service": "20270417", "fromdate@service": "20260417", "materialtypearray@service": {"MaterialType": "AS"}, "category@product": "as", "categoryarray@service": {"ProdCat": ["as"]}, "stopdate@service": ""}
+      ],
+      "list@history": []
+    },
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-account"
+  },
+  "subscriptions_editions": {
+    "status": "success",
+    "data": [
+      {
+        "id__service": "kt627", "label__service": "NRC Handelsblad (EKT)", "duedate__service": "20271020", "fromdate__service": "20261020",
+        "materialtypearray__service": {"MaterialType": "DX"}, "category__product": "dx", "categoryarray__service": {"ProdCat": ["dx"]},
+        "stopdate__service": "", "id__serviceprodcat": "kt627dx", "category__service": "dx", "type__service": "EKT - online lezen",
+        "sublist__editions": [
+          {"loisid__service": "t627030226", "name__product": "NRC, dinsdag 3 februari 2026", "oneliner__product": "", "type__service": "EKT - online lezen"},
+          {"loisid__service": "t627020226", "name__product": "NRC, maandag 2 februari 2026", "oneliner__product": "", "type__service": "EKT - online lezen"}
+        ]
+      },
+      {
+        "id__service": "kt057", "label__service": "Trouw", "duedate__service": "20270417", "fromdate__service": "20260417",
+        "materialtypearray__service": {"MaterialType": "AS"}, "category__product": "as", "categoryarray__service": {"ProdCat": ["as"]},
+        "stopdate__service": "", "id__serviceprodcat": "kt057as", "category__service": "as", "type__service": "Audio streaming",
+        "sublist__editions": [
+          {"loisid__service": "a057000526", "name__product": "Trouw, nummer 5, 2026", "oneliner__product": "", "type__service": "Audio streaming"}
+        ]
+      }
+    ],
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-subscriptions"
+  },
+  "allowed_editions_nrc": {
+    "status": "success",
+    "data": [
+      {"type__format": {}, "loisid__service": "t627030226", "name__product": "NRC, dinsdag 3 februari 2026", "oneliner__product": ""},
+      {"type__format": {}, "loisid__service": "t627020226", "name__product": "NRC, maandag 2 februari 2026", "oneliner__product": ""},
+      {"type__format": {}, "loisid__service": "t627310126", "name__product": "NRC, zaterdag 31 januari 2026", "oneliner__product": ""},
+      {"type__format": {}, "loisid__service": "t627300126", "name__product": "NRC, vrijdag 30 januari 2026", "oneliner__product": ""}
+    ],
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-allowed"
+  },
+  "allowed_editions_unparseable": {
+    "status": "success",
+    "data": [
+      {"type__format": {}, "loisid__service": "t627030226", "name__product": "NRC, dinsdag 3 februari 2026", "oneliner__product": ""},
+      {"type__format": {}, "loisid__service": "t627x", "name__product": "NRC, speciale bijlage", "oneliner__product": ""}
+    ],
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-allowed-odd"
+  },
+  "ekt_playlink": {
+    "status": "success",
+    "data": {"url": "https://apps.dedicon.nl/player/bpl/?url=https://resources.dedicon.nl/contentEKT/bpl/000000/627030226/0000dead/ncc.html"},
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-playlink"
+  },
+  "ekt_playlink_foreign_host": {
+    "status": "success",
+    "data": {"url": "https://apps.dedicon.nl/player/bpl/?url=https://evil.example.invalid/ncc.html"},
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-playlink-bad"
+  },
+  "downloadlink": {
+    "status": "success",
+    "data": {"url": "https://resources.dedicon.nl/dnl/index.php?token=0123456789abcdef0123456789abcdef"},
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-download"
+  },
+  "checkout_accepted": {
+    "status": "success",
+    "data": {
+      "response@checkout": {
+        "299000": {
+          "typeid@item": "createcheckoutonapi",
+          "state@processing": 300,
+          "source@data": "INPUT",
+          "id@basic": "000000001",
+          "data@result": {"resultcode@checkout": "0", "id@basic": "000000001", "status@request": "Accepted"},
+          "state@storage": 100
+        }
+      }
+    },
+    "errors": [],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-checkout"
+  },
+  "checkin_not_possible": {
+    "status": "error",
+    "data": null,
+    "errors": [{"message": "Inleveren is niet mogelijk.", "code": "runtime.checkout.checkin.notpossible"}],
+    "logs": [],
+    "version": "2.0.0",
+    "requestid": "req-checkin-403"
+  },
+  "plain_success": {"status": "success", "data": {}, "errors": [], "logs": [], "version": "2.0.0", "requestid": "req-ok"}
+}

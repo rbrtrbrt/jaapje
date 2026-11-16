@@ -63,6 +63,16 @@ def test_envelope_maps_task_denial_to_access_error() -> None:
     assert error.value.reason == "access_denied"
 
 
+
+def test_quota_error_never_exposes_private_upstream_code() -> None:
+    from providers.passend_lezen.module.source_models import QuotaError
+
+    private = "https://resources.dedicon.nl/private-capability?token=SECRET"
+    with pytest.raises(QuotaError) as error:
+        parsing.envelope({"status": "error", "errors": [{"code": private, "message": "quota limit"}]})
+    assert error.value.reason == "usage_limit"
+    assert private not in str(error.value.envelope())
+
 def test_envelope_rejects_unknown_structures_as_source_drift() -> None:
     for value in ([], {"status": "success"}, {"status": "weird", "errors": []}, "text"):
         with pytest.raises(SourceError):
@@ -175,6 +185,20 @@ def test_subscriptions_map_formats_and_parse_listed_editions() -> None:
     assert (nrc.service_id, nrc.format, nrc.category_code) == ("KT627", EditionFormat.EKT, "dx")
     assert nrc.editions[0].edition_date == date(2026, 2, 3)
     assert trouw.format is EditionFormat.SPOKEN and trouw.editions[0].edition_date is None
+
+
+def test_subscription_and_direct_discovery_share_publication_and_text_version() -> None:
+    subscription = parsing.parse_subscriptions(parsing.envelope(payload("subscriptions_editions")))[0]
+    direct = nrc_editions()[0]
+    assert subscription.editions[0] == direct
+    ncc = parsing.parse_ncc(ekt("ncc.html"))
+    smils = {name: parsing.parse_smil(ekt(name)) for name in ncc.smil_files}
+    subscribed_contents = parsing.build_contents(subscription.editions[0], ncc, smils)
+    direct_contents = parsing.build_contents(direct, ncc, smils)
+    article = rendered()["0"]["articles"][0]
+    subscribed_text = parsing.article_from_render(subscribed_contents, subscribed_contents.groups[0], article)
+    direct_text = parsing.article_from_render(direct_contents, direct_contents.groups[0], article)
+    assert subscribed_text.version_id == direct_text.version_id
 
 
 @pytest.mark.parametrize(
@@ -300,6 +324,25 @@ def test_rendered_article_becomes_ordered_typed_blocks_with_version_hash() -> No
     assert (article.edition_item_id, article.group_label) == ("t627030226", "Binnenland 002")
     again = parsing.article_from_render(contents, group, rendered()["0"]["articles"][1])
     assert again.version_id == article.version_id
+
+
+def test_articles_with_repeated_fragments_keep_distinct_file_and_anchor_identity() -> None:
+    from dataclasses import replace
+
+    from providers.passend_lezen.module.source_models import ArticleRef
+
+    contents = nrc_contents()
+    group = replace(contents.groups[0], articles=(
+        ArticleRef("first", "First", "one-content.html", "shared"),
+        ArticleRef("second", "Second", "two-content.html", "shared"),
+    ))
+    first = rendered()["0"]["articles"][0]
+    first.update({"anchor": "first", "content_file": "one-content.html", "fragment": "shared"})
+    second = copy.deepcopy(first)
+    second.update({"anchor": "second", "content_file": "two-content.html"})
+    texts = [parsing.article_from_render(contents, group, item) for item in (first, second)]
+    assert [text.anchor for text in texts] == ["first", "second"]
+    assert texts[0].version_id != texts[1].version_id
 
 
 def test_changed_text_changes_version_and_unknown_roles_are_preserved_as_other() -> None:

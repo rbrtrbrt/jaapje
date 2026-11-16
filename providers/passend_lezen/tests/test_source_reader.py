@@ -9,7 +9,12 @@ from typing import Any
 
 import pytest
 
-from providers.passend_lezen.module.source_models import Secret, SourceError, StorageError
+from providers.passend_lezen.module.source_models import (
+    ArticleRef,
+    Secret,
+    SourceError,
+    StorageError,
+)
 from providers.passend_lezen.module.source_reader import ChromiumReader, GroupRequest
 
 URL = "https://apps.dedicon.nl/player/bpl/?url=https://resources.dedicon.nl/contentEKT/x/ncc.html"
@@ -65,7 +70,10 @@ def reader(tmp_path: Path, browser: FakeBrowser, seen: list[Path]) -> ChromiumRe
     return ChromiumReader(profile_root(tmp_path), start=start, load_timeout=1, group_timeout=1)
 
 
-GROUPS = [GroupRequest(0, "Binnenland 002", ("d1e23",)), GroupRequest(2, "Opinie 017", ("d1e55",))]
+GROUPS = [
+    GroupRequest(0, "Binnenland 002", (ArticleRef("d1e23", "First", "one.html", "d1e23"),), ("d1e23",)),
+    GroupRequest(2, "Opinie 017", (ArticleRef("d1e55", "Second", "two.html", "d1e55"),), ("d1e55",)),
+]
 ARTICLE = {"articles": [{"fragment": "d1e23", "blocks": [], "full_text": ""}]}
 
 

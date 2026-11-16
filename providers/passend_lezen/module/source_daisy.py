@@ -11,17 +11,26 @@ import hashlib
 import os
 import posixpath
 import re
+import shutil
 import stat
+import subprocess
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
+from urllib.parse import unquote
 from xml.etree import ElementTree
 
 from selectolax.parser import HTMLParser
 
 from .source_models import DaisyArtifact, SourceError, StorageError
 
-_MAX_MEMBER_BYTES = 8 * 1024 * 1024  # NCC/SMIL text members; audio is only sniffed.
+_MAX_MEMBER_BYTES = 8 * 1024 * 1024
+_MAX_ARCHIVE_ENTRIES = 20_000
+_MAX_ARCHIVE_MEMBER_BYTES = 512 * 1024 * 1024
+_MAX_ARCHIVE_BYTES = 8 * 1024 * 1024 * 1024
+_DECODE_TIMEOUT_SECONDS = 300
 
 
 def _invalid(reason: str) -> SourceError:
@@ -50,8 +59,98 @@ def _safe_name(name: str) -> bool:
     return ".." not in parts and not re.match(r"^[A-Za-z]:", name)
 
 
-def _is_mp3(head: bytes) -> bool:
-    return head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
+def _check_mp3_packet(data: bytes, size: int) -> None:
+    header = int.from_bytes(data, "big")
+    version, layer = (header >> 19) & 3, (header >> 17) & 3
+    bitrate_index, rate_index = (header >> 12) & 15, (header >> 10) & 3
+    if header >> 21 != 0x7FF or version == 1 or layer != 1 or not 1 <= bitrate_index <= 14 or rate_index == 3:
+        raise ValueError("invalid MP3 frame")
+    rates = (44100, 48000, 32000)
+    bitrates = (
+        (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+        if version == 3 else (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)
+    )
+    rate = rates[rate_index] // (1 if version == 3 else 2 if version == 2 else 4)
+    expected_size = (144_000 if version == 3 else 72_000) * bitrates[bitrate_index] // rate + ((header >> 9) & 1)
+    if size != expected_size:
+        raise ValueError("incomplete MP3 frame")
+
+
+def _declared_mp3_frames(media: BinaryIO) -> int | None:
+    """Read the Xing/Info frame count, if present, without trusting its duration."""
+    prefix = media.read(10)
+    offset = 0
+    if prefix.startswith(b"ID3") and len(prefix) == 10:
+        offset = 10 + sum(byte << shift for byte, shift in zip(prefix[6:10], (21, 14, 7, 0), strict=True))
+        if prefix[3] == 4 and prefix[5] & 0x10:
+            offset += 10
+    media.seek(offset)
+    header = int.from_bytes(media.read(4), "big")
+    version = (header >> 19) & 3
+    mono = (header >> 6) & 3 == 3
+    side_bytes = (17 if mono else 32) if version == 3 else (9 if mono else 17)
+    crc_bytes = 0 if header & (1 << 16) else 2
+    media.seek(offset + 4 + crc_bytes + side_bytes)
+    index = media.read(12)
+    if len(index) == 12 and index[:4] in {b"Xing", b"Info"} and int.from_bytes(index[4:8], "big") & 1:
+        return int.from_bytes(index[8:12], "big")
+    return None
+
+
+def _audio_duration(archive: zipfile.ZipFile, info: zipfile.ZipInfo, storage_directory: Path) -> float:
+    """Fully decode to a null sink, bounded in time, disk and captured output."""
+    with tempfile.TemporaryDirectory(dir=storage_directory) as directory:
+        path = Path(directory) / "audio.mp3"
+        with archive.open(info) as source, path.open("wb") as destination:
+            shutil.copyfileobj(source, destination, length=1024 * 1024)
+        try:
+            with tempfile.TemporaryFile(dir=directory) as probe, path.open("rb") as media:
+                subprocess.run(
+                    ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                     "stream=codec_name,duration,start_time,sample_rate:packet=pos,size",
+                     "-of", "compact", str(path)],
+                    check=True, stdout=probe, stderr=subprocess.DEVNULL,
+                    timeout=_DECODE_TIMEOUT_SECONDS,
+                )
+                probe.seek(0)
+                audio_metadata: dict[str, str] = {}
+                declared_frames = _declared_mp3_frames(media)
+                packets = 0
+                for line in probe:
+                    fields = line.decode().strip().split("|")
+                    values = dict(field.split("=", 1) for field in fields[1:] if "=" in field)
+                    if fields[0] == "packet":
+                        media.seek(int(values["pos"]))
+                        _check_mp3_packet(media.read(4), int(values["size"]))
+                        packets += 1
+                    elif fields[0] == "stream":
+                        audio_metadata = values
+                if declared_frames is not None and packets != declared_frames:
+                    raise ValueError("incomplete indexed MP3")
+            if audio_metadata.get("codec_name") != "mp3":
+                raise ValueError("not MP3")
+            expected = float(audio_metadata.get("duration", ""))
+            start = float(audio_metadata.get("start_time", "0"))
+            sample_rate = float(audio_metadata.get("sample_rate", ""))
+            with tempfile.TemporaryFile(dir=directory) as progress:
+                subprocess.run(
+                    ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+                     "-i", str(path), "-map", "0:a:0", "-progress", "pipe:1",
+                     "-stats_period", "3600", "-f", "null", "-"],
+                    check=True, stdout=progress, stderr=subprocess.DEVNULL,
+                    timeout=_DECODE_TIMEOUT_SECONDS,
+                )
+                progress.seek(0)
+                duration = 0.0
+                for line in progress:
+                    if line.startswith(b"out_time_us="):
+                        duration = int(line.partition(b"=")[2]) / 1_000_000
+            # MP3 duration includes encoder delay and up to one padded frame.
+            if duration <= 0 or abs(expected - start - duration) > 1152 / sample_rate + 0.002:
+                raise ValueError("incomplete MP3")
+            return duration
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, ZeroDivisionError):
+            raise _invalid("invalid_audio") from None
 
 
 def _resolve(base: str, reference: str) -> str:
@@ -65,12 +164,24 @@ def _read_text(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
     return archive.read(info).decode("utf-8", errors="replace")
 
 
-def _smil_sources(text: str) -> list[str]:
+def _smil_root(text: str) -> ElementTree.Element:
     try:
-        root = ElementTree.fromstring(re.sub(r"<!DOCTYPE[^>]*>", "", text.strip()))
+        return ElementTree.fromstring(re.sub(r"<!DOCTYPE[^>]*>", "", text.strip()))
     except ElementTree.ParseError as error:
         raise _invalid("invalid_smil") from error
-    return [element.get("src") or "" for element in root.iter() if element.get("src")]
+
+
+def _clip_seconds(value: str) -> float:
+    value = value.strip().removeprefix("npt=")
+    if re.fullmatch(r"\d+:\d{2}:\d{2}(?:\.\d+)?", value):
+        hours, minutes, seconds = value.split(":")
+        if int(minutes) >= 60 or float(seconds) >= 60:
+            raise _invalid("invalid_clip")
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(h|min|ms|s)?", value)
+    if match is None:
+        raise _invalid("invalid_clip")
+    return float(match[1]) * {"h": 3600, "min": 60, "ms": 0.001, "s": 1, None: 1}[match[2]]
 
 
 def validate_daisy_zip(path: Path) -> DaisyReport:
@@ -88,6 +199,18 @@ def validate_daisy_zip(path: Path) -> DaisyReport:
             mode = info.external_attr >> 16
             if not _safe_name(info.filename) or stat.S_ISLNK(mode):
                 raise _invalid("unsafe_entry")
+        all_infos = archive.infolist()
+        if len(all_infos) > _MAX_ARCHIVE_ENTRIES:
+            raise _invalid("archive_budget")
+        total_bytes = 0
+        for info in all_infos:
+            if info.file_size > _MAX_ARCHIVE_MEMBER_BYTES:
+                raise _invalid("archive_budget")
+            total_bytes += info.file_size
+            if total_bytes > _MAX_ARCHIVE_BYTES:
+                raise _invalid("archive_budget")
+            if info.filename.lower().endswith((".html", ".htm", ".smil", ".xml")) and info.file_size > _MAX_MEMBER_BYTES:
+                raise _invalid("oversized_navigation")
         try:
             if archive.testzip() is not None:
                 raise _invalid("crc_mismatch")
@@ -105,16 +228,21 @@ def validate_daisy_zip(path: Path) -> DaisyReport:
             for node in tree.css("meta")
         }
         pending: list[str] = []
+        fragments: list[tuple[str, str, bool]] = []
         for link in tree.css("a[href]"):
-            target = _resolve(base, link.attributes.get("href") or "")
+            reference = link.attributes.get("href") or ""
+            target = _resolve(base, reference)
             if target.lower().endswith(".smil"):
                 pending.append(target)
+                fragments.append((target, unquote(reference.partition("#")[2]), True))
         if not pending:
             raise _invalid("missing_navigation")
         pending.extend(n for n in names if n.lower().endswith(".smil"))
         seen: set[str] = set()
         references = 0
         audio: set[str] = set()
+        clips: list[tuple[str, ElementTree.Element]] = []
+        roots: dict[str, ElementTree.Element] = {}
         while pending:
             smil_name = pending.pop()
             if smil_name in seen:
@@ -123,23 +251,56 @@ def validate_daisy_zip(path: Path) -> DaisyReport:
             if info is None:
                 raise _invalid("missing_reference")
             seen.add(smil_name)
-            for source in _smil_sources(_read_text(archive, info)):
+            root = _smil_root(_read_text(archive, info))
+            roots[smil_name] = root
+            for element in root.iter():
+                source = element.get("src")
+                if not source:
+                    continue
                 references += 1
                 target = _resolve(posixpath.dirname(smil_name), source)
+                if element.tag.rsplit("}", 1)[-1] == "audio":
+                    clips.append((target, element))
                 if target not in names:
                     raise _invalid("missing_reference")
+                if "#" in source:
+                    fragments.append((target, unquote(source.partition("#")[2]), False))
                 if target.lower().endswith(".smil"):
                     pending.append(target)
                 elif target.lower().endswith(".mp3"):
                     audio.add(target)
+        text_ids = {ncc_info.filename: {node.attributes.get("id") for node in tree.css("[id]")}}
+        for target, fragment, require_par in fragments:
+            if not fragment:
+                if require_par:
+                    raise _invalid("missing_reference")
+                continue
+            if target in roots:
+                found = any(
+                    element.get("id") == fragment
+                    and (not require_par or element.tag.rsplit("}", 1)[-1] == "par")
+                    for element in roots[target].iter()
+                )
+            else:
+                if target not in text_ids:
+                    document = HTMLParser(_read_text(archive, names[target]))
+                    text_ids[target] = {node.attributes.get("id") for node in document.css("[id]")}
+                found = fragment in text_ids[target]
+            if not found:
+                raise _invalid("missing_reference")
         smil_members = [n for n in names if n.lower().endswith(".smil")]
         mp3_members = [n for n in names if n.lower().endswith(".mp3")]
         if not mp3_members or not audio:
             raise _invalid("no_audio")
-        for name in mp3_members:
-            with archive.open(names[name]) as member:
-                if not _is_mp3(member.read(4)):
-                    raise _invalid("invalid_audio")
+        durations = {name: _audio_duration(archive, names[name], path.parent) for name in mp3_members}
+        for target, element in clips:
+            if target not in durations:
+                raise _invalid("invalid_audio")
+            begin = _clip_seconds(element.get("clip-begin") or element.get("clipBegin") or "0")
+            end_value = element.get("clip-end") or element.get("clipEnd")
+            end = _clip_seconds(end_value) if end_value is not None else durations[target]
+            if not 0 <= begin < end <= durations[target] + 0.001:
+                raise _invalid("invalid_clip")
         return DaisyReport(
             entries=len(infos),
             mp3_files=len(mp3_members),

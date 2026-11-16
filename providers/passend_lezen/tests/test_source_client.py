@@ -32,6 +32,7 @@ from providers.passend_lezen.module.source_models import (
     SourceError,
 )
 from providers.passend_lezen.module.source_reader import GroupRequest
+from providers.passend_lezen.tests.source_test_audio import tiny_mp3
 
 FIXTURES = Path(__file__).parent / "fixtures"
 MIDDLEWARE: dict[str, Any] = json.loads((FIXTURES / "middleware.json").read_text())
@@ -196,6 +197,48 @@ async def test_transport_failures_become_network_errors_without_urls() -> None:
     assert "dedicon" not in str(error.value) and error.value.__cause__ is None
 
 
+async def test_chunked_source_response_is_stopped_at_byte_limit_and_closed() -> None:
+    class Oversized(httpx.AsyncByteStream):
+        yielded = 0
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(160):
+                self.yielded += 1
+                yield b"x" * (64 * 1024)
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = Oversized()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, stream=stream)))
+    async with PassendLezenSource(Secret(EMAIL), Secret(PASSWORD), http=client) as source:
+        with pytest.raises(SourceError) as error:
+            await source.book_detail("2.10001")
+    assert error.value.reason == "response_too_large"
+    assert stream.yielded <= 129 and stream.closed
+
+
+async def test_trickling_response_cannot_extend_absolute_request_deadline() -> None:
+    class Trickle(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                yield b"x"
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = Trickle()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, stream=stream)))
+    async with PassendLezenSource(Secret(EMAIL), Secret(PASSWORD), http=client, request_timeout=0.03) as source:
+        with pytest.raises(NetworkError) as error:
+            await source.book_detail("2.10001")
+    assert error.value.reason == "timeout" and stream.closed
+
+
 # --- catalogue -----------------------------------------------------------------------
 
 
@@ -313,6 +356,15 @@ async def test_server_error_during_borrow_is_unknown_even_with_an_application_er
     assert len(site.calls("POST", API + "/checkout/customer/new")) == 1
 
 
+async def test_oversized_write_response_preserves_uncertainty_without_retry() -> None:
+    site = logged_in_site()
+    site.on("GET", API + "/user/books/loansandreservations", account())
+    site.on("POST", API + "/checkout/customer/new", lambda _r: httpx.Response(200, content=b"x" * (8 * 1024 * 1024 + 1)))
+    result = await make_source(site).borrow(VARIANT)
+    assert result.outcome == "unknown"
+    assert len(site.calls("POST", API + "/checkout/customer/new")) == 1
+
+
 async def test_rejected_return_is_not_committed() -> None:
     site = logged_in_site()
     site.on("GET", API + "/user/books/loansandreservations", account(shelf=[("a900001s", "a900001")]))
@@ -354,6 +406,18 @@ async def test_wish_uses_website_body_and_reconciles_against_wish_list() -> None
     assert result.outcome == "committed"
     (write,) = site.calls("PUT", API + "/book/reserve/wish")
     assert json.loads(write.content) == {"ItemId": "a900001s", "Medium": "st"}
+
+
+async def test_physical_wish_cannot_satisfy_digital_variant_reconciliation() -> None:
+    site = logged_in_site()
+    physical = body("loans_shelf")
+    physical["data"][0].update({"loisid__book": "a900001", "loisidwebsite__book": "a900001", "categorycode__product": "dc"})
+    site.on("GET", API + "/user/books/wishes", physical)
+    site.on("PUT", API + "/book/reserve/wish", body("plain_success"))
+    result = await make_source(site).add_wish(VARIANT)
+    assert result.present_before is False and result.present_after is False
+    assert result.outcome == "unknown"
+    assert len(site.calls("PUT", API + "/book/reserve/wish")) == 1
 
 
 async def test_subscribe_and_unsubscribe_use_service_codes_and_account_state() -> None:
@@ -438,7 +502,7 @@ class FakeReader:
         self.calls.append((reader_url, toc_size, list(groups)))
         results: list[Mapping[str, Any]] = []
         for group in groups:
-            articles = [a for a in self.payload[str(group.index)]["articles"] if a["fragment"] in group.fragments]
+            articles = [a for a in self.payload[str(group.index)]["articles"] if a["anchor"] in group.selected]
             results.append({"articles": articles[:-1] if self.drop else articles})
         return results
 
@@ -455,9 +519,35 @@ async def test_article_text_renders_only_requested_groups_through_the_reader() -
     assert [t.anchor for t in texts] == ["d1e55", "d1e46"]
     ((url, toc_size, groups),) = reader.calls
     assert isinstance(url, Secret) and toc_size == 3
-    assert groups == [GroupRequest(0, "Binnenland 002", ("d1e46",)), GroupRequest(1, "Opinie 017", ("d1e55",))]
+    assert groups == [
+        GroupRequest(0, "Binnenland 002", contents.groups[0].articles, ("d1e46",)),
+        GroupRequest(1, "Opinie 017", contents.groups[1].articles, ("d1e55",)),
+    ]
     everything = await source.article_text(contents)
     assert [t.anchor for t in everything] == ["d1e23", "d1e46", "d1e55"]
+
+
+async def test_reader_receives_full_identity_for_repeated_fragment_articles() -> None:
+    from dataclasses import replace
+
+    from providers.passend_lezen.module.source_models import ArticleRef
+
+    payload = rendered()
+    first, second = payload["0"]["articles"]
+    first.update(anchor="first", content_file="one-content.html", fragment="shared")
+    second.update(anchor="second", content_file="two-content.html", fragment="shared")
+    reader = FakeReader(payload)
+    source = make_source(ekt_site(), reader=reader)
+    contents = await source.edition_contents(EDITION)
+    refs = (
+        ArticleRef("first", "First", "one-content.html", "shared"),
+        ArticleRef("second", "Second", "two-content.html", "shared"),
+    )
+    group = replace(contents.groups[0], articles=refs)
+    contents = replace(contents, groups=(group,))
+    texts = await source.article_text(contents)
+    assert [text.anchor for text in texts] == ["first", "second"]
+    assert reader.calls[0][2][0].articles == refs
 
 
 async def test_article_text_fails_when_the_reader_skips_an_article() -> None:
@@ -490,10 +580,15 @@ async def test_no_secret_reaches_logs(caplog: pytest.LogCaptureFixture) -> None:
 def tiny_daisy() -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("ncc.html", '<html><head><meta name="dc:title" content="Boek"/></head><body><h1 id="h"><a href="a.smil#p">1</a></h1></body></html>')
-        archive.writestr("a.smil", '<smil><body><par id="p"><text src="ncc.html#h"/><audio src="a.mp3"/></par></body></smil>')
-        archive.writestr("a.mp3", b"ID3\x04" + bytes(32))
+        archive.writestr(zipfile.ZipInfo("ncc.html"), '<html><head><meta name="dc:title" content="Boek"/></head><body><h1 id="h"><a href="a.smil#p">1</a></h1></body></html>')
+        archive.writestr(zipfile.ZipInfo("a.smil"), '<smil><body><par id="p"><text src="ncc.html#h"/><audio src="a.mp3"/></par></body></smil>')
+        archive.writestr(zipfile.ZipInfo("a.mp3"), tiny_mp3())
     return buffer.getvalue()
+
+
+def test_download_fixture_uses_fixed_zip_timestamps() -> None:
+    with zipfile.ZipFile(io.BytesIO(tiny_daisy())) as archive:
+        assert {info.date_time for info in archive.infolist()} == {(1980, 1, 1, 0, 0, 0)}
 
 
 def download_site(*statuses: str, create_status: int = 200, archive: bytes | None = None) -> Site:

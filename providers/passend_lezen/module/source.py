@@ -81,8 +81,9 @@ logging.getLogger("httpx").addFilter(_CapabilityRedactor())
 APPLICATION_ID = "f3b130a9-bb8d-11ea-be08-0278bc6af4d6"  # the website's public client id
 _DNL_ROOT = "https://resources.dedicon.nl/dnl/"
 _MAX_ZIP_BYTES = 4 * 1024**3
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _RETRYABLE_AUTH = {"session_expired", "session_rejected", "access_denied"}
-_UNKNOWN_WRITE = {"server_error", "source_drift"}
+_UNKNOWN_WRITE = {"server_error", "source_drift", "response_too_large"}
 _RECORD = re.compile(r"\d+\.\d+")
 
 Attempt = Literal["accepted", "rejected", "unknown"]
@@ -121,6 +122,7 @@ class PassendLezenSource:
         refresh_margin: timedelta = timedelta(minutes=10),
         monotonic: Callable[[], float] = time.monotonic,
         resource_concurrency: int = 4,
+        request_timeout: float = 120.0,
     ) -> None:
         self._email = email
         self._password = password
@@ -134,6 +136,7 @@ class PassendLezenSource:
         self._sleep = sleep
         self._monotonic = monotonic
         self._refresh_margin = refresh_margin
+        self._request_timeout = request_timeout
         self._resources = asyncio.Semaphore(resource_concurrency)
         self._auth_lock = asyncio.Lock()
         self._grant: parsing.LoginGrant | None = None
@@ -168,15 +171,27 @@ class PassendLezenSource:
         headers: Mapping[str, str] | None = None,
     ) -> httpx.Response:
         try:
-            response = await self._http.request(
-                method,
-                url,
-                params=dict(params) if params else None,
-                json=body if form is None and body is not None else None,
-                data=dict(form) if form is not None else None,
-                headers=dict(headers or {}),
-            )
-        except httpx.TimeoutException:
+            async with asyncio.timeout(self._request_timeout):
+                async with self._http.stream(
+                    method,
+                    url,
+                    params=dict(params) if params else None,
+                    json=body if form is None and body is not None else None,
+                    data=dict(form) if form is not None else None,
+                    headers=dict(headers or {}),
+                ) as incoming:
+                    content = bytearray()
+                    async for chunk in incoming.aiter_bytes():
+                        if len(content) + len(chunk) > _MAX_RESPONSE_BYTES:
+                            raise SourceError("The source response exceeds its byte limit.", reason="response_too_large")
+                        content.extend(chunk)
+                    response = httpx.Response(
+                        incoming.status_code,
+                        headers={k: v for k, v in incoming.headers.items() if k.lower() not in {"content-encoding", "content-length"}},
+                        content=bytes(content),
+                        request=incoming.request,
+                    )
+        except (TimeoutError, httpx.TimeoutException):
             raise NetworkError(f"The {what} request timed out.", reason="timeout", retry="later") from None
         except httpx.HTTPError:
             # httpx messages embed URLs, which can be capabilities.
@@ -394,9 +409,13 @@ class PassendLezenSource:
 
         return probe
 
-    def _list_probe(self, listing: Callable[[], Awaitable[tuple[ListedTitle, ...]]], item_id: str, website_id: str) -> Callable[[], Awaitable[bool]]:
+    def _list_probe(self, listing: Callable[[], Awaitable[tuple[ListedTitle, ...]]], variant: BookVariant) -> Callable[[], Awaitable[bool]]:
         async def probe() -> bool:
-            return any(t.item_id == item_id or (website_id and t.website_id == website_id) for t in await listing())
+            return any(
+                t.category_code.lower() in {variant.category_code.lower(), _medium(variant.category_code).lower()}
+                and (t.item_id == variant.item_id or (variant.website_id and t.website_id == variant.website_id))
+                for t in await listing()
+            )
 
         return probe
 
@@ -452,7 +471,7 @@ class PassendLezenSource:
             kind,
             variant.item_id,
             desired,
-            self._list_probe(listing, variant.item_id, variant.website_id),
+            self._list_probe(listing, variant),
             lambda: self._attempt(
                 "PUT", path, body={"ItemId": variant.item_id, "Medium": _medium(variant.category_code)}
             ),
@@ -703,9 +722,9 @@ class PassendLezenSource:
             raise ValueError("Article anchors must be unique members of these contents.")
         requests: list[GroupRequest] = []
         for index, group in enumerate(contents.groups):
-            fragments = tuple(a.fragment for a in group.articles if a.anchor in wanted)
-            if fragments:
-                requests.append(GroupRequest(index, group.label, fragments))
+            selected = tuple(a.anchor for a in group.articles if a.anchor in wanted)
+            if selected:
+                requests.append(GroupRequest(index, group.label, group.articles, selected))
         capability = await self._capability(contents.edition)
         rendered = await self._reader.render(capability.reader_url, len(contents.groups), requests)
         if len(rendered) != len(requests):
@@ -717,7 +736,7 @@ class PassendLezenSource:
             if not isinstance(articles, list):
                 raise SourceError("The reader skipped articles.", reason="incomplete_text")
             checked = cast(list[Mapping[str, Any]], articles)
-            if len(checked) != len(request.fragments):
+            if len(checked) != len(request.selected):
                 raise SourceError("The reader skipped articles.", reason="incomplete_text")
             for article in checked:
                 text = parsing.article_from_render(contents, group, article)

@@ -204,7 +204,7 @@ def envelope(value: object) -> object:
     if code == "access_denied":
         raise AccessError("Passend Lezen denied this operation for the account.", reason="access_denied")
     if re.search(r"limiet|maximaal|quota|limit", messages, re.I):
-        raise QuotaError("Passend Lezen reports a usage limit.", reason=code)
+        raise QuotaError("Passend Lezen reports a usage limit.", reason="usage_limit")
     # Codes are stable machine identifiers; free-text messages are never surfaced.
     raise SourceError("Passend Lezen rejected the request.", reason=re.sub(r"[^a-z0-9_.]", "", code.lower())[:80])
 
@@ -481,6 +481,11 @@ def parse_subscriptions(data: object) -> tuple[Subscription, ...]:
         form = _format(category)
         service = _required(item, "id__service", "subscription").upper()
         label = _text(item.get("label__service"))
+        publication = next(
+            (offer.key for offer in PUBLICATIONS.values()
+             if offer.service_code == service and offer.format is form),
+            service.casefold(),
+        )
         subscriptions.append(
             Subscription(
                 service_id=service,
@@ -490,7 +495,7 @@ def parse_subscriptions(data: object) -> tuple[Subscription, ...]:
                 started_on=_compact_date(item.get("fromdate__service")),
                 due_on=_compact_date(item.get("duedate__service")),
                 editions=tuple(
-                    _edition(entry, label, form)
+                    _edition(entry, publication, form)
                     for entry in _objects(item.get("sublist__editions", []), "edition list")
                 ),
             )
@@ -718,8 +723,12 @@ def article_from_render(
     contents: EditionContents, group: EditionGroup, rendered: Mapping[str, Any]
 ) -> ArticleText:
     """Validate one reader-rendered article: every visible character must be in a typed block."""
-    fragment = _text(rendered.get("fragment"))
-    reference = next((a for a in group.articles if a.fragment == fragment), None)
+    identity = (
+        _text(rendered.get("anchor")),
+        _text(rendered.get("content_file")),
+        _text(rendered.get("fragment")),
+    )
+    reference = next((a for a in group.articles if (a.anchor, a.content_file, a.fragment) == identity), None)
     if reference is None or rendered.get("error"):
         raise SourceError("The reader did not render the requested article.", reason="article_not_rendered")
     blocks: list[TextBlock] = []
