@@ -4,9 +4,9 @@ from dataclasses import dataclass
 import pytest
 
 from jaapje.config import ConfigurationError, ContentConfig
-from jaapje.content_host import ContentHost, ContentKind
+from jaapje.content_host import ContentHost, ContentKind, StartOutcome
 from jaapje.content_runtime import ProviderHostAdapter, open_content
-from providers.passend_lezen.module.contracts import PLError
+from providers.passend_lezen.module.contracts import PLError, Unavailable
 
 
 @dataclass
@@ -89,3 +89,39 @@ def test_missing_required_mount_refuses_content_before_storage_or_audio_effects(
             )
         )
     assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize("error", [
+    Unavailable("publication_voice_mismatch"),
+    PLError("output_unavailable", "De uitvoer is niet beschikbaar.", reason="device_missing"),
+])
+def test_deferred_provider_refusal_reports_failed_start_without_escaping_activation_end(error):
+    host = ContentHost()
+    player = LocalPlayer()
+    host.register(player)
+    activation = host.begin_activation()
+    ticket = ProviderHostAdapter(host).request_start("book", activation)
+
+    def refuse():
+        raise error
+
+    assert ticket.commit(refuse) == "deferred"
+    assert host.end_activation(activation) == StartOutcome.FAILED
+    assert host.activation is None
+    assert not player.playing and player.starts == 0
+    assert host.focus is None
+    assert host.background()[-1].message == error.reason
+
+
+def test_deferred_provider_unexpected_failure_is_not_disguised_as_unavailability():
+    host = ContentHost()
+    host.register(LocalPlayer())
+    activation = host.begin_activation()
+    ticket = ProviderHostAdapter(host).request_start("book", activation)
+
+    def fail():
+        raise RuntimeError("unexpected internal fault")
+
+    assert ticket.commit(fail) == "deferred"
+    with pytest.raises(RuntimeError, match="unexpected internal fault"):
+        host.end_activation(activation)

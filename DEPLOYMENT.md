@@ -154,10 +154,16 @@ PASSEND_LEZEN_EMAIL="your-Passend-Lezen-login"
 PASSEND_LEZEN_PASSWORD="your-Passend-Lezen-password"
 JAAPJE_GEMINI_MODEL="gemini-3.8-live"
 JAAPJE_ADMIN_INTERFACE="tailscale0"
-JAAPJE_PL_DOWNLOAD_CONDITIONS_ACCEPTED=false
-JAAPJE_PL_OFFLINE_AUTHORIZED=false
-JAAPJE_TTS_AUTHORIZED=false
+JAAPJE_PL_DOWNLOAD_CONDITIONS_ACCEPTED=true
+JAAPJE_PL_OFFLINE_AUTHORIZED=true
+JAAPJE_TTS_AUTHORIZED=true
 ```
+
+The three enabled policy lines above reflect this operator's explicit confirmation
+of download terms, continuing offline rights, subscriber-text Gemini processing and
+spending permission. They are not permissions for another account or deployment:
+the code and `.env.example` default false. Current approved values are in the
+private `R1` worktree `.env`; this runbook does not install or start the service.
 
 CLI arguments override environment settings; environment settings override shipped defaults. The checkout-root `.env` does not overwrite an already supplied environment value. Keep credentials, calibration and explicit model selection identical between Testing and Production. Invalid models fail visibly; there is no automatic substitute. Standalone NRC credentials remain separate and are not a daily-paper fallback for R1.
 
@@ -177,6 +183,14 @@ Content tools are installed only when `--data-dir`/`JAAPJE_DATA_DIR` is supplied
 | Offline source rights | `JAAPJE_PL_OFFLINE_AUTHORIZED` | `false`; possession of cached bytes does not establish continuing rights |
 
 External narration stays disabled until source rights, Gemini text processing and spending are explicitly authorized. Narration uses only `gemini-3.8-flash-tts`, never a substitute. Download/offline policy values accept explicit `true/false` or `1/0`; invalid policy configuration fails visibly. These gates are not inferred from supplied credentials.
+
+Jaapje conversations and bundled announcements use male **Charon**. Trouw uses
+female **Kore**; NRC uses female **Sulafat**. Canonical publication identity selects
+the fixed newspaper voice; conflicting tool requests and stale cached/restored
+renditions refuse playback rather than silently changing voices. Recorded audiobooks
+keep their source narrator. The fixed IDs live in `config.py`; there is no silent
+voice/model fallback. Regenerate bundled WAVs with `scripts/generate_announcements.py`
+when deliberately changing the assistant voice, then repeat acoustic qualification.
 
 | Data | Deployment location | Ownership |
 | --- | --- | --- |

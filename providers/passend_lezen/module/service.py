@@ -87,6 +87,10 @@ class ProviderConfig:
     """Standing host policy for external, chargeable gemini-3.8-flash-tts narration."""
     default_voice: str | None = None
     default_profile: str | None = None
+    reserved_voice: str | None = None
+    """Assistant-only voice forbidden for newspaper narration, including retained audio."""
+    publication_voices: Mapping[str, str] | None = None
+    """Optional fixed voices by canonical source publication; unmapped papers are refused."""
     tts_price_per_million_chars: float | None = None
     tts_price_currency: str | None = None
     tts_price_as_of: str | None = None
@@ -451,6 +455,10 @@ class PassendLezenProvider:
     ) -> Json:
         if self._closed:
             raise Unavailable("provider_closed")
+        if tool in {"pl_listen", "pl_library"}:
+            narration = cast(Json, args.get("narration", {}))
+            if narration.get("kind") == "tts":
+                self._check_reserved_voice(cast(str | None, narration.get("voice_id")))
         if tool == "pl_control":
             return self._control(args, ledger, invocation)
         if tool == "pl_status":
@@ -1673,7 +1681,8 @@ class PassendLezenProvider:
             self._record_access(entity, entitled=action in {"borrow", "subscribe"})
 
     def _authorize_local(self, item: PlanItem) -> None:
-        """Enforce retained authoritative revocations without a network read or mutation."""
+        """Enforce local narration policy and retained revocations without network work."""
+        self._check_item_voice(item)
         owner = item.owner_id if item.kind == "book" else entity_id(SourceKey(
             "publication_form", (item.identity.publication or item.identity.source_key[0],
                                  item.identity.format or item.identity.source_key[1]),
@@ -1835,7 +1844,7 @@ class PassendLezenProvider:
                     raise Unavailable("unsupported_capability", detail="spoken_newspaper_playback")
                 if explicit is not None and explicit["kind"] != "tts":
                     raise invalid("Een EKT-krant heeft geen opname; gebruik tts-vertelling.")
-                narration = self._tts_narration(explicit)
+                narration = self._tts_narration(explicit, entity.publication)
                 identity = identity_for(
                     entity,
                     owner_id=playable.parent_id or identifier,
@@ -1860,6 +1869,8 @@ class PassendLezenProvider:
                 item.artifact_id = item.identity.artifact_id
                 if item.identity.narration:
                     _model, profile, voice, parts = item.identity.narration.split("|", 3)
+                    self._check_reserved_voice(voice)
+                    self._check_publication_voice(entity.publication, voice)
                     pinned_narration: Json = {
                         "kind": "tts", "profile_id": profile, "voice_id": voice,
                         "parts": parts.split(","), "generation": "cached_only",
@@ -1869,17 +1880,73 @@ class PassendLezenProvider:
                     item.narration = pinned_narration
             item.access = cast(Literal["online_allowed", "local_only"], args.get("access", "online_allowed"))
             item.reuse = cast(Literal["prefer_cached", "require_cached"], args.get("reuse", "prefer_cached"))
+            self._check_item_voice(item)
             items.append(item)
         return items
 
-    def _tts_narration(self, explicit: Json | None) -> Json:
+    def _check_reserved_voice(self, voice: str | None) -> None:
+        if self.config.reserved_voice is not None and voice == self.config.reserved_voice:
+            raise Unavailable(
+                "reserved_assistant_voice",
+                voice_id=voice,
+                prompt="Deze stem is gereserveerd voor de assistent. Vraag opnieuw om de krant "
+                "te lezen met een andere vertelstem.",
+                alternatives=["pl_listen"],
+            )
+
+    def _publication_voice(self, publication: str | None) -> str | None:
+        policy = self.config.publication_voices
+        if policy is None:
+            return None
+        if publication is None or publication not in policy:
+            raise Unavailable(
+                "publication_voice_required",
+                publication=publication,
+                prompt="Voor deze krant is geen vaste vertelstem ingesteld.",
+            )
+        return policy[publication]
+
+    def _check_publication_voice(self, publication: str | None, voice: str | None) -> None:
+        required = self._publication_voice(publication)
+        if required is not None and voice != required:
+            raise Unavailable(
+                "publication_voice_mismatch",
+                publication=publication,
+                voice_id=voice,
+                required_voice_id=required,
+                prompt="Deze krant heeft een vaste vertelstem. Vraag opnieuw om de krant "
+                "met die stem te lezen.",
+                alternatives=["pl_listen"],
+            )
+
+    def _check_item_voice(self, item: PlanItem) -> None:
+        if item.kind != "newspaper" or (
+            self.config.reserved_voice is None and self.config.publication_voices is None
+        ):
+            return
+        self._check_reserved_voice(cast(str | None, item.narration.get("voice_id")))
+        self._check_publication_voice(
+            item.identity.publication, cast(str | None, item.narration.get("voice_id")),
+        )
+        record = self.artifacts.get(item.artifact_id) if item.artifact_id is not None else None
+        for fingerprint in (item.identity.narration, record.narration if record else None):
+            if fingerprint is not None:
+                fields = fingerprint.split("|", 3)
+                if len(fields) == 4:
+                    self._check_reserved_voice(fields[2])
+                    self._check_publication_voice(item.identity.publication, fields[2])
+
+    def _tts_narration(self, explicit: Json | None, publication: str | None) -> Json:
         narration: Json = {"kind": "tts", "generation": "allow_authorized"}
         narration.update(explicit or {})
         voices = self.narrator.voices
         profiles = self.narrator.profiles
-        narration.setdefault("voice_id", self.config.default_voice or (voices[0] if voices else ""))
+        narration.setdefault("voice_id", self._publication_voice(publication)
+                             or self.config.default_voice or (voices[0] if voices else ""))
         narration.setdefault("profile_id", self.config.default_profile or (profiles[0] if profiles else ""))
         narration.setdefault("parts", list(DEFAULT_PARTS))
+        self._check_reserved_voice(cast(str, narration["voice_id"]))
+        self._check_publication_voice(publication, cast(str, narration["voice_id"]))
         if narration["voice_id"] not in voices:
             raise invalid("Deze stem is niet geconfigureerd.")
         if narration["profile_id"] not in profiles:
@@ -2095,6 +2162,7 @@ class PassendLezenProvider:
 
     # ------------------------------------------------------------------ preparation
     async def _prepare_item(self, item: PlanItem, job: Job | None, args: Json) -> ArtifactRecord:
+        self._check_item_voice(item)
         local_only = args.get("access") == "local_only"
         require_cached = args.get("reuse") == "require_cached"
         if item.artifact_id is not None:

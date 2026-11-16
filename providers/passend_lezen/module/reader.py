@@ -396,6 +396,7 @@ class Reader:
         item = self.current
         if item is None or item.state != "ready":
             return "not_ready"
+        self._authorize(item)
 
         def go() -> None:
             if self.pending is not None and self.pending.generation == generation:
@@ -537,6 +538,9 @@ class Reader:
         self, position: str | None, activation: object | None = None, *, authorized: bool = False
     ) -> str:
         """Prepare locally; only a committed host closure may start or resume output."""
+        pending = self.pending
+        if self.current is not None and (pending is None or pending.replacing):
+            self._authorize(self.current)
         if position == "interruption":
             anchor = self.interruption
             if not anchor or not self.current or anchor["entity_id"] != self.current.entity_id:
@@ -544,7 +548,6 @@ class Reader:
             self.pause()
             self.current.start_seconds = float(anchor["seconds"])
             self._started = False
-        pending = self.pending
         if pending is not None:
             pending.inhibited = False
             if not pending.ticket.valid:
@@ -844,6 +847,8 @@ class Reader:
                 self.waiting = True
                 self._on_advance()
                 return
+            if not start:
+                self._authorize(item)
             self.current = self.queue.pop(0)
             self._started = False
             self._last_saved = None

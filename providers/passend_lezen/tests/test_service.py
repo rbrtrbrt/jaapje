@@ -9,8 +9,16 @@ from pathlib import Path
 
 import pytest
 
+from jaapje.content_host import ContentHost, ContentUnavailable, StartOutcome
+from jaapje.content_runtime import ProviderHostAdapter
 from providers.passend_lezen.module.artifacts import ArtifactStore, require_ssd_root
-from providers.passend_lezen.module.ports import Invocation, SourceEntity, SourceKey, TextBlock
+from providers.passend_lezen.module.ports import (
+    HostLink,
+    Invocation,
+    SourceEntity,
+    SourceKey,
+    TextBlock,
+)
 from providers.passend_lezen.module.projection import SnapshotPublisher
 from providers.passend_lezen.module.references import entity_id
 from providers.passend_lezen.module.retention import RetentionConfig
@@ -41,7 +49,10 @@ class Rig:
     provider: PassendLezenProvider | None = None
 
     def build(self, *, tts: bool = True, inline: float = 0.2, cap_bytes: int = 50_000_000,
-              offline: bool = True) -> PassendLezenProvider:
+              offline: bool = True, reserved_voice: str | None = None,
+              default_voice: str = "Kore", default_profile: str = "nieuws",
+              publication_voices: dict[str, str] | None = None,
+              host: HostLink | None = None) -> PassendLezenProvider:
         root = require_ssd_root(self.root, None)
         clock = self.clock
         history = HistoryStore(
@@ -55,10 +66,11 @@ class Rig:
             history=history,
             retention=RetentionConfig(cap_bytes=cap_bytes),
             disk_usage=lambda _path: (10**12, 10**9, 10**11),
-            host=self.host,
+            host=host or self.host,
             clock=clock,
             config=ProviderConfig(
-                tts_authorized=tts, default_voice="Kore", default_profile="nieuws",
+                tts_authorized=tts, default_voice=default_voice, default_profile=default_profile,
+                reserved_voice=reserved_voice, publication_voices=publication_voices,
                 inline_seconds=inline, offline_authorized=offline,
             ),
         )
@@ -258,7 +270,369 @@ async def test_changed_scope_expires_a_bound_confirmation(rig: Rig):
     assert rig.source.calls.count("lending:borrow") == 1
 
 
+class NewspaperNarrator(FakeNarrator):
+    @property
+    def voices(self) -> tuple[str, ...]:
+        return ("Charon", "Kore", "Sulafat")
+
+    @property
+    def profiles(self) -> tuple[str, ...]:
+        return ("nieuws", "neutral")
+
+
+@pytest.fixture
+def voice_rig(rig: Rig) -> Rig:
+    rig.narrator = NewspaperNarrator()
+    return rig
+
+
 # ------------------------------------------------------------------ newspapers
+
+
+@pytest.mark.parametrize(("tool", "operation"), [
+    ("pl_listen", {"mode": "play", "acquire": {"subscribe_if_needed": True}}),
+    ("pl_library", {"action": "prepare", "acquire": {"subscribe_if_needed": True}}),
+    ("pl_library", {"action": "refresh"}),
+    ("pl_library", {"action": "estimate"}),
+])
+async def test_reserved_assistant_voice_is_refused_before_source_or_paid_effects(
+    voice_rig: Rig, tool: str, operation: dict,
+):
+    rig = voice_rig
+    provider = rig.build()
+    provider.config = replace(provider.config, reserved_voice="Charon")
+    rig.source.subscriptions.clear()
+    result = await rig.settle(await rig.call(tool, {
+        **operation, "target": latest_trouw(),
+        "narration": {"kind": "tts", "voice_id": "Charon"},
+    }))
+    assert result["status"] == "unavailable" and result["reason"] == "reserved_assistant_voice", result
+    assert result["voice_id"] == "Charon"
+    assert result["effects"] == []
+    assert rig.source.calls == []
+    assert rig.narrator.requests == [] and rig.player.starts == []
+
+
+@pytest.mark.parametrize("tool", ["pl_listen", "pl_library"])
+@pytest.mark.parametrize("voice", [None, "Sulafat"])
+async def test_distinct_default_and_explicit_newspaper_voices_reach_narrator(
+    voice_rig: Rig, tool: str, voice: str | None,
+):
+    rig = voice_rig
+    rig.build(reserved_voice="Charon", default_profile="neutral")
+    args = {"target": latest_trouw(), **({"mode": "play"} if tool == "pl_listen" else {"action": "prepare"})}
+    if voice is not None:
+        args["narration"] = {"kind": "tts", "voice_id": voice}
+    result = await rig.settle(await rig.call(tool, args))
+    assert result["status"] == "ready", result
+    assert rig.narrator.requests
+    assert all(request.voice_id == (voice or "Kore") for request in rig.narrator.requests)
+    assert all(request.profile_id == "neutral" for request in rig.narrator.requests)
+    assert rig.player.playing is (tool == "pl_listen")
+
+
+async def test_reserved_implicit_default_refuses_acquisition_and_synthesis(voice_rig: Rig):
+    rig = voice_rig
+    rig.build(reserved_voice="Charon", default_voice="Charon")
+    rig.source.subscriptions.clear()
+    result = await rig.settle(await rig.call("pl_listen", {
+        "target": latest_trouw(), "mode": "play", "acquire": {"subscribe_if_needed": True},
+    }))
+    assert result["status"] == "unavailable" and result["reason"] == "reserved_assistant_voice", result
+    assert result["effects"] == []
+    assert not any(call.startswith(("access:", "lending:", "text:")) for call in rig.source.calls)
+    assert rig.narrator.requests == [] and rig.player.starts == []
+
+
+@pytest.mark.parametrize("mode", ["play", "append"])
+async def test_restored_reserved_newspaper_current_or_queue_cannot_resume_or_change_history(
+    voice_rig: Rig, mode: str,
+):
+    rig = voice_rig
+    legacy = rig.build(default_voice="Charon")
+    await rig.settle(await rig.call("pl_library", {"action": "prepare", "target": latest_trouw()}))
+    started = await rig.settle(await rig.call("pl_listen", {"mode": mode, "target": latest_trouw()}))
+    assert started["status"] == "ready", started
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    if mode == "play":
+        rig.player.tick(3.0)
+        await rig.call("pl_control", {"command": "pause"})
+    await legacy.close()
+    rig.player = FakePlayer()
+    restored = rig.build(reserved_voice="Charon")
+    history_before = restored.history.records()
+    artifacts_before = restored.artifacts.records()
+    calls_before = list(rig.source.calls)
+    requests_before = list(rig.narrator.requests)
+    result = await rig.call("pl_control", {"command": "resume"})
+    assert result["status"] == "unavailable" and result["reason"] == "reserved_assistant_voice", result
+    assert rig.player.starts == [] and not rig.player.playing
+    assert restored.history.records() == history_before
+    assert restored.artifacts.records() == artifacts_before
+    assert rig.source.calls == calls_before and rig.narrator.requests == requests_before
+
+
+@pytest.mark.parametrize("tool", ["pl_listen", "pl_library"])
+async def test_exact_cached_reserved_newspaper_voice_cannot_override_new_host_default(
+    voice_rig: Rig, tool: str,
+):
+    rig = voice_rig
+    legacy = rig.build(default_voice="Charon")
+    prepared = await rig.settle(await rig.call("pl_library", {
+        "action": "prepare", "target": latest_trouw(),
+    }))
+    artifact_id = prepared["items"][0]["artifact"]["artifact_id"]
+    await legacy.close()
+    provider = rig.build(reserved_voice="Charon")
+    before = list(rig.source.calls)
+    requests = list(rig.narrator.requests)
+    artifacts = provider.artifacts.records()
+    result = await rig.settle(await rig.call(tool, {
+        "target": {"ids": [artifact_id]}, "access": "local_only",
+        **({"mode": "play"} if tool == "pl_listen" else {"action": "prepare"}),
+    }))
+    assert result["status"] == "unavailable" and result["reason"] == "reserved_assistant_voice", result
+    assert provider.artifacts.records() == artifacts
+    assert provider.history.records() == []
+    assert rig.source.calls == before and rig.narrator.requests == requests
+    assert not rig.player.playing
+
+
+async def test_new_default_newspaper_listen_keeps_old_reserved_artifact_and_separates_rendition(voice_rig: Rig):
+    rig = voice_rig
+    provider = rig.build(default_voice="Charon")
+    prepared = await rig.settle(await rig.call("pl_library", {
+        "action": "prepare", "target": latest_trouw(),
+    }))
+    original = prepared["items"][0]["artifact"]["artifact_id"]
+    provider.config = replace(provider.config, default_voice="Kore", reserved_voice="Charon")
+    result = await rig.settle(await rig.call("pl_listen", {
+        "target": latest_trouw(), "mode": "play", "position": {"kind": "start"},
+    }))
+    assert result["status"] == "ready", result
+    current = provider.reader.current
+    assert current is not None and current.artifact_id != original
+    assert rig.player.starts[-1][0] == current.artifact_id
+    assert rig.narrator.requests[-1].voice_id == "Kore"
+    old = provider.artifacts.get(original)
+    new = provider.artifacts.get(current.artifact_id)
+    assert old is not None and "|Charon|" in old.narration
+    assert new is not None and "|Kore|" in new.narration
+
+
+async def test_reserved_synthetic_voice_does_not_restrict_recorded_book_narrators(voice_rig: Rig):
+    rig = voice_rig
+    provider = rig.build(reserved_voice="Charon", default_voice="Charon")
+    rig.source.loans.add(rig.source.books["b3"].key)
+    result = await rig.settle(await rig.call("pl_listen", {
+        "target": book_query("havelaar"), "mode": "play", "narration": {"kind": "recorded"},
+    }))
+    assert result["status"] == "ready", result
+    assert rig.player.playing and rig.narrator.requests == []
+    assert provider.reader.current.narration == {"kind": "recorded"}
+
+
+@pytest.mark.parametrize("tool", ["pl_listen", "pl_library"])
+@pytest.mark.parametrize(("publication", "expected_voice"), [("Trouw", "Kore"), ("NRC", "Sulafat")])
+async def test_canonical_newspaper_publication_selects_its_own_fixed_voice(
+    voice_rig: Rig, tool: str, publication: str, expected_voice: str,
+):
+    rig = voice_rig
+    newspaper(rig.source, "NRC", TODAY, [("n1", "NRC-bericht", "Voorpagina")])
+    rig.source.subscriptions.add(("NRC", "ekt"))
+    rig.build(reserved_voice="Charon", publication_voices={"Trouw": "Kore", "NRC": "Sulafat"})
+    result = await rig.settle(await rig.call(tool, {
+        "target": latest_trouw(publications=[publication]),
+        **({"mode": "play"} if tool == "pl_listen" else {"action": "prepare"}),
+    }))
+    assert result["status"] == "ready", result
+    assert rig.narrator.requests
+    assert all(request.voice_id == expected_voice for request in rig.narrator.requests)
+    assert all(request.article.parts[0] == publication for request in rig.narrator.requests)
+
+
+async def test_mixed_newspaper_selection_narrates_and_plays_each_publication_in_its_own_voice(voice_rig: Rig):
+    rig = voice_rig
+    newspaper(rig.source, "NRC", TODAY, [("n1", "NRC-bericht", "Voorpagina")])
+    rig.source.subscriptions.add(("NRC", "ekt"))
+    provider = rig.build(reserved_voice="Charon", publication_voices={"Trouw": "Kore", "NRC": "Sulafat"})
+    target = latest_trouw(
+        publications=["Trouw", "NRC"], unit="article", match="all",
+        filters={"groups": [{"label": "Voorpagina", "match": "exact"}]},
+    )
+    prepared = await rig.settle(await rig.call("pl_library", {"target": target, "action": "prepare"}))
+    assert prepared["status"] == "ready", prepared
+    assert {(request.article.parts[0], request.voice_id) for request in rig.narrator.requests} == {
+        ("Trouw", "Kore"), ("NRC", "Sulafat"),
+    }
+    result = await rig.settle(await rig.call("pl_listen", {"target": target, "mode": "play"}))
+    assert result["status"] == "ready", result
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    first = provider.reader.current
+    assert first is not None
+    rig.player.finish()
+    second = provider.reader.current
+    assert second is not None and second.identity.publication != first.identity.publication
+    assert rig.player.playing
+    assert "|Kore|" in (first.identity.narration if first.identity.publication == "Trouw" else second.identity.narration)
+    assert "|Sulafat|" in (first.identity.narration if first.identity.publication == "NRC" else second.identity.narration)
+
+
+@pytest.mark.parametrize("tool", ["pl_listen", "pl_library"])
+async def test_one_explicit_voice_cannot_override_a_mixed_newspaper_publication_policy(voice_rig: Rig, tool: str):
+    rig = voice_rig
+    newspaper(rig.source, "NRC", TODAY, [("n1", "NRC-bericht", "Voorpagina")])
+    rig.source.subscriptions.clear()
+    rig.build(reserved_voice="Charon", publication_voices={"Trouw": "Kore", "NRC": "Sulafat"})
+    result = await rig.settle(await rig.call(tool, {
+        "target": latest_trouw(publications=["Trouw", "NRC"], match="all"),
+        "narration": {"kind": "tts", "voice_id": "Kore"},
+        "acquire": {"subscribe_if_needed": True},
+        **({"mode": "play"} if tool == "pl_listen" else {"action": "prepare"}),
+    }))
+    assert result["status"] == "unavailable" and result["reason"] == "publication_voice_mismatch", result
+    assert result["publication"] == "NRC" and result["required_voice_id"] == "Sulafat"
+    assert result["effects"] == []
+    assert not any(call.startswith(("access:", "lending:", "text:")) for call in rig.source.calls)
+    assert rig.narrator.requests == [] and rig.player.starts == []
+
+
+async def test_unmapped_canonical_publication_is_not_silently_narrated_with_default_voice(voice_rig: Rig):
+    rig = voice_rig
+    newspaper(rig.source, "Dagblad", TODAY, [("d1", "Ander bericht", "Voorpagina")])
+    rig.build(reserved_voice="Charon", publication_voices={"Trouw": "Kore", "NRC": "Sulafat"})
+    result = await rig.settle(await rig.call("pl_listen", {
+        "target": latest_trouw(publications=["Dagblad"]), "mode": "play",
+    }))
+    assert result["status"] == "unavailable" and result["reason"] == "publication_voice_required", result
+    assert result["publication"] == "Dagblad"
+    assert result["effects"] == [] and rig.narrator.requests == [] and rig.player.starts == []
+
+
+@pytest.mark.parametrize("mode", ["play", "append"])
+async def test_restored_old_nrc_kore_narration_cannot_resume_or_change_progress(voice_rig: Rig, mode: str):
+    rig = voice_rig
+    newspaper(rig.source, "NRC", TODAY, [("n1", "NRC-bericht", "Voorpagina")])
+    rig.source.subscriptions.add(("NRC", "ekt"))
+    legacy = rig.build()
+    target = latest_trouw(publications=["NRC"])
+    prepared = await rig.settle(await rig.call("pl_library", {"target": target, "action": "prepare"}))
+    artifact_id = prepared["items"][0]["artifact"]["artifact_id"]
+    await rig.settle(await rig.call("pl_listen", {"target": target, "mode": mode}))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    if mode == "play":
+        rig.player.tick(3.0)
+        await rig.call("pl_control", {"command": "pause"})
+    await legacy.close()
+    rig.player = FakePlayer()
+    restored = rig.build(reserved_voice="Charon", publication_voices={"Trouw": "Kore", "NRC": "Sulafat"})
+    history_before = restored.history.records()
+    artifacts_before = restored.artifacts.records()
+    calls_before, requests_before = list(rig.source.calls), list(rig.narrator.requests)
+    result = await rig.call("pl_control", {"command": "resume"})
+    assert result["status"] == "unavailable" and result["reason"] == "publication_voice_mismatch", result
+    pinned = await rig.settle(await rig.call("pl_listen", {
+        "target": {"ids": [artifact_id]}, "mode": "play", "access": "local_only",
+    }))
+    assert pinned["status"] == "unavailable" and pinned["reason"] == "publication_voice_mismatch", pinned
+    assert restored.history.records() == history_before
+    assert restored.artifacts.records() == artifacts_before
+    assert rig.source.calls == calls_before and rig.narrator.requests == requests_before
+    assert rig.player.starts == [] and not rig.player.playing
+    fresh = await rig.settle(await rig.call("pl_listen", {
+        "target": target, "mode": "play", "position": {"kind": "start"},
+    }))
+    assert fresh["status"] == "ready", fresh
+    assert rig.narrator.requests[-1].voice_id == "Sulafat"
+    assert rig.player.starts[-1][0] != artifact_id and restored.artifacts.get(artifact_id) is not None
+
+
+@pytest.mark.parametrize(("publication", "legacy_voice", "reason"), [
+    ("Trouw", "Charon", "reserved_assistant_voice"),
+    ("NRC", "Kore", "publication_voice_mismatch"),
+])
+@pytest.mark.parametrize("mode", ["play", "append"])
+async def test_production_host_refuses_restored_wrong_voice_before_deferral_and_teardown(
+    voice_rig: Rig, publication: str, legacy_voice: str, reason: str, mode: str,
+):
+    rig = voice_rig
+    newspaper(rig.source, "NRC", TODAY, [("n1", "NRC-bericht", "Voorpagina")])
+    rig.source.subscriptions.add(("NRC", "ekt"))
+    legacy = rig.build(default_voice=legacy_voice)
+    target = latest_trouw(publications=[publication])
+    await rig.settle(await rig.call("pl_library", {"target": target, "action": "prepare"}))
+    await rig.settle(await rig.call("pl_listen", {"target": target, "mode": mode}))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    await legacy.close()
+    rig.player = FakePlayer()
+    host = ContentHost()
+    restored = rig.build(
+        reserved_voice="Charon", publication_voices={"Trouw": "Kore", "NRC": "Sulafat"},
+        host=ProviderHostAdapter(host),
+    )
+    for player in restored.content_players(ContentUnavailable):
+        host.register(player)
+    history_before, artifacts_before = restored.history.records(), restored.artifacts.records()
+    calls_before, requests_before = list(rig.source.calls), list(rig.narrator.requests)
+    plan_before = await rig.call("pl_status", {"include": ["playback", "queue"]})
+    activation = host.begin_activation()
+    result = await rig.call("pl_control", {"command": "resume"}, activation=activation)
+    teardown = host.end_activation(activation)
+    assert result["status"] == "unavailable" and result["reason"] == reason, result
+    assert teardown is None and host.activation is None
+    assert rig.player.starts == [] and not rig.player.playing
+    after = await rig.call("pl_status", {"include": ["playback", "queue"]})
+    assert after["queue"] == plan_before["queue"]
+    assert after["playback"] == plan_before["playback"]
+    assert restored.history.records() == history_before and restored.artifacts.records() == artifacts_before
+    assert rig.source.calls == calls_before and rig.narrator.requests == requests_before
+
+
+@pytest.mark.parametrize("change", ["publication_policy", "revocation"])
+async def test_production_host_reports_known_refusal_at_actual_resume_without_escaping_teardown(
+    voice_rig: Rig, change: str,
+):
+    rig = voice_rig
+    legacy = rig.build()
+    await rig.settle(await rig.call("pl_listen", {"target": latest_trouw(), "mode": "play"}))
+    rig.player.tick(3.0)
+    await rig.call("pl_control", {"command": "pause"})
+    await legacy.close()
+    rig.player = FakePlayer()
+    host = ContentHost()
+    restored = rig.build(
+        reserved_voice="Charon", publication_voices={"Trouw": "Kore", "NRC": "Sulafat"},
+        host=ProviderHostAdapter(host),
+    )
+    for player in restored.content_players(ContentUnavailable):
+        host.register(player)
+    activation = host.begin_activation()
+    result = await rig.call("pl_control", {"command": "resume"}, activation=activation)
+    assert result["status"] == "ready" and result["start"] == "deferred", result
+    assert rig.player.starts == [] and not rig.player.playing
+    if change == "publication_policy":
+        restored.config = replace(
+            restored.config, publication_voices={"Trouw": "Sulafat", "NRC": "Sulafat"},
+        )
+    else:
+        revoked = await rig.settle(await rig.call("pl_lending", {
+            "action": "unsubscribe", "target": {"query": {
+                "kind": "newspapers", "collection": "subscriptions", "unit": "publication",
+                "publications": ["Trouw"], "format": "ekt",
+            }},
+        }))
+        assert revoked["status"] == "ready", revoked
+    history_before, artifacts_before = restored.history.records(), restored.artifacts.records()
+    calls_before, requests_before = list(rig.source.calls), list(rig.narrator.requests)
+    assert host.end_activation(activation) is StartOutcome.FAILED
+    assert host.activation is None and host.background()
+    assert rig.player.starts == [] and not rig.player.playing
+    assert restored.history.records() == history_before and restored.artifacts.records() == artifacts_before
+    assert rig.source.calls == calls_before and rig.narrator.requests == requests_before
 
 
 async def test_latest_trouw_plays_only_after_its_first_article_audio_is_complete(rig: Rig):

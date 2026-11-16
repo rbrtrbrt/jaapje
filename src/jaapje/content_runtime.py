@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from google.genai import types
 
 from providers.passend_lezen.module.artifacts import ArtifactStore, require_ssd_root
-from providers.passend_lezen.module.contracts import TOOLS, PLError
+from providers.passend_lezen.module.contracts import TOOLS, PLError, Unavailable
 from providers.passend_lezen.module.local_player import LocalPlayer
 from providers.passend_lezen.module.narration import GeminiNarrator
 from providers.passend_lezen.module.ports import Invocation, SystemClock
@@ -34,7 +34,7 @@ from providers.passend_lezen.module.validation import declarations as pl_declara
 from .audio import AudioHAL
 from .audio_hifi import HiFiOutput
 from .audio_reading import HALReadingOutput
-from .config import ConfigurationError, ContentConfig
+from .config import JAAPJE_VOICE, NRC_VOICE, TROUW_VOICE, ConfigurationError, ContentConfig
 from .content_host import (
     Activation,
     ActivationEvent,
@@ -69,7 +69,15 @@ class _ProviderTicket:
         return self._ticket.valid
 
     def commit(self, start: Callable[[], None]) -> ProviderStartOutcome:
-        outcome = self._ticket.commit(start)
+        def start_content() -> None:
+            try:
+                start()
+            except Unavailable as exc:
+                raise ContentUnavailable(exc.reason) from exc
+            except PLError as exc:
+                raise ContentUnavailable(exc.reason or exc.code) from exc
+
+        outcome = self._ticket.commit(start_content)
         if outcome == StartOutcome.FAILED:
             raise PLError("output_unavailable", "De geluidsuitvoer kon niet starten.")
         return outcome.value
@@ -416,7 +424,11 @@ async def open_content(
             narrator=narrator, player=reading, artifacts=artifacts, history=history,
             host=ProviderHostAdapter(host), clock=clock,
             retention=RetentionConfig(cap_fraction=config.cache_cap_percent / 100),
-            config=ProviderConfig(tts_authorized=config.tts_authorized, offline_authorized=offline_policy),
+            config=ProviderConfig(
+                tts_authorized=config.tts_authorized, offline_authorized=offline_policy,
+                default_profile="neutral", reserved_voice=JAAPJE_VOICE,
+                publication_voices={"Trouw": TROUW_VOICE, "NRC": NRC_VOICE},
+            ),
         )
         owned.append(("provider jobs", provider.close))
         library = MusicLibrary(config.music_root)

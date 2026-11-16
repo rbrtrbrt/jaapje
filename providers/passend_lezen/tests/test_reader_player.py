@@ -237,9 +237,7 @@ def test_cancelled_deferred_replay_cannot_emit_after_conversation(tmp_path: Path
 
 def test_authorization_is_rechecked_at_actual_resume_and_next_start(tmp_path: Path) -> None:
     denied: set[str] = set()
-    checks: list[str] = []
     def authorize(item: PlanItem) -> None:
-        checks.append(item.entity_id)
         if item.entity_id in denied:
             raise Unavailable("access_revoked")
     async def run() -> None:
@@ -249,18 +247,40 @@ def test_authorization_is_rechecked_at_actual_resume_and_next_start(tmp_path: Pa
             rig.begin([first, following])
             await rig.emit_until(lambda: rig.player.position() >= .1)
             rig.reader.interrupt()
+            history_before = rig.history.records()
+            artifacts_before = rig.artifacts.records()
+            position_before = rig.player.position()
+            emitted_before = rig.output.emitted_bytes
+            queued_before = rig.reader.queue_projection()
             denied.add("first")
             with pytest.raises(Unavailable):
                 rig.reader.resume(None, authorized=True)
             assert not rig.player.is_playing()
             assert not rig.output.queue
+            assert rig.player.position() == position_before
+            assert rig.output.emitted_bytes == emitted_before
+            assert rig.history.records() == history_before
+            assert rig.artifacts.records() == artifacts_before
+            assert rig.reader.queue_projection() == queued_before
+            denied.clear()
+            rig.host.defer = True
+            assert rig.reader.resume(None) == "deferred"
+            denied.add("first")
+            with pytest.raises(Unavailable):
+                rig.host.close_conversation()
+            assert not rig.player.is_playing() and not rig.output.queue
+            assert rig.player.position() == position_before
+            assert rig.output.emitted_bytes == emitted_before
+            assert rig.history.records() == history_before
+            assert rig.artifacts.records() == artifacts_before
+            assert rig.reader.queue_projection() == queued_before
+            rig.host.defer = False
             denied.clear()
             denied.add("following")
             rig.reader.resume(None, authorized=True)
             await rig.emit_until(lambda: rig.reader.current is following)
             assert not rig.player.is_playing()
             assert rig.player.starts == [first.artifact_id]
-            assert checks == ["first", "first", "first", "following"]
             assert rig.history.completions == ["first"]
         finally:
             await rig.close()

@@ -20,6 +20,7 @@ from .activation import CommandUnavailableError, Detector, LocalWakeListener, Wa
 from .announcements import AnnouncementKind
 from .audio import AudioHAL, PlaybackSpeechGate, pcm16_rms_dbfs
 from .capture import CaptureBridgeClosed
+from .config import JAAPJE_VOICE
 from .console import ConsoleSink
 from .content_host import Activation, ActivationEvent, ContentHost
 from .gemini_events import (
@@ -507,6 +508,11 @@ class JaapjeAgent:
             response_modalities=[types.Modality.AUDIO],
             tools=[*declarations(), *host_declarations(), *self.extra_declarations],
             system_instruction=types.Content(parts=[types.Part.from_text(text=instruction)]),
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=JAAPJE_VOICE),
+                ),
+            ),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             realtime_input_config=types.RealtimeInputConfig(

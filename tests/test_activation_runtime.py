@@ -42,13 +42,14 @@ class Detector:
     def close(self): pass
 
 
-def test_idle_never_connects_and_one_wake_allows_multiple_turns_then_explicit_end(monkeypatch):
+def test_idle_stays_local_then_one_wake_uses_male_voice_for_multiple_turns_and_explicit_end(monkeypatch):
     async def run():
         hal = HAL()
         host = ContentHost()
         registry = ToolRegistry()
         agent = JaapjeAgent(hal, registry, 'test', detector=Detector(), host=host)
         opened = []
+        configs = []
         uploaded = []
         responses = []
         turns = asyncio.Event()
@@ -71,6 +72,7 @@ def test_idle_never_connects_and_one_wake_allows_multiple_turns_then_explicit_en
             @asynccontextmanager
             async def connect(self, **kwargs):
                 opened.append(host.activation)
+                configs.append(kwargs["config"])
                 yield Session()
                 hal.events.append('sdk_closed')
             async def aclose(self): pass
@@ -92,6 +94,9 @@ def test_idle_never_connects_and_one_wake_allows_multiple_turns_then_explicit_en
             while host.activation is not None:
                 await asyncio.sleep(.001)
             assert len(opened) == 1
+            speech = configs[0].speech_config
+            assert speech is not None
+            assert speech.voice_config.prebuilt_voice_config.voice_name == "Charon"
             assert len(responses) == 1
             assert hal.events.index('closing') < hal.events.index('sdk_closed')
             assert uploaded[:2] == [frame(10, 10000).chunk.data, frame(11, 12000).chunk.data]

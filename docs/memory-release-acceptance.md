@@ -24,7 +24,17 @@ Historical evidence below is retained with its scope. Unfinished integration, mo
 | Actual Live declaration setup | `gemini-3.8-live`, SDK `2.18.0`, all 23 declarations accepted; both client handles closed | Bounded setup only; no microphone/user-content/tool requests, playback or billing measurement |
 | Cached wake harness | All parity/reset/latency/recorded-clip checks passed; 10/10 wake clips, zero false positives over 125 TV frames | Existing recordings, not live recall/soak; median full 387.0 ms, cached 54.7 ms under concurrent check workload |
 | Current selective-context measurement | Synthetic 73-record fixture: 36 people (6 pinned), 24 notes, one canonical book and 12 fixed topics; memory section 12,359 characters | Worker context median 22.900 ms over 20 samples; lookup 2.994 ms over 50; verified pinned inclusion, unpinned omission/on-demand read and provider-current book; not a full-system token count or cost claim |
-| Final non-acoustic repository checks | `task lint`, `task typecheck`, `task test`: all passed; **1,902 pytest cases**, 305.99 s, two dependency/intentional-fixture warnings | Strict pyright: zero errors/warnings; `task test-audio` and the acoustic part of `task check` were intentionally not run while the user was AFK |
+| R1 foundation checks at `45a08c3cb3` | `task lint`, `task typecheck`, `task test`: all passed; **1,902 pytest cases**, 305.99 s, two dependency/intentional-fixture warnings | Before the voice-policy follow-up; strict pyright zero errors/warnings; physical audio checks deliberately not run |
+| Voice-policy follow-up | Actual microphone-free Live setup accepted explicit Charon; all five announcements regenerated once with exact `gemini-3.8-flash-tts`/Charon | Five completed HTTP 200 responses, 97 input tokens and 628 audio output tokens reported; no playback/listening or billed-cost claim |
+| Voice-policy verification | **172 focused tests passed**, focused Ruff clean and strict Pyright zero errors/warnings | Includes the final deferred-resume fix; production factory with synthetic source/narrator ports emitted Trouw/Kore and NRC/Sulafat requests; real startup parsing loaded all three private authorizations; no subscriber-text upload, playback or deployment |
+
+Voice-policy review caught an old-voice deferred-resume exception escaping the
+production host. Reader admission now refuses incompatible voices before committing
+a start or consuming queued content, keeps actual-start authorization, and the host
+adapter translates only known provider failures into a failed start. Actual-host
+regressions cover early refusal and policy/access changes during deferral; unexpected
+internal faults remain visible. The final scoped reviewer found no remaining findings
+and checked that test names match their observable playback/history/queue assertions.
 
 **Test-first process limit:** initial host/catalog workers drafted implementation before tests despite the requested TDD order. Host worker reported six deliberate mutation probes. Neither those probes nor later passing tests establish historical red-before-green. Subsequent changes require a failing behavioral test before the corresponding implementation. Reviews must inspect test assertions as well as production code; names alone are not coverage.
 
@@ -111,22 +121,23 @@ Habit-state repair deliberately floors the whole domain so old evidence cannot r
 
 ### User decisions and explanations
 
-The user reviewed these choices after AFK implementation. Explicit approvals below
-are confirmed; requests for explanation are **not approval**. Delivery is available
-on branch `R1`; no deployment or policy/configuration changes accompany this clarification.
+The user has accepted the conservative recommendations below, requested a male
+Jaapje voice with a different newspaper narrator, and confirmed that all three
+authorization-gate permissions have been obtained. Delivery remains on branch `R1`,
+not installed/promoted. Permission is not evidence of acoustic or semantic qualification.
 
 | Question | Implemented/provisional choice | User response |
 | --- | --- | --- |
 | Keep direct NRC tools out of R1 voice? | Standalone CLI/library remains; no daily-paper fallback | Confirmed: yes |
 | Keep the authorized Chromium reader rather than reverse-engineering EKT decryption? | Use the authorized reader | Confirmed: yes |
-| Keep the bundled announcement wording/voice? | Dutch local WAVs, Sulafat, remembered shared speech level | Inspection and voice explanation requested; approval pending |
-| Honour a pending start after failed/lost activation? | Drop the start; require a fresh explicit request | Explanation requested; choice remains provisional |
+| Keep the bundled announcement wording/voice? | Keep Dutch wording/shared level; Jaapje uses male Charon, Trouw uses Kore, NRC uses Sulafat | Confirmed: assistant male; newspapers distinct from Jaapje and from each other; female newspaper voices permitted |
+| Honour a pending start after failed/lost activation? | Drop the start; require a fresh explicit request | Confirmed: recommendation accepted |
 | Run bounded availability probes during grace as well as suspension? | 5 s exponential interval to 60 s, 15 s timeout; no standing Live session | Confirmed: ok |
-| Repair lost habit state with a domain-wide replay floor? | Do not reconstruct discarded history or recount old evidence | Explanation requested; choice remains provisional |
-| Accept the current wake boundary limit pending physical qualification? | Bounded known-start silence-delimited utterance; uncertain/overflow/cue-overlap capture requests repetition | Explanation requested; acceptance remains open |
-| Enable book-download terms, continuing offline rights and private-text Gemini narration/spending? | All three policy gates remain false | Explanation requested; no authorization granted |
+| Repair lost habit state with a domain-wide replay floor? | Do not reconstruct discarded history or recount old evidence | Confirmed: recommendation accepted |
+| Accept the current wake boundary limit pending physical qualification? | Bounded known-start silence-delimited utterance; uncertain/overflow/cue-overlap capture requests repetition | Confirmed: conservative behavior accepted; physical qualification remains open |
+| Enable book-download terms, continuing offline rights and private-text Gemini narration/spending? | Enable all three gates in private R1 configuration | Confirmed: all permissions obtained; generic code defaults remain fail-closed |
 | Investigate upstream personal-DAISY preparation failures? | Investigate using known account/operation evidence and provider support, without blind quota-consuming retries | Confirmed: yes; no further account operations performed for this clarification |
-| Accept model-governed proposal/prompted-evidence classification for further evaluation? | Best-effort classification, deterministic checks on supplied evidence/flags; real-user-log review remains open | Explanation requested; acceptance remains open |
+| Accept model-governed proposal/prompted-evidence classification for further evaluation? | Best-effort classification, deterministic checks on supplied evidence/flags; real-user-log review remains open | Confirmed: recommendation accepted for further evaluation, not a semantic-quality pass |
 | Install/promote and run physical/tailnet gates now? | Arrange a present-user maintenance/qualification window first | Confirmed: agreed; no deployment now |
 | Persist GPT-only agent routing for future sessions? | Do not save session-local settings | Confirmed: no; no global settings changed |
 
@@ -137,11 +148,15 @@ The exact text is `TEXT` in `src/jaapje/announcements.py`; the recordings are
 Inspect/download them from branch `R1` and audition deliberately on the intended
 device/output; this clarification does not play them.
 
-Sulafat is a Google Gemini prebuilt TTS voice identifier, described by Google as
-“Warm”, not a separate model or Jaapje personality. See the
-[official voice catalogue](https://ai.google.dev/gemini-api/docs/speech-generation#voices).
-These WAVs were generated beforehand and play locally, including without internet.
-The selected announcement voice does not imply the Live conversation voice changed.
+Jaapje's Live conversation and all five prerecorded announcements use **Charon**.
+Trouw TTS uses **Kore**, NRC uses **Sulafat**; the canonical publication fixes the
+narrator, distinct from both Jaapje and the other paper. Conflicting explicit voice
+requests and stale cached/restored newspaper voices are refused rather than played
+or silently substituted. Recorded audiobooks retain their source narrator. Google's
+[voice catalogue](https://docs.cloud.google.com/text-to-speech/docs/gemini-tts#voice_options)
+classifies Charon as male and Kore/Sulafat as female. Sulafat is no longer Jaapje's
+announcement voice; it is NRC's narrator. The WAVs play locally without regeneration
+or internet; acoustic preference/route confirmation remains a present-user task.
 
 #### Deferred starts after failure
 
@@ -185,9 +200,12 @@ by passing recorded-clip tests.
   Gemini narration, including the resulting API spending, subject to verified source rights.
 
 These are conservative implementation gates, **not findings that Passend Lezen forbids
-these uses** or legal verification of its terms. They stay false until the relevant
-facts/permission are established. Permission to use `.env` credentials was not treated
-as blanket permission to spend on subscriber-text TTS or assert those source rights.
+these uses** or independent legal verification of its terms. The user has now explicitly
+confirmed the relevant source rights, text-processing permission and API spending.
+All three are enabled in the private, gitignored `/home/robert/jaapje-r1/.env` (0600),
+without editing the user's original checkout or installing a service. Code and
+`.env.example` retain false defaults for an unapproved/new deployment; the operator's
+approved values must be transferred to the private service environment during promotion.
 Existing bundled announcements are not regenerated when played.
 
 #### Best-effort learning classification

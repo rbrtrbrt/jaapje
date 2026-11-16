@@ -74,6 +74,12 @@ Model playback uses `--playback-prebuffer-ms 800` by default, independently of t
 
 Static XVF3800 preflight validates configuration, not filter convergence. The process monitor counts only emitted model audio across activations; cues, announcements, reading and music never warm it up. See [live AEC convergence](docs/issue-34-runtime-operations.md#issue-37-live-aec-convergence).
 
+Jaapje uses the male **Charon** voice for conversations and all prerecorded system
+announcements. Newspaper narration uses distinct voices: **Kore** for Trouw and
+**Sulafat** for NRC (both female). Publication identity determines the narrator;
+the assistant voice is reserved rather than reused. Audiobooks keep their original
+recorded narrator. Voice/model fallback is not automatic.
+
 A rising two-note cue follows connection readiness and initial-command quiet; a falling cue ends the interaction after allowed model drain. A continuous wake utterance is retained only when its silence-delimited beginning is known, capped at 20 seconds. The classifier has no keyword endpoint: exact post-keyword isolation and speech during cues are **not qualified**. Uncertain overlap or overflow refuses upload and requests repetition locally. Opening cue failure within the two-second bound remains fatal. See [activation/outage lifecycle and limits](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle).
 
 Capture buffers now contain 640 samples at 16 kHz (40 ms), matching the speech gate's calibrated frame duration. The gate retains the unchanged -26 dBFS / 600 ms window / 280 ms active / 800 ms pre-roll defaults. When the gate confirms speech during playback, Jaapje clears its playback queue locally instead of waiting for Gemini's interruption event. Its confirmation log reports captured PCM duration, **not** speech-onset-to-speaker-silence latency. **Known limit:** a short interjection such as “Stop” is too brief for the gate. In the measured trial, Jaapje stopped about 1.3 s after speech began. See [timing correction and trial results](docs/issue-34-runtime-operations.md#issue-36-capturegate-duration-correction) and [issue #36](../../issues/36).
