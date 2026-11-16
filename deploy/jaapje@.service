@@ -1,0 +1,51 @@
+[Unit]
+Description=Jaapje voice assistant (%i)
+Wants=network-online.target tailscaled.service
+After=network-online.target sound.target tailscaled.service
+RequiresMountsFor=/mnt/ssd
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=robert
+Group=robert
+SupplementaryGroups=audio plugdev
+WorkingDirectory=/home/robert/jaapje
+EnvironmentFile=/home/robert/.config/jaapje/common.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PERSONALITY_PATH=/home/robert/jaapje/personality.txt
+Environment=JAAPJE_DATA_DIR=/mnt/ssd/jaapje/%i
+Environment=JAAPJE_PL_DATA_DIR=/mnt/ssd/jaapje/%i/passend-lezen
+Environment=JAAPJE_MUSIC_STATE_DIR=/mnt/ssd/jaapje/%i/music
+Environment=JAAPJE_MUSIC_ROOT=/mnt/ssd/music
+Environment=JAAPJE_STORAGE_MOUNT=/mnt/ssd
+Environment=TMPDIR=/mnt/ssd/jaapje/%i/tmp
+Environment=XDG_CACHE_HOME=/mnt/ssd/jaapje/%i/cache
+Environment=XDG_STATE_HOME=/mnt/ssd/jaapje/%i/state
+UMask=0077
+ExecStartPre=/usr/bin/mountpoint --quiet /mnt/ssd
+ExecStartPre=/usr/bin/test -w /mnt/ssd/jaapje/%i
+ExecStartPre=/usr/bin/test -w /mnt/ssd/jaapje/audio.lock
+ExecStartPre=/usr/bin/test -r /home/robert/.config/jaapje/mission/habit-mission.txt
+ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 73 /mnt/ssd/jaapje/audio.lock /home/robert/jaapje/.venv/bin/python -m jaapje --input-device XVF3800 --output-device XVF3800 --xvf-host-path /home/robert/jaapje/tools/xvf3800/xvf_host --playback-prebuffer-ms 800 --memory-root /mnt/ssd/jaapje/%i/memory --memory-state-dir /mnt/ssd/jaapje/%i/state/memory --habit-mission /home/robert/.config/jaapje/mission/habit-mission.txt --diagnostic-log-dir /mnt/ssd/jaapje/%i/diagnostics --diagnostic-mount /mnt/ssd
+Restart=always
+RestartSec=5s
+RestartPreventExitStatus=73
+TimeoutStopSec=60s
+KillMode=control-group
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/mnt/ssd/jaapje/%i /mnt/ssd/jaapje/audio.lock /home/robert/.config/jaapje/mission
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
