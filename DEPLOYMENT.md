@@ -2,6 +2,8 @@
 
 This runbook targets the **R1 single-process application on a 64-bit Raspberry Pi 4 with the ReSpeaker XVF3800, PCM2704 hi-fi output and SSD**. Read-only hardware preflight and actual-model-emission AEC convergence remain mandatory. An installed service, passing unit tests or historical acoustic evidence does not establish final R1 qualification; use the dated [release ledger](docs/memory-release-acceptance.md).
 
+Before the first user handover, follow the ordered [R1 first-release acceptance plan](docs/r1-first-release-plan.md), including source acquisition, physical audio/wake, real-user learning, tailnet/resource, recovery and cost gates. Installation alone is not release approval.
+
 Testing and Production use **the same checkout, locked Python environment, credentials, hardware, model, audio settings and systemd template**. Only the instance name, private state directory and boot enablement differ. Run one instance at a time. A second checkout/venv is not a production deployment mechanism here.
 
 These commands use operator `robert`, checkout `/home/robert/jaapje` and an ext4 SSD mounted at `/mnt/ssd`. Adapt all three consistently, including the tracked service template, on another installation. SSH and the passwordless admin panel use Tailscale only; do not expose the panel through public Funnel, port forwarding or a web terminal. The implementation worktree `/home/robert/jaapje-r1` is not the deployed checkout.

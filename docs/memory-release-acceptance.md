@@ -2,6 +2,8 @@
 
 This is the integration evidence ledger, not a declaration that R1 is acoustically qualified. Current authority is [#67](https://github.com/rbrtrbrt/jaapje/issues/67) and owner issues #68–#94. Full memory/habits and memory/preferences/mission administration are R1; older “later release” descriptions do not narrow them.
 
+For the ordered operator/user gates before first handover, use the [R1 first-release acceptance plan](r1-first-release-plan.md). It is a draft checklist, not evidence that those tests have run.
+
 ## Working release: 2026-11-16
 
 Implementation is on branch `r1` in `/home/robert/jaapje-r1`, not installed over the user's existing checkout. Hardware: Raspberry Pi 4, arm64 Linux, XVF3800 enumerated, SSD mounted at `/mnt/ssd`; ALSA also reports a USB Composite Device, which is not independently verified here as an audible PCM2704 route. No live microphone recording, speaker playback, reboot, physical USB replug or service installation was authorized/performed by this implementation session.

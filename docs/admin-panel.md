@@ -262,7 +262,7 @@ Service shows startup-captured git version, PID, UTC start time and random proce
 Restart requires a fresh one-time instance-bound form and explicit interruption confirmation,
 same-origin POST and systemd supervision. Duplicate, superseded and stale forms cannot
 request a second restart. `202` is **accepted**, not completed. The injected callback must
-request normal orderly checkpoint/cleanup and exit status 75 (`Restart=on-failure`).
+request normal orderly checkpoint/cleanup and exit status 75; the tracked service uses `Restart=always`.
 Content restores paused and stale tools are not replayed. HTTP loss never proves success:
 the verification link compares the prior instance to the actual responder and displays
 its current version. Same instance/no response remains uncertain. A new instance proves
@@ -286,7 +286,8 @@ stereo, gapless, AEC, microphone or final acoustic qualification.
 Dashboard's explicit repair forms call `HabitAnalysis.repair_state()` or
 `MemoryWorker.repair_habit_state(today)` (Europe/Amsterdam date chosen by the runtime,
 never supplied by the browser). Repair claims no fabricated success. Habit repair keeps
-existing records and durably excludes all evidence through today. Busy/unavailable/uncertain
+existing records and durably excludes evidence before the repair date (Europe/Amsterdam).
+This differs from explicit record/domain reset floors, which include the reset date. Busy/unavailable/uncertain
 results remain visible; after uncertainty wait and reload, do not blindly retry.
 
 Book records and `newspapers.md` are provider-owned projections. Only annotations outside
