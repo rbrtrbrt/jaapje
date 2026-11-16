@@ -12,6 +12,7 @@ dependencies = [
     "curl-cffi>=0.15.0",
     "selectolax>=0.4.10",
     "jsonschema>=4.26,<5",
+    "mutagen>=1.47",
 ]
 
 [project.scripts]
