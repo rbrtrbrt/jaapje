@@ -109,23 +109,97 @@ Use [DEPLOYMENT.md](../DEPLOYMENT.md) for the shared Testing/Production unit, ex
 
 Habit-state repair deliberately floors the whole domain so old evidence cannot resurrect conclusions under a different identity. It does not invent past success or coverage. Lost high-water identity information cannot be reconstructed from deleted files; retain intact operational state/backups. Provider correction operations, remote lending mutations, local artifact deletion and history forgetting remain separate actions.
 
-### Provisional decisions awaiting user review
+### User decisions and explanations
 
-These were selected conservatively while the user was AFK; changes remain reviewable on `r1`, not deployed.
+The user reviewed these choices after AFK implementation. Explicit approvals below
+are confirmed; requests for explanation are **not approval**. Delivery is available
+on branch `R1`; no deployment or policy/configuration changes accompany this clarification.
 
-| Question | Selected recommendation |
-| --- | --- |
-| Keep direct NRC tools out of R1 voice? | Yes; standalone CLI/library remains, with no daily-paper fallback |
-| Keep the authorized Chromium reader rather than reverse-engineering EKT decryption? | Yes |
-| Keep the bundled announcement wording/voice? | Dutch grace/lost/restored/repeat/incomplete messages, Sulafat, at remembered shared speech level |
-| Honour a pending start after failed/lost activation? | No; drop it, require a fresh explicit request |
-| Run bounded availability probes during grace as well as suspension? | Yes; 5 s exponential interval to 60 s, 15 s timeout, no standing Live session |
-| Repair lost habit state with a domain-wide replay floor? | Yes; do not reconstruct discarded history or reuse old evidence |
-| Accept the current wake boundary limit pending physical qualification? | Retain bounded known-start silence-delimited utterances; uncertain/overflow/cue-overlap capture requests repetition, with no post-keyword-only claim |
-| Enable book-download terms, continuing offline rights and private-text Gemini narration/spending? | Leave all three policy gates false until explicitly verified/authorized; credentials alone are insufficient |
-| Investigate upstream personal-DAISY preparation failures? | Use account/provider support and known operation evidence; no blind quota-consuming retries |
-| Accept model-governed proposal/prompted-evidence classification for further evaluation? | Document as best-effort; intact render provenance is necessary, not semantic proof; real-user-log review remains open |
-| Install/promote and run the physical/tailnet gates now? | No; arrange a present-user maintenance/qualification window first |
-| Persist GPT-only agent routing for future sessions? | No automatic save; current session uses GPT, global settings stay unchanged |
+| Question | Implemented/provisional choice | User response |
+| --- | --- | --- |
+| Keep direct NRC tools out of R1 voice? | Standalone CLI/library remains; no daily-paper fallback | Confirmed: yes |
+| Keep the authorized Chromium reader rather than reverse-engineering EKT decryption? | Use the authorized reader | Confirmed: yes |
+| Keep the bundled announcement wording/voice? | Dutch local WAVs, Sulafat, remembered shared speech level | Inspection and voice explanation requested; approval pending |
+| Honour a pending start after failed/lost activation? | Drop the start; require a fresh explicit request | Explanation requested; choice remains provisional |
+| Run bounded availability probes during grace as well as suspension? | 5 s exponential interval to 60 s, 15 s timeout; no standing Live session | Confirmed: ok |
+| Repair lost habit state with a domain-wide replay floor? | Do not reconstruct discarded history or recount old evidence | Explanation requested; choice remains provisional |
+| Accept the current wake boundary limit pending physical qualification? | Bounded known-start silence-delimited utterance; uncertain/overflow/cue-overlap capture requests repetition | Explanation requested; acceptance remains open |
+| Enable book-download terms, continuing offline rights and private-text Gemini narration/spending? | All three policy gates remain false | Explanation requested; no authorization granted |
+| Investigate upstream personal-DAISY preparation failures? | Investigate using known account/operation evidence and provider support, without blind quota-consuming retries | Confirmed: yes; no further account operations performed for this clarification |
+| Accept model-governed proposal/prompted-evidence classification for further evaluation? | Best-effort classification, deterministic checks on supplied evidence/flags; real-user-log review remains open | Explanation requested; acceptance remains open |
+| Install/promote and run physical/tailnet gates now? | Arrange a present-user maintenance/qualification window first | Confirmed: agreed; no deployment now |
+| Persist GPT-only agent routing for future sessions? | Do not save session-local settings | Confirmed: no; no global settings changed |
+
+#### Announcement inspection
+
+The exact text is `TEXT` in `src/jaapje/announcements.py`; the recordings are
+`assets/announcements/{grace,connection_lost,connection_restored,repeat,music_incomplete}.wav`.
+Inspect/download them from branch `R1` and audition deliberately on the intended
+device/output; this clarification does not play them.
+
+Sulafat is a Google Gemini prebuilt TTS voice identifier, described by Google as
+“Warm”, not a separate model or Jaapje personality. See the
+[official voice catalogue](https://ai.google.dev/gemini-api/docs/speech-generation#voices).
+These WAVs were generated beforehand and play locally, including without internet.
+The selected announcement voice does not imply the Live conversation voice changed.
+
+#### Deferred starts after failure
+
+“Read my book” can authorize a start that waits until the function response,
+closing cue and SDK cleanup finish. If that interaction fails instead, its pending
+start is fenced: content must not begin unexpectedly after a disconnected or
+incompletely closed conversation. This trades an extra explicit request for safer
+failure behavior. It is not a rollback of already committed lending/download effects;
+those retain their own history and uncertainty/reconciliation rules.
+
+#### Habit replay floor
+
+Habit operational state records already-counted evidence, identities and reset/deletion
+floors. If it is lost, old logs cannot safely reconstruct what was previously rejected,
+removed or counted. A healthy matching backup is preferable. Explicit repair otherwise
+preserves surviving habit text and establishes a floor for **all habit topics**: when
+repair uses local date D, evidence dated before D cannot count again. New evidence can
+still establish habits. This does not reset people, preferences, notes or playback history.
+The cost is discarding otherwise useful pre-repair observations to prevent resurrection
+or double-counting under a different topic/key.
+
+#### Wake boundary limitation
+
+The cached classifier reports that “Jaapje” was detected, not the exact word endpoint.
+For a continuous “Jaapje, lees mijn boek”, the runtime retains the locally bounded
+utterance including the keyword when its beginning is known; the opening cue waits
+for quiet so it need not erase the already-spoken command. Ambiguous starts, capture
+gaps or overflow refuse the interaction and request repetition. Speech overlapping
+the cue can be confused with speaker echo and also requests repetition. Exact
+post-keyword-only upload and reliable speech-through-cue handling are not established.
+These are product/privacy/usability limitations, not additional acceptance granted
+by passing recorded-clip tests.
+
+#### Three authorization gates
+
+- `JAAPJE_PL_DOWNLOAD_CONDITIONS_ACCEPTED`: an operator assertion that the applicable
+  account download terms were actually accepted; credentials do not establish this.
+- `JAAPJE_PL_OFFLINE_AUTHORIZED`: an operator assertion that the source rights permit
+  the intended retained local/offline use; cached bytes are not proof of continuing access.
+- `JAAPJE_TTS_AUTHORIZED`: permission for subscriber article text to leave the Pi for
+  Gemini narration, including the resulting API spending, subject to verified source rights.
+
+These are conservative implementation gates, **not findings that Passend Lezen forbids
+these uses** or legal verification of its terms. They stay false until the relevant
+facts/permission are established. Permission to use `.env` credentials was not treated
+as blanket permission to spend on subscriber-text TTS or assert those source rights.
+Existing bundled announcements are not regenerated when played.
+
+#### Best-effort learning classification
+
+The extraction model decides whether an observation is sensitive/inferred, whether it
+should be a `???` proposal and whether a “ja/nee” answers Jaapje's own suggestion.
+Code can enforce markers, source/date counts, cited evidence and replay floors, but
+cannot reliably detect a semantic classification the model omitted. Example:
+“Lees je meestal 's ochtends?” followed by “ja” is prompted evidence, not an independent
+unprompted observation. Promotion requires three distinct source dates including
+independent unprompted evidence; missing model flags can still undermine that distinction.
+An intact render record supports timing/provenance, not proof the user heard or understood
+the suggestion. Real-user-log review remains necessary before claiming learning quality.
 
 Admin repair/restart/audio requests require explicit administrator action through the common tailnet/same-origin gate. A restart request is accepted before cleanup; only a verified new process instance proves it returned. A rendered diagnostic signal is runtime evidence, not proof a person heard it or the final acoustic gate passed.
