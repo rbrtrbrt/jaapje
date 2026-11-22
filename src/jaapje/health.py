@@ -66,7 +66,8 @@ class RuntimeHealth:
             self._faults[name] = now
             self._counters["faults"] = self._counters.get("faults", 0) + 1
 
-    def capture(self, captured: CapturedAudio) -> None:
+    def capture(self, captured: CapturedAudio, *, authorized_retention: bool = False) -> None:
+        """Measure all delivery ages; only trusted initial retention permits old input."""
         age_ms = max(0.0, (self._clock_ns() - captured.chunk.captured_at_ns) / 1_000_000)
         with self._lock:
             self._capture_delivery_age_ms = age_ms
@@ -75,7 +76,9 @@ class RuntimeHealth:
             self._counters["capture_delivery_gaps"] = (
                 self._counters.get("capture_delivery_gaps", 0) + captured.chunk.dropped_before
             )
-        if age_ms > MAX_CAPTURE_AGE_MS:
+            if authorized_retention:
+                self._counters["capture_retained"] = self._counters.get("capture_retained", 0) + 1
+        if age_ms > MAX_CAPTURE_AGE_MS and not authorized_retention:
             self.fault("stale_capture")
 
     def aec_convergence(

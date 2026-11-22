@@ -796,15 +796,19 @@ class JaapjeAgent:
                 )
             except (asyncio.CancelledError, CaptureBridgeClosed):
                 return
-            self.health.capture(captured)
+            authorized_retention = (
+                self.listener is not None
+                and captured.chunk.sequence <= self._initial_command_through
+            )
+            if self.listener is not None:
+                self._initial_command = authorized_retention
+            self.health.capture(captured, authorized_retention=authorized_retention)
             if captured.cue_overlap:
                 continue
             threshold = self.gate.threshold_dbfs if self.gate is not None else -40.0
             if not captured.playback_active and pcm16_rms_dbfs(captured.chunk.data) >= threshold:
                 self.last_activity = time.monotonic()
             was_open = self.gate.is_open if self.gate is not None else False
-            if self.listener is not None:
-                self._initial_command = captured.chunk.sequence <= self._initial_command_through
             # Initial authorized retention bypasses the playback gate, which
             # must not erase a command spoken during content/connection setup.
             chunks = (
