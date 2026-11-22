@@ -78,6 +78,52 @@ class TestProbeCaptureHealth:
         assert argv[argv.index("-s") + 1] == "4000"  # 0.25s * 16000Hz
         assert timeout == 2.5
 
+    @pytest.mark.parametrize("capture_stalls", [False, True])
+    def test_probe_requires_running_silent_clock_and_releases_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture_stalls: bool,
+    ) -> None:
+        from jaapje import usb_watchdog
+
+        status = tmp_path / "card1/pcm0p/sub0/status"
+        status.parent.mkdir(parents=True)
+        status.write_text("closed\n")
+        monkeypatch.setattr(usb_watchdog, "_ALSA_ROOT", tmp_path, raising=False)
+        clocks = []
+
+        class Clock:
+            def __init__(self, *_args, **_kwargs):
+                self.running = True
+                self.checks = 0
+                clocks.append(self)
+
+            def poll(self):
+                self.checks += 1
+                if self.checks == 2:
+                    status.write_text("state: RUNNING\n")
+                return None
+
+            def terminate(self):
+                self.running = False
+
+            def kill(self):
+                self.running = False
+
+            def communicate(self, *, timeout):
+                return b"", b""
+
+        def capture(argv, *, timeout, **_kwargs):
+            if not clocks or not clocks[0].running or "RUNNING" not in status.read_text():
+                return subprocess.CompletedProcess(argv, 1, b"", b"Input/output error")
+            if capture_stalls:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        monkeypatch.setattr(subprocess, "Popen", Clock)
+        monkeypatch.setattr(subprocess, "run", capture)
+        result = probe_capture_health("hw:1,0")
+        assert result.healthy is not capture_stalls
+        assert clocks and all(not clock.running for clock in clocks)
+
 
 class TestFindUsbAuthorizedPath:
     def make_device(self, root: Path, name: str, *, vendor: str, product: str) -> Path:

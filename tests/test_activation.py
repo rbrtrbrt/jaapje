@@ -170,6 +170,105 @@ def test_command_overflow_aborts_without_silently_truncating_or_replaying_next_a
     asyncio.run(run())
 
 
+def test_queued_and_late_detector_positives_cannot_reactivate_released_input():
+    import pytest
+
+    from jaapje.activation import CommandUnavailableError
+
+    async def run(*, ambiguous):
+        incoming = asyncio.Queue()
+        delivered = asyncio.Queue()
+        processed = asyncio.Queue()
+        blocked = threading.Event()
+        finish_inference = threading.Event()
+        loop = asyncio.get_running_loop()
+        sequence = 0
+
+        async def receive():
+            captured = await incoming.get()
+            delivered.put_nowait(captured.chunk.sequence)
+            return captured
+
+        class Detector:
+            def process(self, pcm):
+                value = struct.unpack_from('<h', pcm)[0]
+                if value == 12000:
+                    blocked.set()
+                    if not finish_inference.wait(2):
+                        raise TimeoutError("test did not release inference")
+                loop.call_soon_threadsafe(processed.put_nowait, value)
+                return 0 if value else -1
+
+            def reset(self): pass
+            def close(self): pass
+
+        async def deliver(value=0):
+            nonlocal sequence
+            current = sequence
+            sequence += 1
+            incoming.put_nowait(frame(current, value))
+            assert await asyncio.wait_for(delivered.get(), 1) == current
+            return current
+
+        async def infer(value=0):
+            current = await deliver(value)
+            assert await asyncio.wait_for(processed.get(), 1) == value
+            return current
+
+        listener = LocalWakeListener(receive, Detector(), threshold_dbfs=-26)
+        listener.start()
+        pending = None
+        try:
+            if not ambiguous:
+                for _ in range(10):
+                    await infer()
+            await infer(10000)
+            wake = await asyncio.wait_for(listener.wait_wake(), 1)
+
+            # This second completion can refill the wake queue after its first
+            # item was consumed but before activation acquires ownership.
+            await infer(11000)
+            await infer()  # Worker-to-loop barrier for the preceding positive.
+
+            await deliver(12000)
+            assert await asyncio.to_thread(blocked.wait, 1)
+            await deliver(13000)  # Already queued under the old generation.
+            if ambiguous:
+                with pytest.raises(CommandUnavailableError, match="boundary"):
+                    listener.activate(wake)
+            else:
+                listener.activate(wake)
+            listener.release()
+
+            pending = asyncio.create_task(listener.wait_wake())
+            finish_inference.set()
+            await deliver()
+            for value in (12000, 13000, 0):
+                assert await asyncio.wait_for(processed.get(), 1) == value
+            assert not pending.done()
+            assert listener.recording_preroll() == ()
+
+            # A genuinely fresh, quiet-delimited wake must still be accepted.
+            for _ in range(9):
+                await infer()
+            fresh_sequence = await infer(14000)
+            fresh = await asyncio.wait_for(pending, 1)
+            assert (fresh.start, fresh.detected) == (fresh_sequence, fresh_sequence)
+            listener.activate(fresh)
+            assert [item.chunk.sequence for item in listener.recording_preroll()] == [
+                fresh_sequence,
+            ]
+        finally:
+            finish_inference.set()
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            await listener.close()
+
+    asyncio.run(run(ambiguous=False))
+    asyncio.run(run(ambiguous=True))
+
+
 def test_cached_detector_refuses_unknown_frontend_before_any_model_session(tmp_path):
     import pytest
 

@@ -86,6 +86,30 @@ def test_capture_tracks_delivery_age_and_gaps_without_exposing_audio():
     assert "data" not in json.dumps(snapshot)
 
 
+def test_authorized_retention_keeps_raw_measurements_without_stale_fault():
+    health = RuntimeHealth(clock_ns=lambda: 200_000_000)
+    health.capture(captured(dropped=2), authorized_retention=True)
+    snapshot = health.snapshot()
+    assert snapshot["state"] == "healthy"
+    assert snapshot["faults"] == []
+    assert snapshot["capture_delivery_age_ms"] == 200.0
+    assert snapshot["capture_max_age_ms"] == 200.0
+    assert snapshot["counters"] == {
+        "capture_delivered": 1,
+        "capture_delivery_gaps": 2,
+        "capture_retained": 1,
+    }
+
+    # The same age is still a fault for ordinary input, even after retention.
+    health.capture(captured())
+    snapshot = health.snapshot()
+    assert snapshot["state"] == "degraded"
+    assert snapshot["faults"] == ["stale_capture"]
+    assert snapshot["counters"]["capture_retained"] == 1
+    assert snapshot["counters"]["capture_delivered"] == 2
+    assert snapshot["counters"]["faults"] == 1
+
+
 def test_fresh_capture_and_future_clock_do_not_create_faults():
     health = RuntimeHealth(clock_ns=lambda: 10)
     health.capture(captured(at_ns=20))

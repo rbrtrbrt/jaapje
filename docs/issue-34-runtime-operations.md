@@ -507,6 +507,12 @@ Snapshots include:
   inactive/stalled stream state. Drops are counted at publication even if no later
   chunk is delivered. Stale delivery means over 120 ms; capture stall means over
   one second without capture, or an unexpectedly inactive stream.
+  The sender separately identifies authorized initial-utterance retention:
+  `counters.capture_retained` counts those delivered frames. Their deliberate wait
+  for connection/readiness still contributes to raw `capture_delivery_age_ms` and
+  `capture_max_age_ms`, but does not create an age-only `stale_capture` fault.
+  Ordinary live input keeps the 120-ms fault threshold; capture gaps, overflow and
+  invalid retention are not excused by this distinction.
 - Playback queue duration, overflow bytes/incidents, confirmed mid-turn starvation,
   native callback status flags, and stream ownership/activity.
 - Transcript queue/write/rejection/flush status and console loss/failure status.

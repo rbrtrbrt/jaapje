@@ -117,6 +117,13 @@ aplay -l
 
 Stop here if preflight fails. Follow its named remediation and the [hardware notes](docs/xvf3800-notes.md); do not weaken the pinned hash/firmware/settings checks. The configured firmware/settings must survive power cycling. Runtime convergence is checked separately once actual model audio plays.
 
+Runtime startup also checks actual capture with a bounded independent `arecord`
+probe. It holds the XVF3800 playback endpoint open with silent stereo samples,
+because capture-only operation can report an I/O error on otherwise healthy
+hardware. This changes no DSP settings and never resets USB automatically.
+The standalone watchdog uses the same probe: stop all voice/audio owners before
+running it, and never schedule it alongside the voice service.
+
 ### 4. Create private state and shared configuration
 
 Stop both instances before changing state. Verify the real SSD mount before creating directories; otherwise an ordinary `/mnt/ssd` directory could silently put private content on the SD card.
@@ -254,6 +261,13 @@ The tailnet interface is checked at panel startup. Missing/busy binding degrades
 ### 1. Reserve the device and run release checks
 
 Schedule a maintenance/test window with the device's user. These commands stop the assistant and the check records three seconds of microphone audio in memory and plays a tone.
+
+The smoke test selects the named XVF3800 for both input and output and uses the
+application's full-duplex capture and callback-driven local playback, not ALSA's
+default mono streams. After a five-second preparation window, say “Dit is een korte
+microfoontest” once; three seconds of audio stay in memory, followed by two short
+tones. No cloud connection or saved microphone recording is involved. Confirm that
+the tones came from the intended speaker; callback completion alone is not hearing.
 
 ```bash
 sudo systemctl stop jaapje@production.service jaapje@testing.service

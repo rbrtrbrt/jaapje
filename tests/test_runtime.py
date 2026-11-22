@@ -14,7 +14,11 @@ from test_agent import SimulatedPortAudio, make_agent, render_cues, trigger_wake
 
 from jaapje import __main__ as entry
 from jaapje import agent as agent_module
+from jaapje.audio import PlaybackSpeechGate
+from jaapje.capture import CapturedAudio
 from jaapje.console import ConsoleSink
+from jaapje.domain import AudioChunk, PCMFormat
+from jaapje.health import RuntimeHealth
 from jaapje.lifecycle import Cleanup, blocking, bounded
 from jaapje.transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
 
@@ -275,3 +279,64 @@ def test_full_blocked_transcripts_do_not_stall_voice_or_core_shutdown(monkeypatc
     asyncio.run(run())
     assert received == [b"\x34\x12" * 4]
     assert writer.snapshot()["queue_full"] == 1
+
+
+@pytest.mark.parametrize("authorized_listener", [True, False])
+def test_sender_only_exempts_authorized_initial_retention(monkeypatch, authorized_listener):
+    agent = make_agent(monkeypatch, SimulatedPortAudio())
+    agent.health = RuntimeHealth(clock_ns=lambda: 200_000_000)
+    agent.gate = PlaybackSpeechGate()
+    agent._initial_command_through = 10
+    # A listener must classify before accounting, not reuse the previous flag.
+    # Conversely, the legacy initial-command flag alone is not authorization.
+    agent._initial_command = not authorized_listener
+    sent = []
+    snapshots = []
+    pcm = b"\x34\x12" * 640
+
+    async def run():
+        incoming = asyncio.Queue()
+        for sequence in (9, 10, 11):
+            incoming.put_nowait(
+                CapturedAudio(
+                    AudioChunk(
+                        data=pcm,
+                        format=PCMFormat(sample_rate=16000, channels=1, sample_width=2),
+                        captured_at_ns=0,
+                        sequence=sequence,
+                    ),
+                    playback_active=True,
+                )
+            )
+        if authorized_listener:
+            monkeypatch.setattr(agent, "listener", SimpleNamespace(receive=incoming.get))
+        else:
+            monkeypatch.setattr(agent.hal, "receive_capture", incoming.get)
+
+        async def send_realtime_input(*, audio):
+            sent.append((audio.data, audio.mime_type))
+            snapshots.append(agent.health.snapshot())
+            if len(sent) == 3:
+                agent.request_shutdown()
+
+        await asyncio.wait_for(
+            agent._audio_sender(SimpleNamespace(send_realtime_input=send_realtime_input)), 1
+        )
+
+    asyncio.run(run())
+    assert [snapshot["capture_delivery_age_ms"] for snapshot in snapshots] == [200.0] * 3
+    assert [snapshot["capture_max_age_ms"] for snapshot in snapshots] == [200.0] * 3
+    assert snapshots[-1]["counters"]["capture_delivered"] == 3
+    assert snapshots[-1]["counters"]["capture_delivery_gaps"] == 0
+    if authorized_listener:
+        assert [snapshot["faults"] for snapshot in snapshots] == [[], [], ["stale_capture"]]
+        assert snapshots[-1]["counters"]["capture_retained"] == 2
+        assert snapshots[-1]["counters"]["faults"] == 1
+        assert [data for data, _mime in sent] == [pcm, pcm, bytes(len(pcm))]
+        assert agent._initial_command is False
+    else:
+        assert all(snapshot["faults"] == ["stale_capture"] for snapshot in snapshots)
+        assert "capture_retained" not in snapshots[-1]["counters"]
+        assert snapshots[-1]["counters"]["faults"] == 3
+        assert [data for data, _mime in sent] == [pcm] * 3
+    assert [mime for _data, mime in sent] == ["audio/pcm;rate=16000"] * 3
