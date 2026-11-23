@@ -14,8 +14,9 @@ doesn't instead rely on jaapje's own live PyAudio stream.
 Three modes:
 
 ``--check`` (default)
-    Read-only. Probe capture health, print the verdict, exit 0/1. Safe to
-    run as any user, on any schedule.
+    Probe capture health with a silent playback clock, print the verdict, exit
+    0/1. Run only with Jaapje and all other audio owners stopped; no DSP settings
+    are changed. This is not safe to schedule alongside the voice runtime.
 
 ``--reset``
     If the probe fails, additionally attempt recovery: toggle the

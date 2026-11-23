@@ -1,17 +1,24 @@
 import asyncio
+import json
 import struct
+import threading
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from google.genai import errors
+from google.genai import types
 
 from jaapje import agent as agent_module
 from jaapje import audio as audio_module
 from jaapje.agent import JaapjeAgent
 from jaapje.audio import AudioConfig, AudioHAL
-from jaapje.tools import create_registry
+from jaapje.provenance import CallContext
+from jaapje.tools import ToolRegistry
+from jaapje.transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
 
 
 async def async_noop() -> None:
@@ -39,7 +46,7 @@ class SimulatedStream:
 
     def render(self) -> None:
         if self.active and not self.closed:
-            pcm, _ = self.callback(None, self.frames, {}, 0)
+            pcm, _ = self.callback(bytes(self.frames * 4), self.frames, {}, 0)
             self.rendered.extend(pcm)
 
     def stop_stream(self) -> None:
@@ -80,6 +87,49 @@ class SimulatedPortAudio:
         for stream in self.streams:
             stream.render()
 
+class TriggerDetector:
+    def __init__(self) -> None:
+        self.on_processed: Callable[[], None] | None = None
+
+    def process(self, pcm: bytes) -> int:
+        if self.on_processed is not None:
+            self.on_processed()
+        return 0 if pcm == b"\x10\x27" * 640 else -1
+
+    def reset(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+async def trigger_wake(agent: JaapjeAgent, pa: SimulatedPortAudio) -> None:
+    """Authorize the real local runtime without a physical microphone."""
+    async with asyncio.timeout(2):
+        while not pa.streams:
+            await asyncio.sleep(.001)
+    while agent.hal._cues.tail_active():
+        await asyncio.sleep(.001)
+    stream = pa.streams[-1]
+    detector = agent.detector
+    assert isinstance(detector, TriggerDetector)
+    processed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    detector.on_processed = lambda: loop.call_soon_threadsafe(processed.set)
+    try:
+        for pcm in [bytes(1280)] * 10 + [b"\x10\x27" * 640]:
+            processed.clear()
+            hardware = b"".join(b"\x00\x00" + pcm[n:n+2] for n in range(0, len(pcm), 2))
+            stream.callback(hardware, 640, {}, 0)
+            await asyncio.wait_for(processed.wait(), 1)
+        detector.on_processed = None
+        for _ in range(10):
+            stream.callback(bytes(2560), 640, {}, 0)
+            await asyncio.sleep(.002)
+    finally:
+        detector.on_processed = None
+
+
 
 def make_agent(monkeypatch: pytest.MonkeyPatch, pa: SimulatedPortAudio) -> JaapjeAgent:
     monkeypatch.setattr(audio_module.pyaudio, "PyAudio", lambda: pa)
@@ -91,7 +141,7 @@ def make_agent(monkeypatch: pytest.MonkeyPatch, pa: SimulatedPortAudio) -> Jaapj
     hal = AudioHAL(AudioConfig(frames_per_buffer=4))
     hal.set_input_device(1)
     hal.set_output_device(1)
-    return JaapjeAgent(hal=hal, registry=create_registry(), api_key="test")
+    return JaapjeAgent(hal=hal, registry=ToolRegistry(), api_key="test", detector=TriggerDetector())
 
 
 async def render_cues(pa: SimulatedPortAudio, hal: AudioHAL) -> None:
@@ -105,6 +155,7 @@ async def render_cues(pa: SimulatedPortAudio, hal: AudioHAL) -> None:
             if not hal._cues.pending:
                 break
             pa.streams[-1].render()
+            await asyncio.sleep(0)
         await asyncio.sleep(0.001)
 
 
@@ -132,8 +183,10 @@ class TestAgentShutdown:
             await agent.shutdown()
 
             expected = struct.pack("<16h", *(sample for s in samples[:-1] for sample in (s, s)))
-            assert stream.rendered_at_close == expected
-            assert bytes(stream.rendered) == expected
+            assert stream.rendered_at_close is not None
+            assert stream.rendered_at_close[:len(expected)] == expected
+            assert bytes(stream.rendered[:len(expected)]) == expected
+            assert not any(stream.rendered[len(expected):])  # allowed physical-drain padding
             assert not agent.hal.is_playing()
             assert agent.is_shutdown
             assert stream.closed
@@ -176,115 +229,99 @@ class TestAgentShutdown:
         asyncio.run(run())
 
 
-class TestSessionTeardown:
-    def test_session_context_exits_when_capture_stop_raises(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        pa = SimulatedPortAudio(fail_on="stop")
-        agent = make_agent(monkeypatch, pa)
-        exited = False
 
-        class SessionContext:
-            async def __aenter__(self) -> object:
-                return object()
-
-            async def __aexit__(self, *_args: object) -> None:
-                nonlocal exited
-                exited = True
-
-        client = SimpleNamespace(
-            aio=SimpleNamespace(
-                live=SimpleNamespace(connect=lambda **_kwargs: SessionContext()),
-                aclose=async_noop,
-            ),
-            close=lambda: None,
-        )
-        monkeypatch.setattr(agent_module.genai, "Client", lambda **_kwargs: client)
-
-        async def receive(_session: object, current: JaapjeAgent) -> None:
-            # End this test's session without changing production retry policy.
-            current._shutdown = True
-
-        monkeypatch.setattr(agent_module, "_receive_messages", receive)
-
-        async def run() -> None:
-            clock = asyncio.create_task(render_cues(pa, agent.hal))
-            try:
-                await agent.run_session()
-            finally:
-                clock.cancel()
-
-        with pytest.raises(ExceptionGroup):
-            asyncio.run(run())
-
-        assert exited
-        assert pa.streams[0].stop_calls == 1
-        assert pa.streams[0].closed
-        assert agent.hal._capture_bridge is not None
-
-
-@pytest.mark.parametrize("code", [400, 401, 403, 404, 1007, 1008, 429, 1006, 1011])
-def test_rejected_setup_stops_only_for_permanent_errors_and_releases_clients(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, code: int
+def test_tool_handlers_receive_trusted_context_that_model_args_cannot_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     pa = SimulatedPortAudio()
     agent = make_agent(monkeypatch, pa)
-    agent.api_key = "private-api-key"
-    agent.model = "operator-selected-model"
-    rejection = errors.APIError(code, {"message": "model/config rejected private-api-key"})
-    permanent = code in {400, 401, 403, 404, 1007, 1008}
-    clients = []
+    spoken_at = datetime(2026, 10, 19, 21, 59, 58, tzinfo=UTC)
+    dispatched_at = datetime(2026, 10, 19, 22, 0, 3, tzinfo=UTC)
+    now = [spoken_at]
+    writer = TranscriptWriter(TranscriptConfig(tmp_path))
+    agent.transcript = ConversationTranscript(writer, clock=lambda: now[0])
+    forged = {
+        "input_at": "2000-01-01T00:00:00+00:00",
+        "run_id": "forged",
+        "session_id": "forged",
+        "turn_id": "forged",
+        "call_id": "forged",
+        "actor": "user",
+    }
+    seen: list[tuple[dict[str, Any], CallContext, bool]] = []
+    loop_thread = threading.get_ident()
 
-    class Client:
-        def __init__(self, **_kwargs: Any) -> None:
-            self.closed = False
-            self.async_closed = False
-            self.aio = SimpleNamespace(
-                live=SimpleNamespace(connect=lambda **_kwargs: self),
-                aclose=self.aclose,
+    def sync_handler(args: dict[str, Any], context: CallContext) -> str:
+        seen.append((args, context, threading.get_ident() != loop_thread))
+        return "sync ok"
+
+    async def async_handler(args: dict[str, Any], context: CallContext) -> str:
+        seen.append((args, context, threading.get_ident() != loop_thread))
+        return "async ok"
+
+    agent.registry = ToolRegistry()
+    agent.registry.register("sync_tool", sync_handler)
+    agent.registry.register("async_tool", async_handler)
+    responses: list[types.FunctionResponse] = []
+
+    class Session:
+        async def send_tool_response(self, *, function_responses: list[Any]) -> None:
+            responses.extend(function_responses)
+
+        async def receive(self) -> Any:
+            yield types.LiveServerMessage(
+                server_content=types.LiveServerContent(
+                    input_transcription=types.Transcription(text="Notitie voor morgen")
+                )
             )
-            clients.append(self)
-
-        async def __aenter__(self) -> object:
-            if len(clients) == 1:
-                raise rejection
-            return object()
-
-        async def __aexit__(self, *_args: object) -> None:
-            pass
-
-        async def aclose(self) -> None:
-            self.async_closed = True
-
-        def close(self) -> None:
-            self.closed = True
-
-    async def receive(_session: object, current: JaapjeAgent) -> None:
-        current.request_shutdown()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(agent_module.genai, "Client", Client)
-    monkeypatch.setattr(agent_module, "_receive_messages", receive)
+            now[0] = dispatched_at
+            yield types.LiveServerMessage(
+                tool_call=types.LiveServerToolCall(
+                    function_calls=[
+                        types.FunctionCall(name="sync_tool", id="call-1", args=forged),
+                        types.FunctionCall(name="async_tool", id="call-2", args=forged),
+                    ]
+                )
+            )
+            yield types.LiveServerMessage(
+                server_content=types.LiveServerContent(
+                    output_transcription=types.Transcription(text="Genoteerd"),
+                    turn_complete=True,
+                )
+            )
+            agent.request_shutdown()
+            yield types.LiveServerMessage(server_content=types.LiveServerContent())
 
     async def run() -> None:
-        clock = asyncio.create_task(render_cues(pa, agent.hal))
-        try:
-            if permanent:
-                with pytest.raises(errors.APIError) as caught:
-                    await asyncio.wait_for(agent.run_session(), timeout=5)
-                assert caught.value is rejection
-            else:
-                await asyncio.wait_for(agent.run_session(), timeout=5)
-        finally:
-            clock.cancel()
-            await agent.shutdown()
+        agent.transcript.start_session()
+        await asyncio.wait_for(agent_module._receive_loop(Session(), agent), timeout=5)
+        agent.transcript.end_session()
+        assert await writer.close()
 
     asyncio.run(run())
-    assert len(clients) == (1 if permanent else 2)
-    assert all(client.closed and client.async_closed for client in clients)
-    assert len(pa.streams) == (0 if permanent else 1)
-    assert all(stream.closed for stream in pa.streams)
-    assert agent.model == "operator-selected-model"
-    assert "operator-selected-model" in caplog.text
-    assert "model/config rejected" in caplog.text
-    assert "private-api-key" not in caplog.text
+    records = [
+        json.loads(line)
+        for path in tmp_path.glob("*.jsonl")
+        for line in path.read_text().splitlines()
+    ]
+    spoken = next(r for r in records if r["actor"] == "user")
+    assert [(args, off_loop) for args, _, off_loop in seen] == [(forged, True), (forged, False)]
+    assert [context for _, context, _ in seen] == [
+        CallContext(
+            input_at=spoken_at,
+            run_id=spoken["run_id"],
+            session_id=spoken["session_id"],
+            turn_id=spoken["turn_id"],
+            call_id=call_id,
+            actor="agent",
+        )
+        for call_id in ("call-1", "call-2")
+    ]
+    assert spoken["timestamp_utc"] == spoken_at.isoformat(timespec="milliseconds")
+    assert [(r.id, r.response) for r in responses] == [
+        ("call-1", {"result": "sync ok"}),
+        ("call-2", {"result": "async ok"}),
+    ]
+    turn_records = [r for r in records if r["event"] in {"text_delta", "turn_end"}]
+    assert {r["turn_id"] for r in turn_records} == {spoken["turn_id"]}
+    assert turn_records[-1]["status"] == "completed"

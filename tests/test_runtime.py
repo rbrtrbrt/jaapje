@@ -10,150 +10,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from google.genai import types
-from test_agent import SimulatedPortAudio, make_agent, render_cues
+from test_agent import SimulatedPortAudio, make_agent, render_cues, trigger_wake
 
 from jaapje import __main__ as entry
 from jaapje import agent as agent_module
+from jaapje.audio import PlaybackSpeechGate
+from jaapje.capture import CapturedAudio
 from jaapje.console import ConsoleSink
+from jaapje.domain import AudioChunk, PCMFormat
+from jaapje.health import RuntimeHealth
 from jaapje.lifecycle import Cleanup, blocking, bounded
-from jaapje.tools import ToolRegistry
 from jaapje.transcript import ConversationTranscript, TranscriptConfig, TranscriptWriter
-
-
-def test_reconnect_preserves_capture_transcripts_tools_and_releases_clients(monkeypatch, tmp_path):
-    pa = SimulatedPortAudio()
-    agent = make_agent(monkeypatch, pa)
-    writer = TranscriptWriter(TranscriptConfig(tmp_path / "transcripts"))
-    agent.transcript = ConversationTranscript(writer)
-    registry = ToolRegistry()
-    registry.register("get_time", lambda _args: "Het is twaalf uur.")
-    agent.registry = registry
-    clients = []
-    sessions = []
-
-    class Session:
-        def __init__(self, number):
-            self.number = number
-            self.sent = asyncio.Event()
-            self.capture = []
-            self.responses = []
-            self.tool_done = asyncio.Event()
-
-        async def send_realtime_input(self, *, audio):
-            self.capture.append(audio.data)
-            self.sent.set()
-
-        async def send_tool_response(self, *, function_responses):
-            self.responses.extend(function_responses)
-            self.tool_done.set()
-
-        async def receive(self):
-            # Drive the real full-duplex callback and sender on every new session.
-            pa.streams[-1].callback(b"\x00\x00\x34\x12" * 4, 4, {}, 0)
-            await self.sent.wait()
-            yield types.LiveServerMessage(
-                server_content=types.LiveServerContent(
-                    input_transcription=types.Transcription(text=f"Vraag {self.number}"),
-                    output_transcription=types.Transcription(text="Eerste antwoord"),
-                )
-            )
-            yield types.LiveServerMessage(
-                server_content=types.LiveServerContent(turn_complete=True)
-            )
-            if self.number == 1:
-                yield types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="0s"))
-            else:
-                yield types.LiveServerMessage(
-                    tool_call=types.LiveServerToolCall(
-                        function_calls=[types.FunctionCall(name="get_time", id="clock", args={})]
-                    )
-                )
-                # BLOCKING Live tools resume model output after the response.
-                await self.tool_done.wait()
-                yield types.LiveServerMessage(
-                    server_content=types.LiveServerContent(
-                        input_transcription=types.Transcription(text="Nog een vraag"),
-                        output_transcription=types.Transcription(text="Afgebroken antwoord"),
-                    )
-                )
-                # New input in the interruption batch belongs to the next turn.
-                yield types.LiveServerMessage(
-                    server_content=types.LiveServerContent(
-                        interrupted=True,
-                        turn_complete=True,
-                        input_transcription=types.Transcription(text="Stop, nieuwe vraag"),
-                    )
-                )
-                yield types.LiveServerMessage(
-                    server_content=types.LiveServerContent(
-                        output_transcription=types.Transcription(text="Onvoltooid antwoord"),
-                    )
-                )
-                agent.request_shutdown()
-                await asyncio.Event().wait()
-
-    class Client:
-        def __init__(self, **_kwargs):
-            self.number = len(clients) + 1
-            self.closed = False
-            self.async_closed = False
-            self.session_closed = False
-            self.aio = SimpleNamespace(
-                live=SimpleNamespace(connect=self.connect), aclose=self.aclose
-            )
-            clients.append(self)
-
-        def connect(self, **_kwargs):
-            return self
-
-        async def __aenter__(self):
-            session = Session(self.number)
-            sessions.append(session)
-            return session
-
-        async def __aexit__(self, *_args):
-            self.session_closed = True
-
-        async def aclose(self):
-            self.async_closed = True
-
-        def close(self):
-            self.closed = True
-
-    monkeypatch.setattr(agent_module.genai, "Client", Client)
-
-    async def run():
-        clock = asyncio.create_task(render_cues(pa, agent.hal))
-        try:
-            await asyncio.wait_for(agent.run_session(), 8)
-        finally:
-            clock.cancel()
-        await agent.shutdown()
-        assert await writer.close()
-
-    asyncio.run(run())
-    assert len(clients) == 2
-    assert all(c.closed and c.async_closed and c.session_closed for c in clients)
-    assert all(s.capture == [b"\x34\x12" * 4] for s in sessions)
-    assert sessions[1].responses[0].response == {"result": "Het is twaalf uur."}
-    assert all(s.closed and s.close_calls == 1 for s in pa.streams)
-    assert pa.terminate_calls == 1
-    records = [
-        json.loads(line)
-        for path in (tmp_path / "transcripts").glob("*.jsonl")
-        for line in path.read_text().splitlines()
-    ]
-    assert [r["status"] for r in records if r["event"] == "turn_end"] == [
-        "completed",
-        "completed",
-        "interrupted",
-        "unfinished",
-    ]
-    assert len({r["session_id"] for r in records}) == 2
-    assert [r["sequence"] for r in records] == list(range(1, len(records) + 1))
-    assert {p.suffix for p in (tmp_path / "transcripts").iterdir()} == {".jsonl"}
-    assert agent.health_snapshot(final=True)["connection"] == "stopped"
 
 
 def test_cleanup_preserves_primary_and_attempts_remaining_stages():
@@ -322,10 +189,13 @@ def test_operator_shutdown_does_not_hide_session_cleanup_failure(monkeypatch):
     pa = SimulatedPortAudio()
     agent = make_agent(monkeypatch, pa)
     closed = []
+    async def send_realtime_input(**kwargs):
+        pass
+
 
     class Context:
         async def __aenter__(self):
-            return object()
+            return SimpleNamespace(send_realtime_input=send_realtime_input)
 
         async def __aexit__(self, *_args):
             closed.append("session")
@@ -350,11 +220,13 @@ def test_operator_shutdown_does_not_hide_session_cleanup_failure(monkeypatch):
 
     async def run():
         clock = asyncio.create_task(render_cues(pa, agent.hal))
+        wake = asyncio.create_task(trigger_wake(agent, pa))
         try:
             with pytest.raises(ExceptionGroup):
                 await agent.run_session()
         finally:
             clock.cancel()
+            await wake
         await agent.shutdown()
 
     asyncio.run(run())
@@ -407,3 +279,64 @@ def test_full_blocked_transcripts_do_not_stall_voice_or_core_shutdown(monkeypatc
     asyncio.run(run())
     assert received == [b"\x34\x12" * 4]
     assert writer.snapshot()["queue_full"] == 1
+
+
+@pytest.mark.parametrize("authorized_listener", [True, False])
+def test_sender_only_exempts_authorized_initial_retention(monkeypatch, authorized_listener):
+    agent = make_agent(monkeypatch, SimulatedPortAudio())
+    agent.health = RuntimeHealth(clock_ns=lambda: 200_000_000)
+    agent.gate = PlaybackSpeechGate()
+    agent._initial_command_through = 10
+    # A listener must classify before accounting, not reuse the previous flag.
+    # Conversely, the legacy initial-command flag alone is not authorization.
+    agent._initial_command = not authorized_listener
+    sent = []
+    snapshots = []
+    pcm = b"\x34\x12" * 640
+
+    async def run():
+        incoming = asyncio.Queue()
+        for sequence in (9, 10, 11):
+            incoming.put_nowait(
+                CapturedAudio(
+                    AudioChunk(
+                        data=pcm,
+                        format=PCMFormat(sample_rate=16000, channels=1, sample_width=2),
+                        captured_at_ns=0,
+                        sequence=sequence,
+                    ),
+                    playback_active=True,
+                )
+            )
+        if authorized_listener:
+            monkeypatch.setattr(agent, "listener", SimpleNamespace(receive=incoming.get))
+        else:
+            monkeypatch.setattr(agent.hal, "receive_capture", incoming.get)
+
+        async def send_realtime_input(*, audio):
+            sent.append((audio.data, audio.mime_type))
+            snapshots.append(agent.health.snapshot())
+            if len(sent) == 3:
+                agent.request_shutdown()
+
+        await asyncio.wait_for(
+            agent._audio_sender(SimpleNamespace(send_realtime_input=send_realtime_input)), 1
+        )
+
+    asyncio.run(run())
+    assert [snapshot["capture_delivery_age_ms"] for snapshot in snapshots] == [200.0] * 3
+    assert [snapshot["capture_max_age_ms"] for snapshot in snapshots] == [200.0] * 3
+    assert snapshots[-1]["counters"]["capture_delivered"] == 3
+    assert snapshots[-1]["counters"]["capture_delivery_gaps"] == 0
+    if authorized_listener:
+        assert [snapshot["faults"] for snapshot in snapshots] == [[], [], ["stale_capture"]]
+        assert snapshots[-1]["counters"]["capture_retained"] == 2
+        assert snapshots[-1]["counters"]["faults"] == 1
+        assert [data for data, _mime in sent] == [pcm, pcm, bytes(len(pcm))]
+        assert agent._initial_command is False
+    else:
+        assert all(snapshot["faults"] == ["stale_capture"] for snapshot in snapshots)
+        assert "capture_retained" not in snapshots[-1]["counters"]
+        assert snapshots[-1]["counters"]["faults"] == 3
+        assert [data for data, _mime in sent] == [pcm] * 3
+    assert [mime for _data, mime in sent] == ["audio/pcm;rate=16000"] * 3

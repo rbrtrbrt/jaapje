@@ -1,0 +1,58 @@
+{
+  "_comment": "Shape returned by the reader extraction script per navigation group (observed 2026-11-16 on the Dedicon reader DOM). All text is synthetic.",
+  "0": {
+    "label": "Binnenland 002",
+    "articles": [
+      {
+        "fragment": "d1e23",
+        "anchor": "d1e23",
+        "content_file": "d1e20-content.html",
+        "container_id": "level-d1e23",
+        "blocks": [
+          {"tag": "h2", "role": "articleTitle", "text": "Zonder titel"},
+          {"tag": "p", "role": "subhead", "text": "Kort"},
+          {"tag": "p", "role": "lead", "text": "Een korte synthetische mededeling."},
+          {"tag": "p", "role": "word", "text": "Er gebeurde iets verzonnens."}
+        ],
+        "full_text": "Zonder titelKortEen korte synthetische mededeling.Er gebeurde iets verzonnens."
+      },
+      {
+        "fragment": "d1e46",
+        "anchor": "d1e46",
+        "content_file": "d1e20-content.html",
+        "container_id": "level-d1e46",
+        "blocks": [
+          {"tag": "h2", "role": "articleTitle", "text": "Synthetische kop over de dijk"},
+          {"tag": "p", "role": "location", "text": "DEN HAAG"},
+          {"tag": "p", "role": "lead", "text": "De dijk is   verzonnen."},
+          {"tag": "p", "role": "author", "text": "Auteur Vijf"},
+          {"tag": "p", "role": "word", "text": "Eerste alinea van de tekst."},
+          {"tag": "p", "role": "bridgehead", "text": "Tussenkop"},
+          {"tag": "p", "role": "word", "text": "Tweede alinea."},
+          {"tag": "p", "role": "media-caption", "text": "Een foto van niets."},
+          {"tag": "p", "role": "media-producer", "text": "Foto Synthetisch"},
+          {"tag": "p", "role": "word", "text": "   "}
+        ],
+        "full_text": "Synthetische kop over de dijk DEN HAAG De dijk is verzonnen. Auteur Vijf Eerste alinea van de tekst. Tussenkop Tweede alinea. Een foto van niets. Foto Synthetisch"
+      }
+    ]
+  },
+  "1": {
+    "label": "Opinie 017",
+    "articles": [
+      {
+        "fragment": "d1e55",
+        "anchor": "d1e55",
+        "content_file": "d1e52-content.html",
+        "container_id": "level-d1e55",
+        "blocks": [
+          {"tag": "p", "role": "superhead", "text": "Column"},
+          {"tag": "h2", "role": "articleTitle", "text": "Een verzonnen opinie"},
+          {"tag": "p", "role": "word", "text": "Mening."},
+          {"tag": "p", "role": "pullquote", "text": "Een citaat."}
+        ],
+        "full_text": "Column Een verzonnen opinie Mening. Een citaat."
+      }
+    ]
+  }
+}

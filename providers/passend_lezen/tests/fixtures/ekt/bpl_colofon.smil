@@ -1,0 +1,6 @@
+
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<smil><head><meta content="627030226" name="dc:identifier"/></head><body><seq dur="0.000s">
+<par endsync="last" id="txt_bpl_colofon"><text id="ncc_bpl_colofon" src="bpl_colofon-content.html#bpl_colofon"/></par>
+<par endsync="last" id="txt_col_level2_d1e9"><text id="ncc_col_level2_d1e9" src="bpl_colofon-content.html#col_level2_d1e9"/></par>
+</seq></body></smil>

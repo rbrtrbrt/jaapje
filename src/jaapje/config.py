@@ -1,12 +1,9 @@
 """Immutable, side-effect-free configuration value objects.
 
-Ported from aec-jaapje's ``aec_poc/config.py`` — only the two dataclasses
-the transplanted core modules (``xvf.py``, ``audio.py``'s ``PlaybackSpeechGate``)
-depend on, not the whole app-config-assembly module (jaapje keeps its own
-argparse wiring in ``__main__.py`` rather than porting ``config_from_namespace``
-and its CLI-values Protocol). ``xvf_host_path``'s default is jaapje-specific:
-jaapje's binary lives at a flat ``tools/xvf3800/xvf_host``, not aec-jaapje's
-nested ``tools/xvf3800/host_control/rpi_64bit/xvf_host``.
+Audio configuration retains the measured frame/gate and pinned-hardware defaults.
+Content configuration keeps private instance state on an explicitly configured SSD
+and separate from the administrator's read-only music library. CLI/environment
+composition belongs to ``__main__.py``; these objects perform no filesystem I/O.
 """
 
 from __future__ import annotations
@@ -16,6 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CAPTURE_FRAME_MS = 40
+JAAPJE_VOICE = "Charon"
+TROUW_VOICE = "Kore"
+NRC_VOICE = "Sulafat"
 
 
 class ConfigurationError(ValueError):
@@ -95,3 +95,45 @@ class HardwareConfig:
             raise ConfigurationError("--list-devices must be a boolean")
         if not str(self.xvf_host_path):
             raise ConfigurationError("--xvf-host-path must not be empty")
+
+
+@dataclass(frozen=True)
+class ContentConfig:
+    data_dir: Path
+    storage_mount: Path
+    music_root: Path
+    pl_data_dir: Path | None = None
+    music_state_dir: Path | None = None
+    music_device_name: str = "USB Composite Device"
+    tts_authorized: bool = False
+    cache_cap_percent: float = 80.0
+
+    def __post_init__(self) -> None:
+        provider = self.pl_data_dir or self.data_dir / "passend-lezen"
+        music_state = self.music_state_dir or self.data_dir / "music"
+        paths = (self.storage_mount, self.data_dir, self.music_root, provider, music_state)
+        for path in paths:
+            if not path.is_absolute() or ".." in path.parts:
+                raise ConfigurationError("content paths must be absolute without '..'")
+        if self.data_dir == self.storage_mount or not self.data_dir.is_relative_to(
+            self.storage_mount
+        ):
+            raise ConfigurationError("content data directory must be inside the SSD mount")
+        for path in (provider, music_state):
+            if path == self.data_dir or not path.is_relative_to(self.data_dir):
+                raise ConfigurationError("private content state must stay inside its instance")
+        if self.music_root.is_relative_to(self.data_dir) or self.data_dir.is_relative_to(
+            self.music_root
+        ):
+            raise ConfigurationError("music library must not overlap writable instance state")
+        if (
+            isinstance(self.cache_cap_percent, bool)
+            or not math.isfinite(self.cache_cap_percent)
+            or not 0 < self.cache_cap_percent <= 100
+        ):
+            raise ConfigurationError("content cache percentage must be finite and in (0, 100]")
+        if not isinstance(self.tts_authorized, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError("external TTS authorization must be a boolean")
+        _nonempty(self.music_device_name, "--music-device")
+        object.__setattr__(self, "pl_data_dir", provider)
+        object.__setattr__(self, "music_state_dir", music_state)

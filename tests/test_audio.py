@@ -15,7 +15,7 @@ from jaapje.audio import AudioConfig, AudioHAL, PlaybackSpeechGate, _close_strea
 from jaapje.capture import CaptureBridgeClosed
 from jaapje.domain import PCMFormat
 from jaapje.playback import InterruptiblePCMBuffer, PlaybackActivity
-from jaapje.tools import create_registry
+from jaapje.tools import ToolRegistry
 from jaapje.xvf import AECConvergenceMonitor, XVFHostAdapter
 
 
@@ -646,7 +646,7 @@ def test_production_capture_sender_gate_pcm_durations(audio, quiet_frames):
     """Real callback/channel extraction -> bounded bridge -> sender -> gate."""
     hal, backend = audio
     gate = PlaybackSpeechGate()
-    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=gate)
+    agent = JaapjeAgent(hal, ToolRegistry(), api_key="test", gate=gate)
 
     class Session:
         def __init__(self):
@@ -730,7 +730,7 @@ def test_gate_rejects_incompatible_capture_before_opening_device(monkeypatch, ov
     backend = FakePortAudio(640)
     monkeypatch.setattr(pyaudio, "PyAudio", lambda: backend)
     hal = AudioHAL(AudioConfig(**overrides))
-    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=PlaybackSpeechGate())
+    agent = JaapjeAgent(hal, ToolRegistry(), api_key="test", gate=PlaybackSpeechGate())
     with pytest.raises(ValueError, match="40 ms mono PCM16 capture at 16 kHz"):
         agent._start_mic()
     assert backend.streams == []
@@ -741,7 +741,7 @@ def test_gate_resets_pending_speech_across_capture_restart(audio):
     clock = [0.0]
     hal._playback_activity = PlaybackActivity(clock=lambda: clock[0])
     gate = PlaybackSpeechGate()
-    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=gate)
+    agent = JaapjeAgent(hal, ToolRegistry(), api_key="test", gate=gate)
 
     class Session:
         def __init__(self):
@@ -803,7 +803,7 @@ def test_gate_resets_pending_speech_across_capture_restart(audio):
 def test_local_barge_in_yields_before_network_and_preserves_next_reply(audio, terminal):
     hal, backend = audio
     gate = PlaybackSpeechGate()
-    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=gate)
+    agent = JaapjeAgent(hal, ToolRegistry(), api_key="test", gate=gate)
 
     def model_audio(value):
         return types.LiveServerMessage(

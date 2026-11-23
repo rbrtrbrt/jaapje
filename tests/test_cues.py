@@ -10,15 +10,12 @@ from pathlib import Path
 
 import pyaudio
 import pytest
-from google.genai import types
 from test_audio import FakePortAudio, capture_pcm
 from test_convergence_runtime import RuntimeRig, eventually
 
 from jaapje import agent as agent_module
-from jaapje.agent import JaapjeAgent
-from jaapje.audio import AudioConfig, AudioHAL, PlaybackSpeechGate, mono_pcm16_to_stereo
-from jaapje.cues import CUE_HIGH_HZ, CUE_LOW_HZ, CuePlayer, closing_cue, opening_cue
-from jaapje.tools import create_registry
+from jaapje.audio import AudioConfig, AudioHAL, mono_pcm16_to_stereo
+from jaapje.cues import CUE_HIGH_HZ, CUE_LOW_HZ, closing_cue, opening_cue
 
 OPENING = opening_cue(16000)
 CLOSING = closing_cue(16000)
@@ -76,7 +73,7 @@ def test_opening_cue_rises_and_closing_cue_falls(pcm, first_hz, second_hz):
 
 
 @pytest.mark.parametrize("duplex", [True, False])
-def test_cues_use_playback_path_and_only_post_cue_capture_is_delivered(monkeypatch, duplex):
+def test_cues_retain_startup_capture_and_tag_overlap_without_model_credit(monkeypatch, duplex):
     hal, backend = make_hal(monkeypatch, duplex=duplex)
     emitted = []
     hal.set_model_audio_observer(lambda count, _format: emitted.append(count))
@@ -87,7 +84,7 @@ def test_cues_use_playback_path_and_only_post_cue_capture_is_delivered(monkeypat
     async def scenario():
         try:
             hal.start_input_stream()
-            startup, _ = capture_pcm(hal, 1111, duplex=duplex)
+            startup, startup_pcm = capture_pcm(hal, 1111, duplex=duplex)
             backend.streams[0].emit(startup)  # Queued before the cue starts.
             rendered = await play_cue(hal, backend, hal.play_opening_cue, duplex=duplex)
 
@@ -95,10 +92,12 @@ def test_cues_use_playback_path_and_only_post_cue_capture_is_delivered(monkeypat
             assert not any(rendered[CUE_CALLBACKS])
             fresh_hardware, fresh = capture_pcm(hal, 3333, duplex=duplex)
             backend.streams[0].emit(fresh_hardware)
-            received = await asyncio.wait_for(hal.receive_capture(), 1)
-            assert received.chunk.data == fresh
-            assert received.chunk.dropped_before == 0
-            assert received.playback_active  # The cue's acoustic tail engages the gate.
+            received = [await asyncio.wait_for(hal.receive_capture(), 1) for _ in range(8)]
+            assert received[0].chunk.data == startup_pcm
+            assert not received[0].cue_overlap
+            assert all(frame.cue_overlap for frame in received[1:])
+            assert received[-1].chunk.data == fresh
+            assert received[-1].playback_active
 
             rendered = await play_cue(hal, backend, hal.play_closing_cue, duplex=duplex)
             assert b"".join(rendered[:CUE_CALLBACKS]) == expected(CLOSING)
@@ -106,7 +105,7 @@ def test_cues_use_playback_path_and_only_post_cue_capture_is_delivered(monkeypat
             health = hal.health_snapshot()
             assert health["opening_cues"] == 1
             assert health["closing_cues"] == 1
-            assert health["cue_capture_discarded"] == 1 + 2 * (CUE_CALLBACKS + 1)
+            assert health["cue_capture_discarded"] == 0
             assert health["capture_dropped"] == 0
             assert health["playback_underruns"] == 0
             assert health["cue_pending"] is False
@@ -167,119 +166,6 @@ def test_cancelled_or_stopped_cue_leaves_no_wait_and_next_cue_restarts(monkeypat
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("after_cue", ["echo", "speech"])
-def test_post_cue_tail_holds_echo_but_releases_immediate_speech_unclipped(monkeypatch, after_cue):
-    hal, backend = make_hal(monkeypatch)
-    now = [0]
-    hal._cues = CuePlayer(clock_ns=lambda: now[0])
-    agent = JaapjeAgent(hal, create_registry(), api_key="test", gate=PlaybackSpeechGate())
-
-    class Session:
-        def __init__(self):
-            self.sent = []
-            self.delivered = asyncio.Event()
-
-        async def send_realtime_input(self, *, audio):
-            self.sent.append(audio.data)
-            self.delivered.set()
-
-    async def send(level):
-        hardware, expected = capture_pcm(hal, level, duplex=True)
-        session.delivered.clear()
-        backend.streams[0].emit(hardware)
-        await asyncio.wait_for(session.delivered.wait(), 1)
-        return expected
-
-    session = Session()
-
-    async def scenario():
-        agent._start_mic()
-        # Loud talk during the cue is discarded.
-        await play_cue(hal, backend, hal.play_opening_cue, level=6000)
-        sender = asyncio.create_task(agent._audio_sender(session))
-        try:
-            if after_cue == "echo":
-                # A residual cue burst inside the 250 ms tail is not a user turn.
-                for level in (5000, 5000, 5000, 100, 100, 100):
-                    frame = await send(level)
-                assert session.sent == [bytes(len(frame))] * 6
-                now[0] += 250_000_000
-                after = [await send(100), await send(5000)]
-                assert session.sent[6:] == after
-            else:
-                speech = [await send(4000 + index) for index in range(7)]
-                assert agent.gate is not None and agent.gate.is_open
-                assert session.sent[6:] == speech  # Every post-cue speech frame.
-        finally:
-            sender.cancel()
-            await sender
-            hal.shutdown()
-
-    asyncio.run(scenario())
-
-
-def test_each_connection_opens_and_closes_audibly_around_fresh_capture(monkeypatch):
-    rig = RuntimeRig(monkeypatch)
-    hal = rig.agent.hal
-
-    def sender_running():
-        return any(t.get_name() == "audio-sender" and not t.done() for t in asyncio.all_tasks())
-
-    async def render_pending_cue(stream, capture=None):
-        await eventually(lambda: hal._cues.pending)
-        rendered = bytearray()
-        while hal._cues.pending:
-            in_data = None if capture is None else b"\x00\x00" + capture
-            output, _ = stream.callback(in_data, stream.frames, {}, 0)
-            rendered.extend(output)
-            await asyncio.sleep(0.005)
-        return bytes(rendered)
-
-    def assert_cue(rendered, mono):
-        assert rendered[: len(stereo(mono))] == stereo(mono)
-        assert not any(rendered[len(stereo(mono)) :])
-
-    async def run():
-        try:
-            await rig.start(manual_cues=True)
-            for number in (1, 2):
-                session, stream = rig.sessions[-1], rig.pa.streams[-1]
-                assert rig.agent.health.snapshot()["connection"] == "connected"
-                assert not sender_running()
-                # The user talks over the cue; none of it is sent.
-                assert_cue(await render_pending_cue(stream, b"\x66\x66"), OPENING)
-                assert session.capture == []
-                await eventually(lambda: rig.agent.health.snapshot()["connection"] == "listening")
-                fresh = struct.pack("<h", number * 1000)
-                await rig.capture(fresh)
-                assert session.capture == [fresh]
-                if number == 1:
-                    await rig.deliver(
-                        types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="0s"))
-                    )
-                    # The closing cue plays on the old stream before it closes.
-                    assert_cue(await render_pending_cue(stream), CLOSING)
-                    await eventually(lambda: len(rig.pa.streams) == 2)
-                    assert stream.closed
-                    assert stream.rendered_at_close is not None
-            assert rig.sessions[0].capture == [struct.pack("<h", 1000)]
-            snapshot = rig.agent.health_snapshot()
-            assert snapshot["audio"]["opening_cues"] == 2
-            assert snapshot["audio"]["closing_cues"] == 1
-            assert snapshot["audio"]["playback_underruns"] == 0
-            assert snapshot["audio"]["capture_dropped"] == 0
-            assert snapshot["counters"]["reconnects"] == 1
-            assert snapshot["faults"] == []
-            assert rig.monitor.emitted_seconds == 0
-            # Operator stop also ends listening audibly.
-            rig.agent.request_shutdown()
-            assert_cue(await render_pending_cue(rig.pa.streams[-1]), CLOSING)
-            await asyncio.wait_for(rig.runtime, 3)
-            assert rig.agent.health_snapshot()["audio"]["closing_cues"] == 2
-        finally:
-            await rig.close()
-
-    asyncio.run(run())
 
 
 def test_blocked_output_fails_closed_and_releases_session_resources(monkeypatch):
@@ -360,7 +246,7 @@ import asyncio, os, sys
 from types import SimpleNamespace
 from pathlib import Path
 sys.path.insert(0, "tests")
-from test_agent import SimulatedPortAudio, render_cues
+from test_agent import SimulatedPortAudio, render_cues, trigger_wake, TriggerDetector
 from jaapje import __main__ as m, audio, agent
 from jaapje.cues import closing_cue, opening_cue
 from jaapje.xvf import AECConvergenceMonitor, XVFHostAdapter
@@ -382,6 +268,13 @@ m.probe_capture_health = lambda _: SimpleNamespace(healthy=True)
 agent.JaapjeAgent.print_devices = lambda _: None
 agent.JaapjeAgent.set_input_device = lambda self, _: self.hal.set_input_device(1)
 agent.JaapjeAgent.set_output_device = lambda self, _: self.hal.set_output_device(1)
+original_run = agent.JaapjeAgent.run_session
+async def run_local(self):
+    wake = asyncio.create_task(trigger_wake(self, pa))
+    try: await original_run(self)
+    finally: await wake
+agent.JaapjeAgent.run_session = run_local
+m.CachedLiveKitWakeWordDetector = lambda **kw: TriggerDetector()
 class Session:
     async def send_realtime_input(self, **kw): pass
     async def receive(self):

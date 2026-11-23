@@ -15,7 +15,12 @@ but because an independent probe that runs before AudioHAL even opens a
 stream is strictly more useful than one that depends on a stream already
 being open, and arecord is already proven to catch the failure reliably.
 
-Mirrors xvf.py's fail-closed philosophy: probing never writes anything.
+Some healthy XVF3800 setups require the playback endpoint's clock for capture
+too. The independent probe therefore owns silent stereo playback while arecord
+reads; it waits for actual ALSA RUNNING state, then closes both streams.
+Run only with the voice runtime and other audio owners stopped.
+
+Mirrors xvf.py's fail-closed philosophy: probing never changes device settings.
 Recovery (the USB re-authorization toggle) is a separate, explicit action,
 deliberately not invoked by a probe — see scripts/xvf3800_watchdog.py.
 """
@@ -40,6 +45,7 @@ DEFAULT_PROBE_TIMEOUT_SECONDS = 3.0
 DEFAULT_RESET_SETTLE_SECONDS = 2.0
 DEFAULT_STATE_PATH = Path("/var/lib/xvf3800-watchdog/last-reset")
 DEFAULT_MAX_RESET_AGE = timedelta(days=4)
+_ALSA_ROOT = Path("/proc/asound")
 
 
 class CaptureHealthError(RuntimeError):
@@ -63,7 +69,46 @@ class Sleeper(Protocol):
 
 
 def _run_command(argv: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(list(argv), capture_output=True, timeout=timeout, check=False)
+    # Both callers resolve a numeric hw:<card>,<device> before probing.
+    device = argv[2]
+    match = re.fullmatch(r"hw:(\d+),(\d+)", device)
+    if match is None:
+        raise CaptureHealthError("Capture probing requires a resolved hw:<card>,<device>")
+    status = _ALSA_ROOT / f"card{match[1]}" / f"pcm{match[2]}p" / "sub0/status"
+    deadline = time.monotonic() + timeout
+    clock = subprocess.Popen(
+        ["aplay", "-q", "-D", device, "-t", "raw", "-f", "S16_LE",
+         "-r", "16000", "-c", "2", "/dev/zero"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    try:
+        while True:
+            if clock.poll() is not None:
+                _, error = clock.communicate(timeout=1.0)
+                return subprocess.CompletedProcess(
+                    list(argv), 1, b"", b"Silent playback clock failed: " + error,
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(list(argv), timeout)
+            try:
+                running = "state: RUNNING" in status.read_text()
+            except FileNotFoundError:
+                running = False
+            if running:
+                break
+            time.sleep(min(0.01, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(list(argv), timeout)
+        return subprocess.run(list(argv), capture_output=True, timeout=remaining, check=False)
+    finally:
+        clock.terminate()
+        try:
+            clock.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            clock.kill()
+            clock.communicate(timeout=1.0)
 
 
 def probe_capture_health(
@@ -101,10 +146,10 @@ def probe_capture_health(
         result = runner(argv, timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         return ProbeResult(
-            healthy=False, detail=f"arecord did not return within {timeout_seconds}s"
+            healthy=False, detail=f"audio capture probe did not finish within {timeout_seconds}s"
         )
     except FileNotFoundError as exc:
-        raise CaptureHealthError(f"arecord is not installed: {exc}") from exc
+        raise CaptureHealthError(f"Capture probing requires arecord and aplay: {exc}") from exc
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip() or "no output"
         return ProbeResult(healthy=False, detail=f"exit {result.returncode}: {detail}")

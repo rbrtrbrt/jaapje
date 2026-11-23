@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from google.genai import types
-from test_agent import SimulatedPortAudio, make_agent, render_cues
+from test_agent import SimulatedPortAudio, make_agent, render_cues, trigger_wake
 from test_xvf import AdapterHarness
 
 from jaapje import __main__ as entry
@@ -116,6 +116,7 @@ class RuntimeRig:
         )
         await eventually(lambda: bool(self.pa.streams))
         assert self.agent.health_snapshot()["aec_convergence"]["state"] == "monitoring"
+        await trigger_wake(self.agent, self.pa)
         if not manual_cues:
             self.run_clock()
             await self.ready()
@@ -135,6 +136,8 @@ class RuntimeRig:
                 and self.agent.health.snapshot()["connection"] == "listening"
             )
         )
+        # Cue-tail input is uncertain, not clean user capture.
+        await asyncio.sleep(.26)
 
     async def deliver(self, message):
         processed = asyncio.Event()
@@ -162,16 +165,17 @@ class RuntimeRig:
             types.LiveServerMessage(server_content=types.LiveServerContent(turn_complete=True))
         )
 
-    def render(self, seconds):
+    async def render(self, seconds):
         callbacks = round(seconds * 10)
         assert callbacks / 10 == seconds
         stream = self.pa.streams[-1]
         for _ in range(callbacks):
             stream.render()
+            await asyncio.sleep(0)
 
     async def model(self, seconds, *, sample=b"\x34\x12"):
         await self.enqueue_model(seconds, sample=sample)
-        self.render(seconds)
+        await self.render(seconds)
 
     async def capture(self, sample=b"\x78\x56"):
         session = self.sessions[-1]
@@ -220,7 +224,7 @@ def test_only_rendered_model_pcm_advances_warmup_not_queue_or_silence(monkeypatc
                 "emitted_seconds": None,
             }
             await rig.start()
-            rig.render(20)  # Output padding is not 20 seconds of far-end speech.
+            await rig.render(20)  # Padding is not far-end speech.
             await asyncio.sleep(0.025)
             assert rig.monitor.emitted_seconds == 0
             assert rig.queries == 0
@@ -228,10 +232,10 @@ def test_only_rendered_model_pcm_advances_warmup_not_queue_or_silence(monkeypatc
             await rig.enqueue_model(4.9)
             await asyncio.sleep(0.025)
             assert rig.monitor.emitted_seconds == 0  # Enqueue is not emission.
-            rig.render(4.9)
+            await rig.render(4.9)
             await rig.capture()
             rig.pa.now += 3600  # Silence and short replies do not spend a wall-time deadline.
-            rig.render(20)
+            await rig.render(20)
             await asyncio.sleep(0.025)
             assert rig.monitor.emitted_seconds == pytest.approx(4.9)
             assert rig.queries == 0
@@ -283,7 +287,7 @@ def test_convergence_is_immediately_health_observable_and_voice_continues(monkey
     asyncio.run(run())
 
 
-def test_one_monitor_preserves_emission_and_fresh_capture_across_goaway(monkeypatch):
+def test_one_monitor_preserves_emission_across_loss_and_fresh_wake_without_reconnect(monkeypatch):
     rig = RuntimeRig(monkeypatch)
 
     async def run():
@@ -295,25 +299,27 @@ def test_one_monitor_preserves_emission_and_fresh_capture_across_goaway(monkeypa
             await rig.deliver(
                 types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="0s"))
             )
-            await eventually(lambda: len(rig.pa.streams) == 2)
+            await eventually(lambda: rig.agent.host.activation is None)
+            assert len(rig.clients) == 1  # loss never reopens a conversation
+            assert not rig.pa.streams[0].closed  # process owns local capture
+            await trigger_wake(rig.agent, rig.pa)
             await rig.ready()
             assert rig.clients[0].released == ["session", "async_client", "client"]
-            assert rig.pa.streams[0].closed
             assert rig.monitor.emitted_seconds == 4
             assert rig.queries == 0
             assert [t for t in asyncio.all_tasks() if t.get_name() == "aec-convergence"] == [
                 monitor_task
             ]
             await rig.capture(b"\x22\x22")
-            assert rig.sessions[0].capture == [b"\x11\x11"]
-            assert rig.sessions[1].capture == [b"\x22\x22"]
+            assert rig.sessions[0].capture[-1] == b"\x11\x11"
+            assert rig.sessions[1].capture[-1] == b"\x22\x22"
             rig.harness.commands["AEC_AECCONVERGED"]["stdout"] = "AEC_AECCONVERGED 1\n"
             await rig.model(1)
             await eventually(
                 lambda: rig.agent.health_snapshot()["aec_convergence"]["state"] == "converged"
             )
             assert rig.agent.health_snapshot()["aec_convergence"]["emitted_seconds"] == 5
-            assert rig.agent.health_snapshot()["counters"]["reconnects"] == 1
+            assert rig.agent.health_snapshot()["counters"].get("reconnects", 0) == 0
             assert rig.queries == 1
             assert not rig.runtime.done()
         finally:
@@ -502,7 +508,7 @@ def test_cli_runtime_convergence_failure_exits_nonzero_without_hardware(tmp_path
 import asyncio, os, sys
 from types import SimpleNamespace
 sys.path.insert(0, "tests")
-from test_agent import SimulatedPortAudio, render_cues
+from test_agent import SimulatedPortAudio, render_cues, trigger_wake, TriggerDetector
 from jaapje import __main__ as m, audio, agent
 from jaapje.xvf import AECConvergenceMonitor, CommandResult, XVFHostAdapter
 from google.genai import types
@@ -529,6 +535,13 @@ agent.JaapjeAgent.print_devices = lambda _: None
 # Same-device selection makes the real HAL open its duplex callback.
 agent.JaapjeAgent.set_input_device = lambda self, _: self.hal.set_input_device(1)
 agent.JaapjeAgent.set_output_device = lambda self, _: self.hal.set_output_device(1)
+original_run = agent.JaapjeAgent.run_session
+async def run_local(self):
+    wake = asyncio.create_task(trigger_wake(self, pa))
+    try: await original_run(self)
+    finally: await wake
+agent.JaapjeAgent.run_session = run_local
+m.CachedLiveKitWakeWordDetector = lambda **kw: TriggerDetector()
 class Session:
     async def send_realtime_input(self, **kw): pass
     async def receive(self):
@@ -565,7 +578,7 @@ m.main()
         cwd=root,
         text=True,
         capture_output=True,
-        timeout=8,
+        timeout=20,
         env={
             **os.environ,
             "PERSONALITY_PATH": str(root / "personality.txt"),

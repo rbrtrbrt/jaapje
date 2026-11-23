@@ -12,6 +12,7 @@ dependencies = [
     "curl-cffi>=0.15.0",
     "selectolax>=0.4.10",
     "jsonschema>=4.26,<5",
+    "mutagen>=1.47",
 ]
 
 [project.scripts]
@@ -46,7 +47,7 @@ quote-style = "double"
 
 [tool.pyright]
 typeCheckingMode = "strict"
-include = ["src/jaapje", "providers/nrc/module"]
+include = ["src/jaapje", "providers/nrc/module", "providers/passend_lezen/module"]
 exclude = ["**/__pycache__", ".venv", "example_code", "src/jaapje/test_*.py"]
 venvPath = "."
 venv = ".venv"

@@ -58,7 +58,7 @@ logs/
 # On the device these live outside the repo, as siblings of app/. These
 # entries are for local runs from the repo root, which would otherwise
 # leave real personal data in the working tree.
-memory/
+/memory/
 cache/
 
 # Per-install calibration output (task calibrate) — CSVs, session logs, and

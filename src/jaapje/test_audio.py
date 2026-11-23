@@ -3,12 +3,13 @@
 Lists audio devices, records 3 seconds of audio, plays a test tone.
 """
 
+import asyncio
 import math
 import struct
 import sys
 import time
 
-from .audio import PLAYBACK_HARDWARE_RATE, AudioHAL
+from .audio import CAPTURE_STALL_SECONDS, PLAYBACK_HARDWARE_RATE, AudioHAL
 
 
 def generate_tone(frequency: float, duration: float, volume: float = 0.3) -> bytes:
@@ -22,37 +23,53 @@ def generate_tone(frequency: float, duration: float, volume: float = 0.3) -> byt
 
 
 def main() -> None:
+    asyncio.run(_run())
+
+
+async def _run() -> None:
     hal = AudioHAL()
+    try:
+        print("=== Audio HAL Test ===\n")
+        print("Beschikbare audio apparaten:")
+        for dev in hal.list_devices():
+            print(f"  [{dev['index']}] {dev['name']}")
 
-    print("=== Audio HAL Test ===\n")
+        device = hal.find_device("XVF3800")
+        hal.set_input_device(device)
+        hal.set_output_device(device)
+        print("\nRoute: XVF3800, dezelfde full-duplex route als de toepassing.")
+        print("--- Opname test (3 seconden, alleen in geheugen) ---")
+        print("Begint over 5 seconden. Zeg dan: Dit is een korte microfoontest.")
+        sys.stdout.flush()
+        await asyncio.sleep(5)
+        print("Spreek nu...")
+        sys.stdout.flush()
+        hal.start_input_stream()
+        start = time.monotonic()
+        received = 0
+        target = 3 * hal.config.input_sample_rate * hal.config.sample_width
+        async with asyncio.timeout(3.0 + CAPTURE_STALL_SECONDS):
+            while received < target:
+                captured = await hal.receive_capture()
+                if captured.chunk.dropped_before:
+                    raise RuntimeError("Audio capture dropped frames during the smoke test")
+                received += len(captured.chunk.data)
+        elapsed = time.monotonic() - start
+        print(f"  Opgenomen: {received} bytes in {elapsed:.2f}s")
 
-    print("Beschikbare audio apparaten:")
-    for dev in hal.list_devices():
-        icon = (
-            "\U0001f3a4"
-            if dev["max_input_channels"] > 0 and dev["max_output_channels"] == 0
-            else "\U0001f50a"
-            if dev["max_output_channels"] > 0 and dev["max_input_channels"] == 0
-            else "\U0001f3a4\U0001f50a"
+        print("\n--- Afspeeltest: twee korte tonen via XVF3800 ---")
+        sys.stdout.flush()
+        tone = (
+            generate_tone(frequency=440, duration=0.5)
+            + bytes(PLAYBACK_HARDWARE_RATE // 10 * hal.config.sample_width)
+            + generate_tone(frequency=880, duration=0.3)
         )
-        print(f"  {icon} [{dev['index']}] {dev['name']}")
-
-    print("\n--- Opname test (3 seconden) ---")
-    print("Spreek iets in...")
-    sys.stdout.flush()
-    start = time.time()
-    audio = hal.record(duration=3.0)
-    elapsed = time.time() - start
-    print(f"  Opgenomen: {len(audio)} bytes in {elapsed:.2f}s ({len(audio) / elapsed:.0f} bytes/s)")
-
-    print("\n--- Afspeeltest (toon) ---")
-    tone = generate_tone(frequency=440, duration=0.5)
-    hal.play(tone)
-    time.sleep(0.1)
-    hal.play(generate_tone(frequency=880, duration=0.3))
-    print("  Toon afgespeeld.")
-
-    hal.shutdown()
+        report = await hal.render_diagnostic(tone)
+        if report.outcome != "completed":
+            raise RuntimeError(f"Audio playback did not complete: {report.outcome}")
+        print("  Tonen verwerkt door de uitvoercallback; controleer zelf of ze hoorbaar waren.")
+    finally:
+        hal.shutdown()
     print("\nHAL test geslaagd!")
 
 
