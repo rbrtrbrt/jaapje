@@ -6,7 +6,7 @@ Before the first user handover, follow the ordered [R1 first-release acceptance 
 
 Testing and Production use **the same checkout, locked Python environment, credentials, hardware, model, audio settings and systemd template**. Only the instance name, private state directory and boot enablement differ. Run one instance at a time. A second checkout/venv is not a production deployment mechanism here.
 
-These commands use operator `robert`, checkout `/home/robert/jaapje` and an ext4 SSD mounted at `/mnt/ssd`. Adapt all three consistently, including the tracked service template, on another installation. SSH and the passwordless admin panel use Tailscale only; do not expose the panel through public Funnel, port forwarding or a web terminal. The implementation worktree `/home/robert/jaapje-r1` is not the deployed checkout.
+These commands use operator `robert`, checkout `/home/robert/jaapje` and an ext4 SSD mounted at `/mnt/ssd`. Adapt all three consistently, including the tracked service template, on another installation. SSH and the passwordless admin panel use Tailscale only; do not expose the panel through public Funnel, port forwarding or a web terminal.
 
 These are interactive runbook steps, not an unattended installer. Stop at the first failed command; do not continue into release switching, backup restoration or service startup after an error.
 
@@ -93,7 +93,7 @@ sudo udevadm trigger --subsystem-match=usb
 
 Reconnect your login after changing groups, then verify `id` lists `audio` and `plugdev`. Do not work around permission failures by running Jaapje as root.
 
-The vendor host utility and its adjacent libraries/configuration are not tracked in Git. If `tools/xvf3800/xvf_host` is missing, install the **revision pinned by this release**, not the vendor's latest branch:
+The vendor host utility and its adjacent libraries/configuration are not tracked in Git. If `tools/xvf3800/xvf_host` is missing, preflight reports a hash mismatch, or the recovery firmware file is absent, install the **revision pinned by this release**, not the vendor's latest branch. `scripts/setup-pi.sh` fetches the vendor's current branch, so an existing executable from provisioning may still need replacement. The following also installs the exact firmware file named by preflight's recovery command; copying it does not flash the device:
 
 ```bash
 cd /home/robert/jaapje
@@ -104,6 +104,10 @@ git -C "$vendor_dir/vendor" checkout --detach "$REVISION"
 install -d tools/xvf3800
 cp -a "$vendor_dir/vendor/host_control/rpi_64bit/." tools/xvf3800/
 chmod u+x tools/xvf3800/xvf_host
+install -d tools/xvf3800/xmos_firmwares/usb
+install -m 0644 \
+  "$vendor_dir/vendor/xmos_firmwares/usb/respeaker_xvf3800_usb_dfu_firmware_v2.0.9.bin" \
+  tools/xvf3800/xmos_firmwares/usb/
 rm -rf "$vendor_dir"
 ```
 
@@ -116,6 +120,8 @@ aplay -l
 ```
 
 Stop here if preflight fails. Follow its named remediation and the [hardware notes](docs/xvf3800-notes.md); do not weaken the pinned hash/firmware/settings checks. The configured firmware/settings must survive power cycling. Runtime convergence is checked separately once actual model audio plays.
+
+Firmware recovery requires `dfu-util` (`sudo apt-get install -y dfu-util`) and a deliberate maintenance window with all audio owners stopped. Flashing resets saved DSP configuration: reapply the required settings from the hardware notes, then rerun static preflight. Do not substitute another firmware variant or version.
 
 Runtime startup also checks actual capture with a bounded independent `arecord`
 probe. It holds the XVF3800 playback endpoint open with silent stereo samples,
@@ -172,8 +178,9 @@ JAAPJE_TTS_AUTHORIZED=true
 The three enabled policy lines above reflect this operator's explicit confirmation
 of download terms, continuing offline rights, subscriber-text Gemini processing and
 spending permission. They are not permissions for another account or deployment:
-the code and `.env.example` default false. Current approved values are in the
-private `R1` worktree `.env`; this runbook does not install or start the service.
+the code and `.env.example` default false. Current approved values are in
+`/home/robert/jaapje/.env`; service deployment requires privately transferring them
+to `/home/robert/.config/jaapje/common.env`.
 
 CLI arguments override environment settings; environment settings override shipped defaults. The checkout-root `.env` does not overwrite an already supplied environment value. Keep credentials, calibration and explicit model selection identical between Testing and Production. Invalid models fail visibly; there is no automatic substitute. Standalone NRC credentials remain separate and are not a daily-paper fallback for R1.
 
@@ -183,9 +190,9 @@ Content tools are installed only when `--data-dir`/`JAAPJE_DATA_DIR` is supplied
 | --- | --- | --- |
 | `--data-dir` | `JAAPJE_DATA_DIR` | Unset; explicit absolute private instance root required for content |
 | `--storage-mount` | `JAAPJE_STORAGE_MOUNT` | `/mnt/ssd`; must be an actual mounted filesystem before content directories are created |
-| `--pl-data-dir` | `PL_DATA_DIR` | `<data-dir>/passend-lezen`, within the instance/SSD |
-| `--music-state-dir` | `MUSIC_STATE_DIR` | `<data-dir>/music`, within the instance/SSD |
-| `--music-root` | `MUSIC_ROOT` | `/mnt/ssd/music`; administrator library, separate from writable instance state |
+| `--pl-data-dir` | `JAAPJE_PL_DATA_DIR` | `<data-dir>/passend-lezen`, within the instance/SSD |
+| `--music-state-dir` | `JAAPJE_MUSIC_STATE_DIR` | `<data-dir>/music`, within the instance/SSD |
+| `--music-root` | `JAAPJE_MUSIC_ROOT` | `/mnt/ssd/music`; administrator library, separate from writable instance state |
 | `--music-device` | `JAAPJE_MUSIC_DEVICE` | `USB Composite Device`; verify the actual PCM2704 route, never assume it from this fragment |
 | `--cache-cap-percent` | `JAAPJE_CACHE_CAP_PERCENT` | `80`, filesystem cap; protected artifacts are not eviction candidates |
 | `--tts-authorized` | `JAAPJE_TTS_AUTHORIZED` | `false`; CLI accepts `true` or `false` |
@@ -211,10 +218,12 @@ when deliberately changing the assistant voice, then repeat acoustic qualificati
 | Administrator-supplied music | `/mnt/ssd/music` | Administrator; service sandbox is read-only here |
 | Rich diagnostic learning ledger | `.../diagnostics` | Existing transcript writer; separate 12-month/5-GB budget |
 | Optional conversation audio | `.../recordings` | Persistent admin opt-in, initially off; 14 days/20 GiB, separate from text |
-| Browser scratch/cache | `.../tmp`, `.../cache` | Private, bounded work; not durable history |
+| Browser scratch/cache | `.../tmp`, `.../cache` | Private scratch, not durable history; no enforced disk cap or crash-leftover sweep |
 | Editable extraction mission | `/home/robert/.config/jaapje/mission/habit-mission.txt` | Administrator; read afresh each analysis run |
 
 Private text, cookies, capability URLs, listening history and backups are sensitive. No application-level disk encryption is provided. Do not delete operational state to clear a dashboard alert: use the explicit repair operation and retain its conservative replay floor. Do not merge Testing state into Production.
+
+Chromium reader profiles are removed after normal completion, but abrupt termination can leave private profiles behind. Scratch/cache is outside content-retention accounting: monitor its SSD usage and inspect abandoned files only with both instances and other reader processes stopped.
 
 The tracked service configures `--conversation-recording-dir /mnt/ssd/jaapje/%i/recordings`
 and `--conversation-recording-mount /mnt/ssd`; this makes the **Gesprekken** controls

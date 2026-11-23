@@ -2,18 +2,18 @@
 
 Voice-first AI assistant device for a visually impaired user, built on a Raspberry Pi 4.
 
-Jaapje is a custom hardware device — a Pi in a lasercut plywood enclosure with a speaker, USB microphone array, tactile buttons, and a repurposed Android phone — that lets a 92-year-old, practically blind user listen to audiobooks and newspapers, make phone calls, stream radio, and chat, entirely by voice. No screen, no menus. The full problem statement, user stories, and architecture decisions live in the PRD: **[GitHub issue #1](../../issues/1)**.
+Jaapje is a custom hardware device — a Pi in a lasercut plywood enclosure with a speaker, USB microphone array, tactile buttons, and a repurposed Android phone — designed to let a 92-year-old, practically blind user listen to audiobooks and newspapers, make phone calls, stream radio, and chat, entirely by voice. No screen, no menus. The full problem statement, user stories, and architecture decisions live in the PRD: **[GitHub issue #1](../../issues/1)**.
 
 ## Status
 
-R1 implementation is integrated on branch `R1`; it is not yet a physically qualified deployment. Current evidence and open device/live gates are recorded in the [release ledger](docs/memory-release-acceptance.md).
+R1 implementation is integrated on branch `r1`; it is not yet a physically qualified deployment. Current evidence and open device/live gates are recorded in the [release ledger](docs/memory-release-acceptance.md).
 
 - Local cached/pinned wake activation with disconnected idle listening, a bounded command buffer and healthy multi-turn Gemini conversations. Runtime lifecycle tests are hardware-free; end-to-end wake/acoustic qualification remains open.
 - Voice tools for time, memory, conversation/content ownership, Passend Lezen and local music. Weather/RSS and direct `nrc_*` voice bindings are removed.
 - A custom-trained Dutch wake word model ("Jaapje"), benchmarked on real Pi 4 hardware. See [`docs/spike-7-findings.md`](docs/spike-7-findings.md).
 - A standalone NRC edition reader remains available as a separate CLI/library, not the R1 voice route. See its [provider interface](providers/nrc/README.md).
 - Structured runtime health, opt-in private JSONL transcripts (or the SSD diagnostic profile that feeds habit learning), and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
-- Agent memory (spec #31) as hand-editable Markdown, one directory per domain, with pinned files seeded into every Gemini connection and everything else listed in a filename index and read on demand with `readMemory`. See "Memory" below.
+- Agent memory (spec #31) as hand-editable Markdown, one directory per domain, with a filename index, on-demand `readMemory` and pin-controlled initial context. See "Memory" below.
   - Typed preferences include supported reading speeds, personality, newspaper choice and remembered shared speech/reading volume; music attenuation remains separate.
   - People (#45, #46): "het nummer van Wim is 06 12345678" is stored by `setPersonFact` in one file per person, found by full name, nickname or relationship; ambiguous names are asked about, never guessed. Name changes rename the file safely.
   - Notes (#47): "Onthoud dat de tandarts morgen belt" becomes a pinned, numbered note with a real date (`addNote`); "vergeet dat" removes exactly that note (`removeNote`).
@@ -40,10 +40,10 @@ Requires Python 3.14, [`uv`](https://docs.astral.sh/uv/), and [`task`](https://t
 ```bash
 task setup                      # uv sync --dev
 cp .env.example .env            # then fill in GEMINI_API_KEY
-task start                      # or: task start -- --input-device XVF3800
+task start -- --input-device XVF3800 --output-device XVF3800
 ```
 
-On first run, `jaapje` prints available audio devices — pass `--input-device`/`--output-device` (an index, or a name fragment like `XVF3800`) if the wrong mic/speaker is picked by default. Prefer the name: ALSA device indices shift across a USB re-plug.
+Startup prints available audio devices after hardware preflight. Explicitly select `XVF3800` for both input and output: the HAL enables its full-duplex route and extracts processed ASR channel 1 only when both selected device indices are equal. Leaving either flag unset does not infer a shared device from the system defaults. Indices are accepted, but prefer names because ALSA indices shift across a USB re-plug.
 
 Content tools require an explicit private SSD `--data-dir`/`JAAPJE_DATA_DIR`; without it, local wake/time/memory remain available without installing phantom reading/music tools. Use [DEPLOYMENT.md](DEPLOYMENT.md) for content roots, credentials, rights/TTS authorization, the common Testing/Production supervisor and rollback. Missing Passend Lezen credentials are source-local unavailability, not a reason to disable local music or administration.
 
@@ -115,7 +115,7 @@ A leading `_` pins a file. There are no single all-people or all-habits memory f
 
 `--memory-root` (then `JAAPJE_MEMORY_ROOT`, default the repo's gitignored `memory/`) selects the Markdown memory directory. Startup creates the domain directories, empty preference/habit topic files and `person-attributes.md`, without overwriting anything. Explicit preferences live in `memory/preferences/` (`_defaults.md` for personality and default newspaper, `_kranten.md`/`_boeken.md` for speeds); a leading `_` loads the file into every session. Shipped defaults (gezellig, Trouw) are never written there. Edit these files by hand; a line starting `- !!!` is protected from voice changes and `- xxx` marks a rejected value. Changes apply at the next connection.
 
-Every connection gets the deterministic filename index and usable pinned bodies; unpinned records remain on demand through `readMemory`, with a read-before-first-answer instruction for unpinned defaults. Playback consumers resolve canonical typed preferences independently of pinning; provider-current progress summaries are always included. Raw reads refuse dotfiles, backups, subdirectories, symlinks and paths outside indexed domains.
+Every connection gets the deterministic filename index and usable pinned bodies except book bodies. Book files remain on demand through `readMemory` even when pinned; only trusted player progress summaries are included automatically. Other unpinned records remain on demand, with a read-before-first-answer instruction for unpinned defaults. Playback consumers resolve canonical typed preferences independently of pinning. Raw reads refuse dotfiles, backups, subdirectories, symlinks and paths outside indexed domains.
 
 Memory domains share one filename-escape convention: only the domain's reserved characters are decoded, so unrelated percent text in caregiver-created names stays literal. Calendar dates use `Europe/Amsterdam` regardless of the machine's timezone; stored timestamps remain UTC.
 
