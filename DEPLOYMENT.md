@@ -126,9 +126,34 @@ Firmware recovery requires `dfu-util` (`sudo apt-get install -y dfu-util`) and a
 Runtime startup also checks actual capture with a bounded independent `arecord`
 probe. It holds the XVF3800 playback endpoint open with silent stereo samples,
 because capture-only operation can report an I/O error on otherwise healthy
-hardware. This changes no DSP settings and never resets USB automatically.
-The standalone watchdog uses the same probe: stop all voice/audio owners before
-running it, and never schedule it alongside the voice service.
+hardware. This runtime preflight changes no DSP settings and never resets USB
+automatically; it remains mandatory even after the separate boot readiness gate.
+
+The boot-enabled `xvf3800-startup.service` waits up to ten seconds for ALSA device
+discovery, checks the pinned host binary hash/revision, firmware and required
+static controls, then runs an **eight-second clocked capture probe**. A healthy device is left untouched: no reset or tuning
+write. Only capture failure permits recovery: snapshot the live values of every
+canonical command in `configs/xvf3800-aec.txt` plus the required preflight controls,
+issue **one DSP `REBOOT`**, wait about eight seconds for rediscovery, restore the
+snapshot with paced writes, verify readbacks/static preflight, then repeat the
+clocked capture probe. The tuning file identifies controls; recovery restores
+their captured live values, not file defaults. A snapshot, restore, verification
+or final capture failure fails the gate. There is no `SAVE_CONFIGURATION`, flash
+write, root access, sysfs USB reset, automatic fallback or endless retry. The service has a
+90-second startup limit and never starts a cloud voice process.
+
+The XVF3800 is on a powered hub: a Pi reboot or USB authorization toggle does
+not necessarily remove device power. A real device power cycle restored capture
+when a USB reset did not. If bounded DSP recovery fails, stop all audio owners and
+physically remove/reapply the microphone's power (including any alternate power
+feed), then retry readiness. This is a recovery mechanism, **not proven prevention
+of the boot failure**; actual reboot acceptance remains outstanding until an
+arranged Pi reboot with the powered hub left on records success.
+
+The standalone `scripts/xvf3800_watchdog.py` uses the same clocked probe but is a
+separate diagnostic tool, not this startup service. Stop all voice/audio owners
+before running it, and never schedule it (including `--prudent`) alongside voice.
+Its optional sysfs authorization reset re-enumerates USB, not physical power.
 
 ### 4. Create private state and shared configuration
 
@@ -245,17 +270,51 @@ Book cache pressure uses its independent configurable 80% filesystem cap and pro
 
 Backups must retain hidden root markers, including `.habit-identities`, `.habit-analysis-initialized` and `.progress-initialized`, together with the external state directory. Empty habit topics do not mean operational state may be discarded. Known missing/corrupt initialized state refuses only the affected writes/publication until explicit repair.
 
-### 5. Install the shared supervisor template
+### 5. Install the readiness gate and shared supervisor template
 
-The tracked [deploy/jaapje@.service](deploy/jaapje@.service) is the single template for both instances:
+The tracked [deploy/xvf3800-startup.service](deploy/xvf3800-startup.service) is
+shared by both instances of [deploy/jaapje@.service](deploy/jaapje@.service).
+With both voice instances and all manual audio owners stopped:
 
 ```bash
+sudo systemctl stop jaapje@production.service jaapje@testing.service
+sudo install -m 0644 deploy/xvf3800-startup.service /etc/systemd/system/xvf3800-startup.service
 sudo install -m 0644 deploy/jaapje@.service /etc/systemd/system/jaapje@.service
-sudo systemd-analyze verify /etc/systemd/system/jaapje@.service
+sudo systemd-analyze verify /etc/systemd/system/xvf3800-startup.service /etc/systemd/system/jaapje@.service
 sudo systemctl daemon-reload
+sudo systemctl enable xvf3800-startup.service
+sudo systemctl restart xvf3800-startup.service
+sudo systemctl status xvf3800-startup.service --no-pager
+sudo journalctl -u xvf3800-startup.service -b --no-pager
 ```
 
-It uses `Type=exec`, `Restart=always`, a five-second backoff and at most five starts per sixty seconds; no watchdog is configured. Explicit `systemctl stop` is maintenance, not a crash to restart. Admin restart exits only after orderly cleanup; a dropped HTTP connection is not evidence that a new process returned.
+Only readiness is enabled/started here, not either voice instance. Require
+`active (exited)` and a verified-capture success in the journal before proceeding.
+`Type=oneshot` with `RemainAfterExit=yes` runs once per boot; voice restarts do not
+repeat DSP recovery. Both Testing and Production `Require` and order `After` this
+same gate: readiness failure blocks either voice startup, with no bypass. It
+needs no credentials or environment file, runs as `robert` with `audio`/`plugdev`,
+requires the SSD mount, and has only the pre-created audio lock writable outside
+its private temporary directory. USB/ALSA remain available.
+
+The gate and both voice instances hold the same nonblocking
+`/mnt/ssd/jaapje/audio.lock` for their entire process lifetime. Lock conflict exits
+73 and readiness does not retry. The module itself does not acquire the lock:
+any deliberate direct invocation must wrap it in the same `flock`, for example
+with all audio owners stopped:
+
+```bash
+/usr/bin/flock --nonblock --no-fork --conflict-exit-code 73 /mnt/ssd/jaapje/audio.lock \
+  /home/robert/jaapje/.venv/bin/python -m jaapje.xvf_startup \
+  --xvf-host-path /home/robert/jaapje/tools/xvf3800/xvf_host \
+  --tuning-config /home/robert/jaapje/configs/xvf3800-aec.txt
+```
+
+A direct run does not set systemd readiness; use the service for deployment.
+Later explicit retries require stopping every audio owner first; see diagnosis
+below. Do not restart the gate beneath a running assistant.
+
+The voice template uses `Type=exec`, `Restart=always`, a five-second backoff and at most five starts per sixty seconds; no watchdog is configured. Explicit `systemctl stop` is maintenance, not a crash to restart. Admin restart exits only after orderly cleanup; a dropped HTTP connection is not evidence that a new process returned.
 
 `ProtectSystem=strict`, read-only home and explicit `ReadWritePaths` limit writes to the selected instance, the pre-created shared audio lock and the dedicated `mission/` directory. Atomic mission editing needs a writable parent directory for same-directory temporary files and rename; granting write access to the file alone is insufficient. The sibling credential file, checkout and administrator music root stay read-only. Required writable paths must exist before startup; do not widen them to make a failure disappear. Raw USB/ALSA access remains available: `PrivateDevices=true` would break the hardware.
 
@@ -343,7 +402,7 @@ sudo systemctl status jaapje@production.service --no-pager
 sudo journalctl -u jaapje@production.service -n 50 --no-pager
 ```
 
-With the user present and fresh explicit approval, repeat the selected physical acceptance scenarios using Production state. Its authorized cache may be empty because state is separate. Confirm scheduled cold-start behavior with the SSD mounted and only Production enabled. Do not reboot or play/record audio on an in-use device without arranging it first.
+With the user present and fresh explicit approval, repeat the selected physical acceptance scenarios using Production state. Its authorized cache may be empty because state is separate. Confirm scheduled cold-start behavior with the SSD mounted, readiness enabled and only the Production voice instance enabled. Do not reboot or play/record audio on an in-use device without arranging it first. Record readiness logs, capture success and the actual reboot result; a successful manual readiness run alone does not prove prevention at boot.
 
 ### 2. Routine operation
 
@@ -361,6 +420,39 @@ sudo systemctl start jaapje@production.service
 
 A repeated startup failure eventually hits the restart limit. Inspect the actual cause: missing SSD, credentials, model/quota, USB permissions, firmware/hash/settings or capture/convergence failure need their named remedy. Do not disable safety checks. Internet/requested-or-active-Live failures use the non-resetting two-minute grace/suspension policy; provider authentication, TTS, file and habit errors remain service-local. Restored connectivity never replays instructions or resumes content. There is no UPS: abrupt power loss still risks hardware/filesystem damage even with bounded software checkpoints. Calls, radio, physical controls, offline commands and automatic headphone switching are not installed R1 dependencies.
 
+### 3. Diagnose or explicitly retry hardware readiness
+
+Inspect the shared gate before retrying voice:
+
+```bash
+sudo systemctl status xvf3800-startup.service --no-pager
+sudo journalctl -u xvf3800-startup.service -b --no-pager
+```
+
+`active (exited)` records a successful earlier probe, not continuous hardware
+monitoring. A later runtime capture failure still fails the runtime's read-only
+preflight. A failed gate blocks both voice instances; restarting voice is not a
+remedy for failed hardware readiness. Diagnose lock contention (exit 73), missing
+mount/permissions, pinned binary/firmware/static mismatches, snapshot/restore
+readback errors or final capture failure from its journal. Correct the named
+cause; do not weaken checks or add unattended watchdog resets.
+
+For an explicit new readiness attempt, stop both instances **and all manual audio
+owners** first. If DSP recovery failed, physically power-cycle the microphone as
+described above before this retry; a USB authorization toggle is not a substitute.
+
+```bash
+sudo systemctl stop jaapje@production.service jaapje@testing.service
+sudo systemctl reset-failed xvf3800-startup.service
+sudo systemctl restart xvf3800-startup.service
+sudo systemctl status xvf3800-startup.service --no-pager
+sudo journalctl -u xvf3800-startup.service -b -n 100 --no-pager
+```
+
+This retry starts no voice/cloud process. Only after verified readiness, explicitly
+start the selected voice instance if that is the intended maintenance outcome.
+There is no periodic recovery job or reboot loop.
+
 ## Updates and rollback
 
 The shared checkout/venv must only be changed while **both instances are stopped**. Never run `git pull`, `uv sync` or edit code beneath a live process. Disable Production during the update so an accidental reboot cannot start unaccepted code; promotion re-enables it.
@@ -369,7 +461,7 @@ The shared checkout/venv must only be changed while **both instances are stopped
 
    ```bash
    sudo systemctl disable --now jaapje@production.service
-   sudo systemctl stop jaapje@testing.service
+   sudo systemctl stop jaapje@testing.service xvf3800-startup.service
    cd /home/robert/jaapje
    umask 077
    git rev-parse HEAD > /home/robert/.config/jaapje/previous-release
@@ -389,7 +481,7 @@ The shared checkout/venv must only be changed while **both instances are stopped
    uv sync --locked --dev
    ```
 
-3. Repeat **Testing**, then **Production**. Reinstall/reload the shared unit only if its documented content changed. Production state remains in place; never replace it with Testing state.
+3. Repeat **Common preparation step 5** to install/verify both matching units, reload systemd and explicitly rerun readiness with all audio owners stopped, then **Testing** and **Production**. Do not reuse `active (exited)` readiness from the previous release. Production state remains in place; never replace it with Testing state.
 
 4. If the release fails acceptance, keep both instances stopped and restore the previous code/environment:
 
@@ -408,4 +500,8 @@ The shared checkout/venv must only be changed while **both instances are stopped
      tar -C /mnt/ssd/jaapje -xpf "$BACKUP"
    ```
 
-   Restore the matching supervisor/configuration too if those changed, run the acceptance checks, then repeat the Production promotion, including `enable --now`. Keep the failed state private for diagnosis; remove old backups only under an explicit retention decision.
+   Restore the matching supervisor/configuration too. For a release with boot readiness, repeat **Common preparation step 5** so both matching units are installed/verified, systemd is reloaded and readiness is rerun before acceptance and Production promotion (including `enable --now`). Never leave a new gate pointing at a rolled-back checkout without its startup module.
+
+   If deliberately rolling back to a release that predates this gate, keep all audio owners stopped: reinstall that release's `jaapje@.service`, disable/stop `xvf3800-startup.service`, remove only `/etc/systemd/system/xvf3800-startup.service`, verify the restored voice template and run `systemctl daemon-reload` before its own documented acceptance. This explicitly removes boot recovery as part of the old-release rollback; it is not a way to bypass failed readiness on the current release.
+
+   Keep the failed state private for diagnosis; remove old backups only under an explicit retention decision.

@@ -1,0 +1,34 @@
+[Unit]
+Description=XVF3800 boot-time capture readiness and bounded DSP recovery
+After=sound.target
+RequiresMountsFor=/mnt/ssd
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=robert
+Group=robert
+SupplementaryGroups=audio plugdev
+WorkingDirectory=/home/robert/jaapje
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+ExecStartPre=/usr/bin/mountpoint --quiet /mnt/ssd
+ExecStartPre=/usr/bin/test -w /mnt/ssd/jaapje/audio.lock
+ExecStart=/usr/bin/flock --nonblock --no-fork --conflict-exit-code 73 /mnt/ssd/jaapje/audio.lock /home/robert/jaapje/.venv/bin/python -m jaapje.xvf_startup --xvf-host-path /home/robert/jaapje/tools/xvf3800/xvf_host --tuning-config /home/robert/jaapje/configs/xvf3800-aec.txt
+TimeoutStartSec=90
+KillMode=control-group
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/mnt/ssd/jaapje/audio.lock
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,8 @@
 [Unit]
 Description=Jaapje voice assistant (%i)
 Wants=network-online.target tailscaled.service
-After=network-online.target sound.target tailscaled.service
+Requires=xvf3800-startup.service
+After=network-online.target sound.target tailscaled.service xvf3800-startup.service
 RequiresMountsFor=/mnt/ssd
 StartLimitIntervalSec=60
 StartLimitBurst=5

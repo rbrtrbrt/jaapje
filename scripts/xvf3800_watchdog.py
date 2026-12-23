@@ -20,20 +20,22 @@ Three modes:
 
 ``--reset``
     If the probe fails, additionally attempt recovery: toggle the
-    XVF3800's USB ``authorized`` sysfs file off then on, forcing a full
-    re-enumeration (equivalent to a physical unplug/replug), then re-probe
-    once to confirm. **Needs write access to a root-owned sysfs file** —
-    run this via sudo, or (recommended over a setuid script, since Linux
-    ignores the setuid bit on shell scripts) a narrowly scoped sudoers
-    NOPASSWD entry for exactly this command.
+    XVF3800's USB ``authorized`` sysfs file off then on, forcing USB
+    re-enumeration, then re-probe once to confirm. This does not remove power
+    from the device and is not equivalent to physically unplugging it,
+    especially on a powered hub; a wedged DSP may still need a real power cycle.
+    **Needs write access to a root-owned sysfs file** in a deliberate maintenance
+    window with Jaapje and every other audio owner stopped.
 
 ``--prudent``
-    For unattended scheduling (e.g. a nightly cron/systemd-timer job): probe,
-    then reset only if the probe fails now, or if the last reset (tracked in
+    Maintenance-only age-based reset policy; never schedule unattended alongside
+    the voice runtime. With all audio owners stopped, probe, then reset only if
+    the probe fails now, or if the last reset (tracked in
     ``usb_watchdog.DEFAULT_STATE_PATH``) is older than ``--max-reset-age-days``
     (default 4). A healthy device with no reset on record starts the clock
     rather than resetting immediately — see ``usb_watchdog.should_reset``.
-    Also needs root, same as ``--reset``.
+    Also needs root, same as ``--reset``. This diagnostic tool is separate from
+    the boot-time readiness service and its bounded DSP recovery.
 """
 
 from __future__ import annotations
