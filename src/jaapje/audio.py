@@ -18,7 +18,7 @@ import pyaudio
 from .audio_hifi import HiFiOutput
 from .capture import CaptureBridge, CapturedAudio
 from .config import CAPTURE_FRAME_MS, ConfigurationError, GateConfig
-from .cues import CuePlayer, closing_cue, opening_cue
+from .cues import CUE_HIGH_HZ, CUE_LOW_HZ, CuePlayer, closing_cue, opening_cue
 from .domain import CapturePublishResult, PCMFormat, PlaybackRender
 from .health import FAULT_RECOVERY_SECONDS, MAX_CAPTURE_AGE_MS
 from .playback import InterruptiblePCMBuffer, PlaybackActivity
@@ -207,6 +207,33 @@ def pcm16_rms_dbfs(pcm: bytes) -> float:
         return -120.0
     power = sum(value * value for value in samples) / len(samples)
     return 10 * math.log10(max(power, 1e-12) / (32768**2))
+
+
+class CueNotchFilter:
+    """Attenuate the two known cue frequencies, not whole frames of user speech.
+
+    Two narrow IIR notches, with zeros on the unit circle and poles just
+    inside it at the same angles. Keep state across callbacks, never wakes.
+    This supplements the XVF hardware reference only during tagged overlap.
+    """
+
+    def __init__(self, sample_rate: int) -> None:
+        self._coefficients = tuple(
+            2 * math.cos(math.tau * hz / sample_rate) for hz in (CUE_LOW_HZ, CUE_HIGH_HZ)
+        )
+        self._history = [(0.0, 0.0, 0.0, 0.0)] * 2
+
+    def process(self, pcm: bytes) -> bytes:
+        samples = _little_endian_array("h", pcm)
+        radius = 0.975  # ~128 Hz stop-band width at 16 kHz.
+        for index, coefficient in enumerate(self._coefficients):
+            x1, x2, y1, y2 = self._history[index]
+            for i, x in enumerate(samples):
+                y = radius * (x + coefficient * (y1 - x1) + x2 - radius * y2)
+                x2, x1, y2, y1 = x1, x, y1, y
+                samples[i] = max(-32768, min(32767, round(y)))
+            self._history[index] = x1, x2, y1, y2
+        return _as_little_endian_bytes(samples)
 
 
 class PlaybackSpeechGate:
@@ -1331,12 +1358,7 @@ class AudioHAL:
         return captured
 
     async def play_opening_cue(self, *, timeout: float) -> None:
-        """Play the rising cue on the selected output, then hand capture off.
-
-        Activation-scoped capture is retained by LocalWakeListener. Cue-overlap
-        frames remain bounded and explicitly tagged for off-callback inspection;
-        they are never uploaded as clean user input.
-        """
+        """Acknowledge local wake; capture continues with overlap tagged for filtering."""
         await self._play_cue(self._opening_cue_pcm, opening=True, timeout=timeout)
 
     async def play_closing_cue(self, *, timeout: float) -> None:

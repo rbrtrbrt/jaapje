@@ -193,7 +193,7 @@ The shared file uses systemd-compatible `KEY=value` syntax: no shell `export`, s
 GEMINI_API_KEY="your-Gemini-key"
 PASSEND_LEZEN_EMAIL="your-Passend-Lezen-login"
 PASSEND_LEZEN_PASSWORD="your-Passend-Lezen-password"
-JAAPJE_GEMINI_MODEL="gemini-3.8-live"
+JAAPJE_GEMINI_MODEL="gemini-4-live"
 JAAPJE_ADMIN_INTERFACE="tailscale0"
 JAAPJE_PL_DOWNLOAD_CONDITIONS_ACCEPTED=true
 JAAPJE_PL_OFFLINE_AUTHORIZED=true
@@ -208,6 +208,16 @@ the code and `.env.example` default false. Current approved values are in
 to `/home/robert/.config/jaapje/common.env`.
 
 CLI arguments override environment settings; environment settings override shipped defaults. The checkout-root `.env` does not overwrite an already supplied environment value. Keep credentials, calibration and explicit model selection identical between Testing and Production. Invalid models fail visibly; there is no automatic substitute. Standalone NRC credentials remain separate and are not a daily-paper fallback for R1.
+
+An existing `common.env` model pin overrides the new `gemini-4-live` default. For
+Testing-only qualification while Production is still pinned, a `jaapje@testing.service.d/`
+drop-in named `live-model-trial.conf` with `[Service]` and `UnsetEnvironment=JAAPJE_GEMINI_MODEL`
+lets Testing use the checkout default (ensure `.env` has no model pin either).
+Confirm the selected model in the startup log. Before promotion, set the shared pin
+to the qualified model, remove only that trial drop-in from `/etc/systemd/system/jaapje@testing.service.d/`,
+run `sudo systemctl daemon-reload` and repeat Testing with the shared settings.
+Remove the trial drop-in and reload on rollback too. Roll back the release and model
+pin together: Gemini 3.8 Live lacks the extended voice library required by Tova.
 
 Content tools are installed only when `--data-dir`/`JAAPJE_DATA_DIR` is supplied. The unit supplies the instance root; leaving it unset is the supported wake/time/memory-only development mode. Missing Passend Lezen credentials remain an explicit source-local authentication failure, not anonymous login or a shutdown of music/voice/admin.
 
@@ -226,7 +236,8 @@ Content tools are installed only when `--data-dir`/`JAAPJE_DATA_DIR` is supplied
 
 External narration stays disabled until source rights, Gemini text processing and spending are explicitly authorized. Narration uses only `gemini-3.8-flash-tts`, never a substitute. Download/offline policy values accept explicit `true/false` or `1/0`; invalid policy configuration fails visibly. These gates are not inferred from supplied credentials.
 
-Jaapje conversations and bundled announcements use male **Charon**. Trouw uses
+Jaapje conversations and bundled announcements use female **Tova** (`en-us-tova`).
+Live requests Dutch (`nl-NL`); check pronunciation on the deployed route. Trouw uses
 female **Kore**; NRC uses female **Sulafat**. Canonical publication identity selects
 the fixed newspaper voice; conflicting tool requests and stale cached/restored
 renditions refuse playback rather than silently changing voices. Recorded audiobooks
@@ -366,7 +377,7 @@ sudo systemctl status jaapje@testing.service --no-pager
 sudo journalctl -u jaapje@testing.service -f
 ```
 
-The target runtime starts in local wake listening, not an idle Live connection. Say one continuous “Jaapje, [command]”; the opening cue must not be treated as permission to discard the command already spoken. Stop journal following with Ctrl+C without stopping the service.
+The target runtime starts in local wake listening, not an idle Live connection. Say one continuous “Jaapje, [command]” without pausing for the rising acknowledgement. `Wektoon` reports request and callback completion times from detection, not acoustic arrival. For a repeat request check `Activatie afgebroken` or `Activatie mislukt`. Wait for `Lokaal luisteren naar Jaapje` after local feedback before the next independent trial. Stop journal following with Ctrl+C without stopping the service.
 
 Use the single-owner acceptance gates rather than declaring success from a device list:
 

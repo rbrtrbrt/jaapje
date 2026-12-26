@@ -42,7 +42,7 @@ class Detector:
     def close(self): pass
 
 
-def test_idle_stays_local_then_one_wake_uses_male_voice_for_multiple_turns_and_explicit_end(monkeypatch):
+def test_idle_stays_local_then_one_wake_uses_assistant_voice_for_multiple_turns_and_explicit_end(monkeypatch):
     async def run():
         hal = HAL()
         host = ContentHost()
@@ -96,7 +96,8 @@ def test_idle_stays_local_then_one_wake_uses_male_voice_for_multiple_turns_and_e
             assert len(opened) == 1
             speech = configs[0].speech_config
             assert speech is not None
-            assert speech.voice_config.prebuilt_voice_config.voice_name == "Charon"
+            assert speech.language_code == "nl-NL"
+            assert speech.voice_config.prebuilt_voice_config.voice_name == "en-us-tova"
             assert len(responses) == 1
             assert hal.events.index('closing') < hal.events.index('sdk_closed')
             assert uploaded[:2] == [frame(10, 10000).chunk.data, frame(11, 12000).chunk.data]
@@ -106,6 +107,75 @@ def test_idle_stays_local_then_one_wake_uses_male_voice_for_multiple_turns_and_e
             agent.request_shutdown()
             await asyncio.wait_for(task, 2)
             await agent.shutdown()
+    asyncio.run(run())
+
+
+def test_acknowledgement_precedes_quiet_and_slow_setup_and_preserves_overlapping_command(monkeypatch):
+    from dataclasses import replace
+
+    from jaapje.audio import PlaybackSpeechGate
+
+    async def run():
+        hal = HAL()
+        heard = asyncio.Event()
+        connect = asyncio.Event()
+        uploaded = []
+        complete = asyncio.Event()
+
+        async def acknowledge(**kwargs):
+            heard.set()
+
+        hal.play_opening_cue = acknowledge
+        agent = JaapjeAgent(hal, ToolRegistry(), "test", detector=Detector(),
+                            gate=PlaybackSpeechGate())
+
+        class Session:
+            async def send_realtime_input(self, *, audio):
+                uploaded.append(audio.data)
+                if len(uploaded) == 14:
+                    complete.set()
+
+            async def receive(self):
+                await asyncio.Event().wait()
+                yield
+
+        class Client:
+            def __init__(self, **kwargs):
+                self.aio = SimpleNamespace(live=SimpleNamespace(connect=self.open), aclose=self.aclose)
+
+            @asynccontextmanager
+            async def open(self, **kwargs):
+                await connect.wait()
+                yield Session()
+
+            async def aclose(self): pass
+            def close(self): pass
+
+        monkeypatch.setattr(runtime.genai, "Client", Client)
+        task = asyncio.create_task(agent.run_session())
+        try:
+            hal.capture.put_nowait(frame(0, 9000))  # Earlier, unrelated room speech.
+            for n in range(1, 11):
+                hal.capture.put_nowait(frame(n))
+                await asyncio.sleep(.003)
+            hal.capture.put_nowait(frame(11, 10000))
+            await asyncio.wait_for(heard.wait(), 1)  # No silence or Live connection yet.
+            for n, level in [(12, 7000), (13, 800)]:
+                hal.capture.put_nowait(replace(frame(n, level), cue_overlap=True, playback_active=True))
+            hal.capture.put_nowait(frame(14, 5000))
+            for n in range(15, 25):
+                hal.capture.put_nowait(frame(n))
+            connect.set()
+            await asyncio.wait_for(complete.wait(), 1)
+            assert uploaded[0] == frame(11, 10000).chunk.data
+            for pcm, level in zip(uploaded[1:3], (7000, 800), strict=True):
+                assert abs(int.from_bytes(pcm[-2:], "little", signed=True) - level) < level * .05
+            assert uploaded[3:] == [frame(14, 5000).chunk.data] + [bytes(1280)] * 10
+        finally:
+            agent.request_shutdown()
+            await asyncio.wait_for(task, 2)
+            await agent.shutdown()
+
     asyncio.run(run())
 
 

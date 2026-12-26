@@ -776,8 +776,8 @@ async def _run(args: argparse.Namespace) -> None:
         service_info = await asyncio.to_thread(capture_service_info, Path(__file__).resolve().parents[2])
         console.write(
             "\n=== Jaapje — Spraakgestuurd ===\n"
-            "Zeg Jaapje om een gesprek te beginnen. Alleen na de stijgende toon is de "
-            "verbinding klaar; na de dalende toon luistert Jaapje weer lokaal. Ctrl+C stopt."
+            "Zeg Jaapje en stel meteen je vraag. De stijgende toon bevestigt dat Jaapje "
+            "je heeft gehoord. De dalende toon sluit het gesprek af. Ctrl+C stopt."
         )
         async def admin_progress_snapshot() -> dict[str, Any]:
             if content is None:

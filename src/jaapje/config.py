@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CAPTURE_FRAME_MS = 40
-JAAPJE_VOICE = "Charon"
+JAAPJE_VOICE = "en-us-tova"
 TROUW_VOICE = "Kore"
 NRC_VOICE = "Sulafat"
 

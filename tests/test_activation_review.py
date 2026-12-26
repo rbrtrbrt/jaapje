@@ -188,6 +188,7 @@ def test_interrupted_transcription_tail_cannot_hold_conversation_or_capture_shut
     async def run():
         pa = SimulatedPortAudio()
         agent = make_agent(monkeypatch, pa)
+        agent.hal.config.frames_per_buffer = 640
         agent.inactivity_seconds = .03
         records = []
         closed = []

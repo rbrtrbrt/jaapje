@@ -115,19 +115,21 @@ async def trigger_wake(agent: JaapjeAgent, pa: SimulatedPortAudio) -> None:
     assert isinstance(detector, TriggerDetector)
     processed = asyncio.Event()
     loop = asyncio.get_running_loop()
-    detector.on_processed = lambda: loop.call_soon_threadsafe(processed.set)
-    try:
-        for pcm in [bytes(1280)] * 10 + [b"\x10\x27" * 640]:
-            processed.clear()
-            hardware = b"".join(b"\x00\x00" + pcm[n:n+2] for n in range(0, len(pcm), 2))
-            stream.callback(hardware, 640, {}, 0)
-            await asyncio.wait_for(processed.wait(), 1)
-        detector.on_processed = None
+    # Keep manual cue clocks in charge of rendering: these injected mic
+    # callbacks must not also render part of the immediate acknowledgement.
+    async with agent.activation_lock:
+        detector.on_processed = lambda: loop.call_soon_threadsafe(processed.set)
+        try:
+            for pcm in [bytes(1280)] * 10 + [b"\x10\x27" * 640]:
+                processed.clear()
+                hardware = b"".join(b"\x00\x00" + pcm[n:n+2] for n in range(0, len(pcm), 2))
+                stream.callback(hardware, 640, {}, 0)
+                await asyncio.wait_for(processed.wait(), 1)
+        finally:
+            detector.on_processed = None
         for _ in range(10):
             stream.callback(bytes(2560), 640, {}, 0)
             await asyncio.sleep(.002)
-    finally:
-        detector.on_processed = None
 
 
 

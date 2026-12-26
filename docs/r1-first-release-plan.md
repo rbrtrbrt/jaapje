@@ -22,9 +22,9 @@ Use [DEPLOYMENT.md](../DEPLOYMENT.md) for installation/backup/promotion commands
 
 ### Agreed configuration, not new questions
 
-Jaapje conversation and all five local announcements use **Charon (male)**; Trouw narration uses **Kore**; NRC narration uses **Sulafat**. Book recordings keep their original narrator. All three download/offline/private-text-TTS authorization gates have been approved; verify their private deployment settings rather than asking for approval again. New installations still default to denied.
+Jaapje conversation and all five local announcements use **Tova (female)**; Trouw narration uses **Kore**; NRC narration uses **Sulafat**. Book recordings keep their original narrator. All three download/offline/private-text-TTS authorization gates have been approved; verify their private deployment settings rather than asking for approval again. New installations still default to denied.
 
-The accepted wake limitation is a bounded, known-start, silence-delimited utterance that may include the keyword, **not a claimed exact post-keyword cut**. Uncertain/overflow/cue-overlap capture must request repetition, never silently send a truncated command. Record this accepted deviation against #69; it does not waive actual wake, interruption or no-preactivation-upload qualification. Lost/failed activation drops pending starts; restored connectivity requires a fresh explicit request. Direct NRC tools/RSS are not a voice fallback.
+The accepted wake limitation is a bounded, known-start, silence-delimited utterance that may include the keyword, **not a claimed exact post-keyword cut**. An ambiguous start, missing frames or overflow must request repetition, never silently send a truncated command. Record this accepted deviation against #69; it does not waive actual wake, interruption or no-preactivation-upload qualification. Lost/failed activation drops pending starts; restored connectivity requires a fresh explicit request. Direct NRC tools/RSS are not a voice fallback.
 
 ## Evidence and release decision
 
@@ -97,7 +97,7 @@ uv run python -m jaapje.test_wake_word_cached
 
 **Owner:** operator listening, agent-assisted. **Issues:** #74, #75, #77, #78, #80, #92.
 
-- [ ] Start low, then use the intended deployed level. Hear an ordinary Charon conversational reply, Trouw/Kore and NRC/Sulafat articles, and the recorded book narrator. Confirm intelligibility and distinguishable paper voices; a successful API request alone is insufficient.
+- [ ] Start low, then use the intended deployed level. Hear an ordinary Tova conversational reply, Trouw/Kore and NRC/Sulafat articles, and the recorded book narrator. Confirm Dutch pronunciation, intelligibility and distinguishable paper voices; a successful API request alone is insufficient.
 - [ ] Run confirmed speech and hi-fi diagnostics, once per route. Verify intended device, stop/max-duration behavior and silence after cancellation. Page load/reload must be silent. Busy conversation/cues must refuse a competing test; diagnostics pause content and leave it paused. No missing-DAC fallback and no AEC-convergence credit from diagnostics.
 - [ ] Verify supported reading speed endpoints and an intermediate value without pitch distortion, source-aligned navigation and independent music level. Requests outside 0.5–2.0x require correction, not silent clamping.
 - [ ] Set shared speech/reading volume and a different music attenuation; restart and verify both remembered values. Music default is 50/100 and never amplifies beyond source. Check protected preference validation before any audible side effect.
@@ -111,7 +111,7 @@ uv run python -m jaapje.test_wake_word_cached
 
 Repeat the sequence from idle, a book, Trouw, NRC and music; keep source identity/position/queue evidence:
 
-- [ ] Say one continuous **“Jaapje, …”** command without waiting for the beep. Content pauses locally before cloud setup; one activation opens at most one conversation. Normal commands survive connection/cue delay without silent truncation. Deliberate uncertain/cue-overlap/overflow cases give the agreed repeat/incomplete feedback and send no stale command later.
+- [ ] Say one continuous **“Jaapje, …”** command without waiting for the beep. Content pauses locally before cloud setup; one activation opens at most one conversation. The beep acknowledges detection promptly. Speech before, during and immediately after it survives connection delay without truncation or duplication. Deliberate ambiguous-start, capture-gap and overflow cases give repeat feedback and send no stale command later.
 - [ ] Speak several healthy followups without another wake word. Check rising/falling cues and end by explicit goodbye, authorized content start, and 30 seconds without user speech **after actual reply playback ends**. Long queued/playing replies and foreground tools must not trigger early timeout; accepted background jobs need not keep the session open.
 - [ ] Bare “Jaapje” offers resume and waits. Decline, remain silent, ask an unrelated question, browse or edit the queue: nothing resumes automatically. Generic continue uses last active/explicitly selected source, not the most recently browsed result; ambiguity clarifies.
 - [ ] Explicitly resume the exact paused item. Switch sources, finish the Live connection and verify SDK cleanup does not erase newly authorized content. Failed/closing-cue/unsafe-cleanup activation must drop pending starts.
@@ -171,12 +171,12 @@ This is a known risk: historical isolated short “Stop” did not by itself sup
 
 Use Gemini-only blocking while keeping the tailnet available for admin checks; separately test real Internet loss without assuming remote admin remains reachable. Do not firewall away the only recovery path.
 
-- [ ] Start a qualifying failure, record **first detected failure** separately from cable/firewall time, and recover before two minutes. Repeated/flapping failures must not reset the monotonic deadline. Already unpaused local audio can continue; wake pauses immediately. A failed activation gets one short Charon grace message; passive failure does not interrupt content for that message. No lost/restored pair if recovery completes within grace.
+- [ ] Start a qualifying failure, record **first detected failure** separately from cable/firewall time, and recover before two minutes. Repeated/flapping failures must not reset the monotonic deadline. Already unpaused local audio can continue; wake pauses immediately. A failed activation gets one short Tova grace message; passive failure does not interrupt content for that message. No lost/restored pair if recovery completes within grace.
 - [ ] Repeat past **two minutes** in idle and actual book/paper/music routes. Preserve exact checkpoint, fence stale starts, then require **two seconds of actual output silence before** the one prerecorded lost-service message. Verify heard wording/voice/level; no cloud TTS dependency.
 - [ ] While suspended, spoken instructions/content starts are refused and not retained. Reachable Dashboard/logs/memory/mission, explicit diagnostics and safe restart remain usable without re-enabling voice/content. Source-local errors alone do not enter global suspension.
 - [ ] Observe recovery probes during grace and suspension: no microphone/cues/prewarming, actual bounded Live setup then closure, shared activation ownership; intervals start at 5 seconds and back off to 60 seconds, 15-second attempt timeout. Network-only success must not declare Live restored.
-- [ ] Restore required Live connectivity. Hear one Charon restored announcement, then local listening only. Everything stays paused; failed/lost activation, old tool/job starts and unavailable-time commands never replay. A fresh explicit request is required.
-- [ ] Verify the Charon repeat/incomplete announcements through the agreed overlong/uncertain/cue cases too. Check cancellation/shutdown cannot produce late warnings or a second probe/session owner.
+- [ ] Restore required Live connectivity. Hear one Tova restored announcement, then local listening only. Everything stays paused; failed/lost activation, old tool/job starts and unavailable-time commands never replay. A fresh explicit request is required.
+- [ ] Verify the Tova repeat/incomplete announcements through the agreed overlong/uncertain/cue cases too. Check cancellation/shutdown cannot produce late warnings or a second probe/session owner.
 
 **Pass:** observed deployed audio, connection and send behavior matches the policy; fake clocks alone do not close this gate.
 

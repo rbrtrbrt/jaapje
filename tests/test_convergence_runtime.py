@@ -537,9 +537,12 @@ agent.JaapjeAgent.set_input_device = lambda self, _: self.hal.set_input_device(1
 agent.JaapjeAgent.set_output_device = lambda self, _: self.hal.set_output_device(1)
 original_run = agent.JaapjeAgent.run_session
 async def run_local(self):
+    clock = asyncio.create_task(render_cues(pa, hal))
     wake = asyncio.create_task(trigger_wake(self, pa))
     try: await original_run(self)
-    finally: await wake
+    finally:
+        clock.cancel()
+        await wake
 agent.JaapjeAgent.run_session = run_local
 m.CachedLiveKitWakeWordDetector = lambda **kw: TriggerDetector()
 class Session:
@@ -554,7 +557,6 @@ class Client:
     def __init__(self, **kw):
         self.aio=SimpleNamespace(live=SimpleNamespace(connect=lambda **kw:self), aclose=self.aclose)
     async def __aenter__(self):
-        self.clock = asyncio.create_task(render_cues(pa, hal))
         return Session()
     async def __aexit__(self, *args): pass
     async def aclose(self): pass

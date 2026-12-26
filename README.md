@@ -27,7 +27,7 @@ Phone calls, radio, physical controls and final on-device wake/reading/music/AEC
 ## Tech stack
 
 - **Python 3.14**, single-process production runtime — no TypeScript, no Bun, no separate services. Vendored examples may contain other languages.
-- [`google-genai`](https://pypi.org/project/google-genai/) 2.x for the Gemini Live API (`gemini-3.8-live` by default), bidirectional audio + tool calling over one WebSocket session.
+- [`google-genai`](https://pypi.org/project/google-genai/) 2.x for the Gemini Live API (`gemini-4-live` by default), bidirectional audio + tool calling over one WebSocket session.
 - `pyaudio` for audio I/O, `livekit-wakeword` (ONNX, conv-attention) for local wake word detection.
 - `httpx` for Passend Lezen, authorized headless Chromium for Dedicon reader text, `mutagen` for local music tags, and `ffmpeg`/`ffprobe` for local media. The standalone NRC binding retains `curl-cffi`, `selectolax`, JSON Schema and Poppler validation.
 - `uv` for dependency management, `ruff` for lint/format, `pyright` (strict mode) for type checking, [Task](https://taskfile.dev) as the command runner.
@@ -56,16 +56,16 @@ Path overrides must reference the identical qualified frontend binary; cached
 detection checks its SHA-256 before creating ONNX sessions. A different frontend
 requires explicit parity/recall requalification, not a silent replacement.
 
-`--model` selects the Gemini Live model, overriding `JAAPJE_GEMINI_MODEL` in the environment or `.env`. Unset uses `gemini-3.8-live`. Startup logs the selected model and installed SDK version; rejected model/access/configuration stops with an error, never a fallback. Tools explicitly use blocking execution on both models.
+`--model` selects the Gemini Live model, overriding `JAAPJE_GEMINI_MODEL` in the environment or `.env`. Unset uses `gemini-4-live`. Startup logs the selected model and installed SDK version; rejected model/access/configuration stops with an error, never a fallback. Jaapje uses [Gemini 4 Live's default fast mode](https://aistudio.google.com/docs/models/gemini-4-live#migrating) for blocking tools.
 
 ```bash
-# Default Gemini 3.8
+# Default Gemini 4 Live
 task start -- --input-device XVF3800 --output-device XVF3800
-# Explicit rollback to the previous model, overriding .env
-task start -- --model gemini-3.1-flash-live-preview --input-device XVF3800 --output-device XVF3800
+# Override an older model pin in .env
+task start -- --model gemini-4-live --input-device XVF3800 --output-device XVF3800
 ```
 
-The [Gemini 3.8 spike findings](docs/spike-35-gemini-38-findings.md) record SDK/access compatibility, pricing, real-device comparisons, and limits. Gemini 3.8 became the default by explicit operator decision after the trial. Both models overflowed playback storage during long replies, and 3.8 misstated a returned time in one trial. These remain evaluation concerns; the default change does not establish production qualification.
+The [Gemini 3.8 spike findings](docs/spike-35-gemini-38-findings.md) compare older models, not Gemini 4 Live. Repeat acoustic acceptance before promotion. For time questions Jaapje supplies the exact Dutch wording in Europe/Amsterdam time; check the spoken answer against the tool result.
 
 Capture is process-owned: it continues locally while idle or playing content, without an idle Live session or microphone upload. Wake pauses content before cloud setup. Failed/lost Live ends that interaction without request replay; fresh activation is required after availability returns. Shared-device capture/output uses one duplex stream; unsafe teardown refuses reuse until restart.
 
@@ -75,13 +75,16 @@ Model playback uses `--playback-prebuffer-ms 800` by default, independently of t
 
 Static XVF3800 preflight validates configuration, not filter convergence. The process monitor counts only emitted model audio across activations; cues, announcements, reading and music never warm it up. See [live AEC convergence](docs/issue-34-runtime-operations.md#issue-37-live-aec-convergence).
 
-Jaapje uses the male **Charon** voice for conversations and all prerecorded system
-announcements. Newspaper narration uses distinct voices: **Kore** for Trouw and
+Jaapje uses the female **Tova** voice (`en-us-tova`) for conversations and all
+prerecorded system announcements. Live speech is set to Dutch (`nl-NL`).
+Tova requires the [extended voice library](https://aistudio.google.com/docs/live-api/capabilities#change-voice-and-language);
+switching only the model back to Gemini 3.8 Live is not a supported rollback.
+Newspaper narration uses distinct voices: **Kore** for Trouw and
 **Sulafat** for NRC (both female). Publication identity determines the narrator;
 the assistant voice is reserved rather than reused. Audiobooks keep their original
 recorded narrator. Voice/model fallback is not automatic.
 
-A rising two-note cue follows connection readiness and initial-command quiet; a falling cue ends the interaction after allowed model drain. A continuous wake utterance is retained only when its silence-delimited beginning is known, capped at 20 seconds. The classifier has no keyword endpoint: exact post-keyword isolation and speech during cues are **not qualified**. Uncertain overlap or overflow refuses upload and requests repetition locally. Opening cue failure within the two-second bound remains fatal. See [activation/outage lifecycle and limits](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle).
+Say **“Jaapje, hoe laat is het?”** in one breath. The rising beep acknowledges a local wake, not a ready connection. Keep speaking through it. The falling cue ends the interaction after allowed model drain. Capture retains a bounded wake utterance (up to 20 seconds) including the wake word. An unknown start, missing frames or overflow triggers a local repeat request. Opening cue failure within the two-second bound remains fatal. See [activation/outage lifecycle and limits](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle).
 
 Capture buffers now contain 640 samples at 16 kHz (40 ms), matching the speech gate's calibrated frame duration. The gate retains the unchanged -26 dBFS / 600 ms window / 280 ms active / 800 ms pre-roll defaults. When the gate confirms speech during playback, Jaapje clears its playback queue locally instead of waiting for Gemini's interruption event. Its confirmation log reports captured PCM duration, **not** speech-onset-to-speaker-silence latency. **Known limit:** a short interjection such as “Stop” is too brief for the gate. In the measured trial, Jaapje stopped about 1.3 s after speech began. See [timing correction and trial results](docs/issue-34-runtime-operations.md#issue-36-capturegate-duration-correction) and [issue #36](../../issues/36).
 

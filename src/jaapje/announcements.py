@@ -38,8 +38,7 @@ TEXT: Mapping[AnnouncementKind, str] = {
         "De verbinding is weer hersteld. Zeg Jaapje als je me nodig hebt."
     ),
     AnnouncementKind.REPEAT: (
-        "Ik kon je opdracht niet goed bewaren. Zeg opnieuw Jaapje, wacht op de toon "
-        "en herhaal je vraag."
+        "Sorry, dat ging niet goed. Zeg nog eens Jaapje en herhaal je vraag."
     ),
     AnnouncementKind.MUSIC_INCOMPLETE: (
         "Deze selectie is niet compleet. Ik speel de beschikbare nummers."

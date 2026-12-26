@@ -184,8 +184,7 @@ def test_blocked_output_fails_closed_and_releases_session_resources(monkeypatch)
             assert "opening_cue_failure" in rig.agent.health_snapshot()["faults"]
             assert rig.agent.health_snapshot()["connection"] != "listening"
             assert rig.agent.health_snapshot()["audio"]["closing_cues"] == 0
-            assert rig.sessions[0].capture == []
-            assert len(rig.clients) == 1
+            assert not rig.clients and not rig.sessions
             rig.assert_released()
         finally:
             await rig.close()
@@ -229,7 +228,7 @@ def test_operator_stop_during_opening_cue_ends_wait_promptly_without_closing_cue
             assert not rig.agent.hal._cues.pending
             assert rig.agent.health_snapshot()["faults"] == []
             assert rig.agent.health_snapshot()["audio"]["closing_cues"] == 0
-            assert rig.sessions[0].capture == []
+            assert not rig.clients and not rig.sessions
             rig.assert_released()
             await rig.agent.shutdown()
         finally:
@@ -270,9 +269,12 @@ agent.JaapjeAgent.set_input_device = lambda self, _: self.hal.set_input_device(1
 agent.JaapjeAgent.set_output_device = lambda self, _: self.hal.set_output_device(1)
 original_run = agent.JaapjeAgent.run_session
 async def run_local(self):
+    clock = asyncio.create_task(render_cues(pa, hal))
     wake = asyncio.create_task(trigger_wake(self, pa))
     try: await original_run(self)
-    finally: await wake
+    finally:
+        clock.cancel()
+        await wake
 agent.JaapjeAgent.run_session = run_local
 m.CachedLiveKitWakeWordDetector = lambda **kw: TriggerDetector()
 class Session:
@@ -286,7 +288,6 @@ class Client:
     def __init__(self, **kw):
         self.aio = SimpleNamespace(live=SimpleNamespace(connect=lambda **kw: self), aclose=self.aclose)
     async def __aenter__(self):
-        self.clock = asyncio.create_task(render_cues(pa, hal))
         return Session()
     async def __aexit__(self, *args): pass
     async def aclose(self): pass

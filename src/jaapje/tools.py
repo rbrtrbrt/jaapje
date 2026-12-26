@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from google.genai import types
 
@@ -58,7 +59,8 @@ def declarations() -> list[types.Tool]:
                     description=(
                         "Geeft de huidige datum en tijd. Gebruik deze functie wanneer "
                         "de gebruiker vraagt hoe laat het is, welke dag het is, "
-                        "of naar de datum vraagt."
+                        "of naar de datum vraagt. Lees alleen de gevraagde zin(nen) "
+                        "letterlijk voor. Reken de tijd niet om en rond niet af."
                     ),
                 ),
                 types.FunctionDeclaration(
@@ -239,9 +241,52 @@ def declarations() -> list[types.Tool]:
     ]
 
 
+_AMSTERDAM = ZoneInfo("Europe/Amsterdam")
+_WEEKDAYS = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
+_MONTHS = (
+    "januari", "februari", "maart", "april", "mei", "juni",
+    "juli", "augustus", "september", "oktober", "november", "december",
+)
+_NUMBERS = (
+    "nul", "één", "twee", "drie", "vier", "vijf", "zes", "zeven",
+    "acht", "negen", "tien", "elf", "twaalf", "dertien", "veertien",
+)
+_DAYPARTS = ("'s nachts", "'s ochtends", "'s middags", "'s avonds")
+
+
+def _spoken_time(hour: int, minute: int) -> str:
+    # Dutch "half acht" names the upcoming hour. Match the daypart to that
+    # hour too, e.g. 23:55 is "vijf voor twaalf 's nachts".
+    named_hour = (hour + (minute > 15)) % 24
+    name = _NUMBERS[named_hour % 12 or 12]
+    if minute == 0:
+        phrase = f"{name} uur"
+    elif minute == 30:
+        phrase = f"half {name}"
+    else:
+        if minute <= 15:
+            distance, relation = minute, "over"
+        elif minute < 30:
+            distance, relation = 30 - minute, "voor half"
+        elif minute < 45:
+            distance, relation = minute - 30, "over half"
+        else:
+            distance, relation = 60 - minute, "voor"
+        match distance:
+            case 1:
+                amount = "één minuut"
+            case 15:
+                amount = "kwart"
+            case _:
+                amount = _NUMBERS[distance]
+        phrase = f"{amount} {relation} {name}"
+    return f"{phrase} {_DAYPARTS[named_hour // 6]}"
+
+
 def get_time(_args: dict[str, Any], _context: CallContext) -> str:
-    now = datetime.now()
-    return f"Het is vandaag {now:%A %d %B}, {now:%H:%M} uur."
+    now = datetime.now(_AMSTERDAM)
+    date = f"{_WEEKDAYS[now.weekday()]} {now.day} {_MONTHS[now.month - 1]} {now.year}"
+    return f"Vandaag is het {date}. Het is {_spoken_time(now.hour, now.minute)}."
 
 
 def _set_preference(memory: MemoryWorker) -> ToolHandler:

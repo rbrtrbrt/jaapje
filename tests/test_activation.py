@@ -108,12 +108,12 @@ def test_ambiguous_wake_boundary_never_authorizes_earlier_audio():
     asyncio.run(run())
 
 
-def test_cue_energy_uncertainty_aborts_retention_instead_of_uploading_echo():
+def test_cue_overlap_retains_speech_while_attenuating_the_two_notes():
     from dataclasses import replace
 
-    import pytest
+    import numpy as np
 
-    from jaapje.activation import CommandUnavailableError
+    from jaapje.cues import opening_cue
 
     async def run():
         incoming = asyncio.Queue()
@@ -129,12 +129,63 @@ def test_cue_energy_uncertainty_aborts_retention_instead_of_uploading_echo():
                 await asyncio.sleep(.002)
             await incoming.put(frame(10, 10000))
             listener.activate(await asyncio.wait_for(listener.wait_wake(), 1))
-            await incoming.put(replace(frame(11, 12000), cue_overlap=True))
-            await asyncio.sleep(.01)
-            with pytest.raises(CommandUnavailableError, match="cue"):
-                await listener.receive()
+            cue = np.frombuffer(opening_cue(16000), dtype="<i2")
+            # Delayed cue echo, once alone and once over speech-band energy.
+            echo = np.pad(cue, (1100, 820)).astype(float)
+            voice = 6000 * np.sin(2 * np.pi * 300 * np.arange(len(echo)) / 16000)
+            voice[len(echo) // 2:] = 0
+            mixed = (voice + echo).astype("<i2").reshape(-1, 640)
+            for n, samples in enumerate(mixed, 11):
+                item = frame(n)
+                incoming.put_nowait(replace(item, chunk=replace(item.chunk, data=samples.tobytes()),
+                                             cue_overlap=True, playback_active=True))
+            incoming.put_nowait(frame(19, 3000))
+            async with asyncio.timeout(1):
+                retained = [await listener.receive() for _ in range(10)]
+            assert [item.chunk.sequence for item in retained] == list(range(10, 20))
+            assert retained[0].chunk.data == frame(10, 10000).chunk.data
+            assert retained[-1].chunk.data == frame(19, 3000).chunk.data
+            audio = np.frombuffer(b"".join(x.chunk.data for x in retained[1:-1]), dtype="<i2")
+            assert np.corrcoef(voice[:2560], audio[:2560])[0, 1] > .95
+            assert np.std(audio[2800:]) < np.std(echo[2800:]) * .15
         finally:
             await listener.close()
+    asyncio.run(run())
+
+
+def test_noise_only_positive_after_release_does_not_prompt_or_mask_the_next_wake():
+    async def run():
+        incoming = asyncio.Queue()
+
+        class Detector:
+            def process(self, pcm):
+                return 0 if struct.unpack_from("<h", pcm)[0] in (120, 10000) else -1
+            def reset(self): pass
+            def close(self): pass
+
+        listener = LocalWakeListener(incoming.get, Detector(), threshold_dbfs=-26)
+        listener.start()
+        try:
+            for n in range(10):
+                incoming.put_nowait(frame(n))
+                await asyncio.sleep(.003)
+            incoming.put_nowait(frame(10, 10000))
+            listener.activate(await asyncio.wait_for(listener.wait_wake(), 1))
+            listener.release()
+            for n in range(11, 24):
+                incoming.put_nowait(frame(n, 100))
+                await asyncio.sleep(.003)
+            # Detector positive at the room floor, followed immediately by
+            # a real wake. Evaluate each against its own capture window.
+            incoming.put_nowait(frame(24, 120))
+            incoming.put_nowait(frame(25, 10000))
+            wake = await asyncio.wait_for(listener.wait_wake(), 1)
+            assert (wake.start, wake.detected) == (25, 25)
+            listener.activate(wake)
+            assert [x.chunk.sequence for x in listener.recording_preroll()] == [25]
+        finally:
+            await listener.close()
+
     asyncio.run(run())
 
 

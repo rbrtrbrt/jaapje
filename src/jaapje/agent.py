@@ -47,7 +47,7 @@ from .transcript import ConversationTranscript, ToolOutcome
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "gemini-3.8-live"
+DEFAULT_MODEL = "gemini-4-live"
 CUE_TIMEOUT_SECONDS = 2.0
 """Bound for rendering a 200 ms listening cue; a silent output path fails closed."""
 
@@ -249,6 +249,7 @@ class JaapjeAgent:
         try:
             while not self._shutdown:
                 self.health.connection("local_listening")
+                logger.info("[Jaapje] Lokaal luisteren naar Jaapje")
                 wake_task = asyncio.create_task(self.listener.wait_wake(), name="wake-wait")
                 stop_task = asyncio.create_task(self._stop.wait(), name="wake-stop")
                 try:
@@ -290,7 +291,7 @@ class JaapjeAgent:
         try:
             self.listener.activate(wake)
             self._begin_recording()
-            connection = asyncio.create_task(self._connection(), name="activated-live")
+            connection = asyncio.create_task(self._connection(wake), name="activated-live")
             stopped = asyncio.create_task(self._stop.wait(), name="activation-stop")
             done, _ = await asyncio.wait(
                 (connection, stopped), return_when=asyncio.FIRST_COMPLETED
@@ -313,13 +314,14 @@ class JaapjeAgent:
                     finally:
                         self.host.announcement_rendered(ticket, kind, success=success)
             lost = self._shutdown or self._closing_cue_failed
-        except CommandUnavailableError:
+        except CommandUnavailableError as error:
+            logger.warning("[Jaapje] Activatie afgebroken: %s", error)
             recording_outcome = "incomplete"
             self._begin_recording(retained=False)
             self.health.fault("activation_input_unavailable")
             if self.repeat_guidance is not None:
                 await self.repeat_guidance()
-        except Exception:
+        except Exception as error:
             recording_outcome = "failed"
             self.health.increment("session_failures")
             if self._shutdown:
@@ -332,6 +334,7 @@ class JaapjeAgent:
                 )
             else:
                 self.health.fault("activation_failure")
+                logger.warning("[Jaapje] Activatie mislukt (%s)", type(error).__name__)
                 if self.repeat_guidance is not None:
                     await self.repeat_guidance()
         finally:
@@ -559,13 +562,13 @@ class JaapjeAgent:
                 raise ConnectionError("service suspended")
             await asyncio.sleep(0.02)
 
-    async def _live_config(self) -> types.LiveConnectConfig:
-        instruction = await self.system_instruction()
+    def _live_config(self, instruction: str) -> types.LiveConnectConfig:
         return types.LiveConnectConfig(
             response_modalities=[types.Modality.AUDIO],
             tools=[*declarations(), *host_declarations(), *self.extra_declarations],
             system_instruction=types.Content(parts=[types.Part.from_text(text=instruction)]),
             speech_config=types.SpeechConfig(
+                language_code="nl-NL",
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=JAAPJE_VOICE),
                 ),
@@ -583,8 +586,7 @@ class JaapjeAgent:
             ),
         )
 
-    async def _connection(self) -> None:
-        config = await self._live_config()  # local storage errors are NOT outages
+    async def _connection(self, wake: Wake) -> None:
         client: Any = None
         session_cm: Any = None
         entered = False
@@ -604,8 +606,34 @@ class JaapjeAgent:
         if self.gate is not None:
             self.gate.reset()
         try:
+            # Acknowledge local detection, not cloud readiness. The capture
+            # pump keeps the command through the cue and connection setup.
+            cue_start = time.monotonic()
             try:
-                client = genai.Client(api_key=self.api_key)
+                await self.hal.play_opening_cue(timeout=CUE_TIMEOUT_SECONDS)
+            except Exception:
+                self.health.fault("opening_cue_failure")
+                audio_failed = True
+                raise
+            listening = True
+            logger.info(
+                "[Jaapje] Wektoon: aanvraag %.0f ms, voltooid %.0f ms na detectie",
+                1000 * (cue_start - wake.detected_at), 1000 * (time.monotonic() - wake.detected_at),
+            )
+            # Cold SDK schema and HTTP client construction can jointly stall
+            # the event loop for the entire eight-frame capture bridge.
+            instruction = await self.system_instruction()
+            config = await asyncio.to_thread(self._live_config, instruction)
+            if self.listener is not None:
+                self.listener.check()
+            try:
+                creating = asyncio.create_task(asyncio.to_thread(genai.Client, api_key=self.api_key))
+                try:
+                    client = await asyncio.shield(creating)
+                except asyncio.CancelledError:
+                    # Take ownership for cleanup even when stop races construction.
+                    client = await creating
+                    raise
                 session_cm = client.aio.live.connect(model=self.model, config=config)
                 async with asyncio.timeout(15.0):
                     session = await session_cm.__aenter__()
@@ -630,18 +658,6 @@ class JaapjeAgent:
                     await self.listener.wait_initial_quiet()
                 except TimeoutError:
                     raise CommandUnavailableError("initial utterance exceeded 20 seconds") from None
-            try:
-                await self.hal.play_opening_cue(timeout=CUE_TIMEOUT_SECONDS)
-            except Exception:
-                self.health.fault("opening_cue_failure")
-                audio_failed = True
-                raise
-            listening = True
-            # Let the capture pump consume the final cue-overlap evidence before
-            # any retained input can reach the wire.
-            await asyncio.sleep(0)
-            if self.listener is not None:
-                self.listener.check()
             self._initial_command = True
             self._initial_command_through = (
                 self.listener.retained_through if self.listener is not None else -1
@@ -803,8 +819,8 @@ class JaapjeAgent:
             if self.listener is not None:
                 self._initial_command = authorized_retention
             self.health.capture(captured, authorized_retention=authorized_retention)
-            if captured.cue_overlap:
-                continue
+            if captured.cue_overlap and self.listener is None:
+                continue  # Only LocalWakeListener attenuates the cue.
             threshold = self.gate.threshold_dbfs if self.gate is not None else -40.0
             if not captured.playback_active and pcm16_rms_dbfs(captured.chunk.data) >= threshold:
                 self.last_activity = time.monotonic()
@@ -813,7 +829,7 @@ class JaapjeAgent:
             # must not erase a command spoken during content/connection setup.
             chunks = (
                 self.gate.process(captured.chunk.data, playback_active=captured.playback_active)
-                if self.gate is not None and not self._initial_command
+                if self.gate is not None and not self._initial_command and not captured.cue_overlap
                 else [captured.chunk.data]
             )
             if self.gate is not None and self.gate.is_open and not was_open:

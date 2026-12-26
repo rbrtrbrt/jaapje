@@ -132,7 +132,7 @@ not installed/promoted. Permission is not evidence of acoustic or semantic quali
 | --- | --- | --- |
 | Keep direct NRC tools out of R1 voice? | Standalone CLI/library remains; no daily-paper fallback | Confirmed: yes |
 | Keep the authorized Chromium reader rather than reverse-engineering EKT decryption? | Use the authorized reader | Confirmed: yes |
-| Keep the bundled announcement wording/voice? | Keep Dutch wording/shared level; Jaapje uses male Charon, Trouw uses Kore, NRC uses Sulafat | Confirmed: assistant male; newspapers distinct from Jaapje and from each other; female newspaper voices permitted |
+| Keep the bundled announcement wording/voice? | Dutch announcements and conversation use Tova; Trouw uses Kore, NRC uses Sulafat | Tova supersedes the earlier Charon choice. Recheck Dutch speech and distinguishable voices on device. |
 | Honour a pending start after failed/lost activation? | Drop the start; require a fresh explicit request | Confirmed: recommendation accepted |
 | Run bounded availability probes during grace as well as suspension? | 5 s exponential interval to 60 s, 15 s timeout; no standing Live session | Confirmed: ok |
 | Repair lost habit state with a domain-wide replay floor? | Do not reconstruct discarded history or recount old evidence | Confirmed: recommendation accepted |
@@ -150,14 +150,15 @@ The exact text is `TEXT` in `src/jaapje/announcements.py`; the recordings are
 Inspect/download them from branch `R1` and audition deliberately on the intended
 device/output; this clarification does not play them.
 
-Jaapje's Live conversation and all five prerecorded announcements use **Charon**.
+Jaapje's Live conversation and all five prerecorded announcements use **Tova**
+(`en-us-tova`). The earlier Charon evidence does not qualify Tova.
 Trouw TTS uses **Kore**, NRC uses **Sulafat**; the canonical publication fixes the
 narrator, distinct from both Jaapje and the other paper. Conflicting explicit voice
 requests and stale cached/restored newspaper voices are refused rather than played
 or silently substituted. Recorded audiobooks retain their source narrator. Google's
-[voice catalogue](https://docs.cloud.google.com/text-to-speech/docs/gemini-tts#voice_options)
-classifies Charon as male and Kore/Sulafat as female. Sulafat is no longer Jaapje's
-announcement voice; it is NRC's narrator. The WAVs play locally without regeneration
+[extended voice library](https://aistudio.google.com/docs/speech-generation#voice-library)
+lists Tova as female and US English; check her Dutch pronunciation in conversation
+and announcements. The WAVs play locally without regeneration
 or internet; acoustic preference/route confirmation remains a present-user task.
 
 #### Deferred starts after failure

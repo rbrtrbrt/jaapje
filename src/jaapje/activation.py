@@ -13,15 +13,18 @@ import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
-from .audio import pcm16_rms_dbfs
+from .audio import CueNotchFilter, pcm16_rms_dbfs
 from .capture import CapturedAudio
 
 DETECTOR_FRAMES = 50  # 2 s at the calibrated 640 samples / 40 ms.
 COMMAND_FRAMES = 500  # 20 s, 640,000 bytes, never persisted.
-QUIET_FRAMES = 10  # 400 ms; the ready cue waits until the initial utterance ends.
+QUIET_FRAMES = 10  # 400 ms for utterance boundaries, not for acknowledgement.
+# A freshly reset classifier can fire on room noise alone. Require at least
+# one audible frame for a repeat prompt, not the louder command boundary.
+REPEAT_FLOOR_DBFS = -40.0
 
 
 class Detector(Protocol):
@@ -39,6 +42,7 @@ class Wake:
     generation: int
     start: int | None
     detected: int
+    detected_at: float = field(default_factory=time.monotonic)
 
 
 class LocalWakeListener:
@@ -54,6 +58,8 @@ class LocalWakeListener:
         self._receive = receive
         self._detector = detector
         self._threshold = threshold_dbfs
+        self._repeat_floor = min(threshold_dbfs, REPEAT_FLOOR_DBFS)
+        self._last_audible: int | None = None
         self._frames: deque[CapturedAudio] = deque()
         self._work: queue.Queue[tuple[int, CapturedAudio] | None] = queue.Queue(maxsize=8)
         self._wake: asyncio.Queue[Wake] = asyncio.Queue(maxsize=1)
@@ -68,7 +74,7 @@ class LocalWakeListener:
         self._failure: str | None = None
         self._fatal: str | None = None
         self._last_sequence: int | None = None
-        self._last_voice = time.monotonic()
+        self._cue_filter: CueNotchFilter | None = None
         self._pump: asyncio.Task[None] | None = None
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -92,7 +98,9 @@ class LocalWakeListener:
                     generation = current
                 detected = self._detector.process(captured.chunk.data) >= 0
                 if detected and self._loop is not None:
-                    self._loop.call_soon_threadsafe(self._detected, current, captured.chunk.sequence)
+                    self._loop.call_soon_threadsafe(
+                        self._detected, current, captured.chunk.sequence, time.monotonic()
+                    )
         except Exception:
             if self._loop is not None and not self._closed.is_set():
                 self._loop.call_soon_threadsafe(self._fatal_failure, "wake detector failed")
@@ -109,11 +117,13 @@ class LocalWakeListener:
         self._fatal = reason
         self._fail(reason)
 
-    def _detected(self, generation: int, sequence: int) -> None:
+    def _detected(self, generation: int, sequence: int, detected_at: float) -> None:
         if self._closed.is_set() or self._active or generation != self._generation:
             return
-        if self._wake.empty():
-            self._wake.put_nowait(Wake(generation, self._starts.get(sequence), sequence))
+        # A missing entry is a noise-only window or expired inference. An
+        # explicit None is audible but ambiguous and still needs guidance.
+        if self._wake.empty() and sequence in self._starts:
+            self._wake.put_nowait(Wake(generation, self._starts[sequence], sequence, detected_at))
 
     async def _capture(self) -> None:
         try:
@@ -125,19 +135,26 @@ class LocalWakeListener:
                         self._fail("capture gap during activation")
                     else:
                         self._boundary = False
+                        self._quiet = 0
                         self._start = None
+                        self._last_audible = None
                         self._generation += 1
                 self._last_sequence = sequence
-                voiced = pcm16_rms_dbfs(captured.chunk.data) >= self._threshold
                 if captured.cue_overlap:
-                    # Energy is uncertainty, NOT proof of speech: residual cue
-                    # echo may also require an honest repetition request.
-                    if self._active and voiced:
-                        self._fail("uncertain input during listening cue")
-                    continue
-                if voiced:
+                    if not self._active:
+                        continue  # Do not feed the closing tail to wake inference.
+                    chunk = captured.chunk
+                    if self._cue_filter is None:
+                        self._cue_filter = CueNotchFilter(chunk.format.sample_rate)
+                    data = self._cue_filter.process(chunk.data)
+                    captured = replace(captured, chunk=replace(chunk, data=data))
+                else:
+                    self._cue_filter = None
+                level = pcm16_rms_dbfs(captured.chunk.data)
+                if level >= self._repeat_floor:
+                    self._last_audible = sequence
+                if level >= self._threshold:
                     self._quiet = 0
-                    self._last_voice = time.monotonic()
                     if self._start is None and self._boundary:
                         self._start = sequence
                 else:
@@ -153,7 +170,10 @@ class LocalWakeListener:
                     self._fail("activation retention limit exceeded")
                     continue
                 self._frames.append(captured)
-                if not self._active:
+                if (
+                    not self._active and self._last_audible is not None
+                    and sequence - self._last_audible < DETECTOR_FRAMES
+                ):
                     self._starts[sequence] = self._start
                 self._changed.set()
                 if not self._active:
@@ -164,7 +184,9 @@ class LocalWakeListener:
                         # any preceding PCM. Re-prime after the backlog drains.
                         self._generation += 1
                         self._boundary = False
+                        self._quiet = 0
                         self._start = None
+                        self._last_audible = None
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -235,6 +257,8 @@ class LocalWakeListener:
         self._frames.clear()
         self._starts.clear()
         self._failure = None
+        self._cue_filter = None
+        self._last_audible = None
         self._start = None
         self._boundary = False
         self._quiet = 0

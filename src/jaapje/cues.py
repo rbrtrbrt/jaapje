@@ -1,4 +1,4 @@
-"""Audible listening cues: rising when the microphone opens, falling when it closes."""
+"""Audible interaction cues: rising on wake detection, falling at the end."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def two_note_cue(sample_rate: int, first_hz: int, second_hz: int) -> bytes:
 
 
 def opening_cue(sample_rate: int) -> bytes:
-    """Rising two-note cue: the microphone is now listening."""
+    """Rising two-note acknowledgement, independent of Live readiness."""
     return two_note_cue(sample_rate, CUE_LOW_HZ, CUE_HIGH_HZ)
 
 

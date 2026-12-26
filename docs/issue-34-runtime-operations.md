@@ -10,6 +10,10 @@ component evidence, not qualification of the new wake lifecycle.
    The cached LiveKit classifier uses the required pinned mel; inference runs on
    one daemon worker with an eight-frame queue, never in a PortAudio callback.
    Idle/content listening opens no Live session and uploads no microphone PCM.
+   A classifier hit with no audible frame in its two-second window is ignored
+   before pausing content or playing a repeat request. This check uses −40 dBFS
+   or the configured speech threshold if lower; it does not change the command
+   boundary or impose a cooldown after a conversation.
 2. Wake pauses host content before cloud setup and owns the shared activation lock.
    Only one connection opens, with a 15-second setup bound. Repeated/late worker
    detections are generation-fenced. Failure ends the interaction; no reconnect,
@@ -22,12 +26,11 @@ component evidence, not qualification of the new wake lifecycle.
    640,000 PCM bytes) and never carried into another activation. It stays in RAM
    unless the independent caregiver conversation archive is explicitly enabled;
    then only the validated current utterance is copied into that local archive.
-4. Connection setup proceeds while capture retains the command. The rising cue
-   waits for 400 ms of initial-utterance quiet. Cue output and its 250-ms tail are
-   tagged in capture rather than erased; these samples are not clean user input.
-   Energy during overlap is an uncertainty heuristic (echo can trigger it), not a
-   speech/echo separator: it aborts with bundled repetition guidance. **Continuous
-   speech during a cue and exact keyword endpoints remain acceptance gaps.**
+4. The rising cue acknowledges a validated local wake before connection setup.
+   Keep speaking. During cue output and its 250-ms tail the two tone frequencies
+   are attenuated in the retained microphone audio; no frame is discarded merely
+   for overlapping the cue. The 400-ms quiet check gates initial upload, not the
+   beep. Missing capture or retention overflow still requests a fresh command.
 5. Healthy follow-ups need no wake word. TurnComplete ends only a model turn.
    Semantic end, authorized deferred start, or 30 seconds without user speech
    after physical model drain ends the interaction; queued output and foreground
@@ -1016,32 +1019,28 @@ ramps per note, speaker/system gain unchanged):
 
 | Cue | Notes | When |
 | --- | --- | --- |
-| Opening (rising) | 660 Hz → 880 Hz, 100 ms each | After each successful Gemini connection, including reconnects, before any microphone audio is sent. |
-| Closing (falling) | 880 Hz → 660 Hz, 100 ms each | When that connection's listening ends for any reason: reconnect/GoAway, provider error, convergence failure, SIGINT/SIGTERM. |
+| Opening (rising) | 660 Hz → 880 Hz, 100 ms each | On a validated local wake, before Gemini setup. No pause required. |
+| Closing (falling) | 880 Hz → 660 Hz, 100 ms each | When the interaction ends, including setup failure or operator stop after acknowledgement. |
 
-Startup instructions ask the user to speak after the rising tone and explain the
-falling one. The opening cue plays only after static XVF3800 preflight, a
-successful Live setup, and started capture; a failed setup or capture start plays
-neither cue. A connection that never reached listening (including a stop during
-the opening cue) plays no closing cue. The cues are not wake-word detection, a
-notification framework, or an AEC convergence claim: the #37 monitor still waits
-for emitted model audio.
+The beep confirms detection, not connectivity. A stop during the opening cue
+plays no closing cue. Neither cue proves AEC convergence: the #37 monitor still
+waits for emitted model audio.
 
 Order within `JaapjeAgent._connection()`:
 
-1. Local capture already owns the stream; wake pauses content and Gemini enters.
-2. Initial retained command reaches local quiet before the rising cue is armed.
-3. Cue callbacks render through the selected speech output/AEC reference. Capture
-   remains bounded and is tagged for cue-overlap inspection, never blindly erased.
-4. Retained clean utterance PCM reaches the sender without playback-gate erasure.
+1. Local capture already owns the stream; wake pauses content.
+2. The rising cue renders through the selected speech output/AEC reference.
+3. Capture continues through the cue and Live setup. Overlapping frames keep
+   their place in the command, with the two notes attenuated.
+4. After initial quiet and successful setup the sender forwards the retained
+   utterance without playback-gate erasure.
 5. On exit, required responses and allowed model drain precede the falling cue.
    Both SDK handles close; required fixed warnings render; only then may the host
    release a deferred content start. Capture continues locally until process stop.
 
-Cue callback consumption is not acoustic proof. The 250-ms safety tail is tagged
-as overlap; uncertain energy triggers repetition rather than upload as clean
-speech. The initial cue is delayed to protect continuous wake commands, but exact
-endpoint and cue-overlap acoustic acceptance remain open (see R1 limits above).
+Cue callback consumption is not acoustic proof. Filtering also attenuates
+speech at the two note frequencies and cannot remove arbitrary room echo.
+Verify intelligibility, including during the 250-ms tail, on the deployed route.
 
 Cues bypass model storage/accounting and create no transcript or convergence
 credit. Health reports completed opening/closing cues and pending cue state.

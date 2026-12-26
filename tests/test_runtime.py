@@ -188,6 +188,7 @@ m.main()
 def test_operator_shutdown_does_not_hide_session_cleanup_failure(monkeypatch):
     pa = SimulatedPortAudio()
     agent = make_agent(monkeypatch, pa)
+    agent.hal.config.frames_per_buffer = 640
     closed = []
     async def send_realtime_input(**kwargs):
         pass

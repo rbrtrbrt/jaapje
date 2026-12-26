@@ -65,7 +65,7 @@ def run_generator(generator, monkeypatch, output: Path, handler) -> None:
     generator.main()
 
 
-def test_default_generation_requests_bounded_charon_audio_and_publishes_playable_announcements(
+def test_default_generation_requests_bounded_assistant_audio_and_publishes_playable_announcements(
     generator, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     requests = []
@@ -75,7 +75,7 @@ def test_default_generation_requests_bounded_charon_audio_and_publishes_playable
         payload = json.loads(request.content)
         assert str(request.url) == "https://generativelanguage.googleapis.com/v1beta/interactions"
         assert payload["model"] == "gemini-3.8-flash-tts"
-        assert payload["generation_config"]["speech_config"] == [{"voice": "Charon"}]
+        assert payload["generation_config"]["speech_config"] == [{"voice": "en-us-tova"}]
         assert 0 < payload["generation_config"]["max_output_tokens"] <= 512
         assert payload["response_format"] == {
             "type": "audio", "mime_type": "audio/wav", "sample_rate": 24_000
@@ -90,7 +90,7 @@ def test_default_generation_requests_bounded_charon_audio_and_publishes_playable
         "Ik probeer verbinding te maken.",
         "Ik heb op dit moment geen verbinding met internet. Ik laat het weten zodra het weer werkt.",
         "De verbinding is weer hersteld. Zeg Jaapje als je me nodig hebt.",
-        "Ik kon je opdracht niet goed bewaren. Zeg opnieuw Jaapje, wacht op de toon en herhaal je vraag.",
+        "Sorry, dat ging niet goed. Zeg nog eens Jaapje en herhaal je vraag.",
         "Deze selectie is niet compleet. Ik speel de beschikbare nummers.",
     ]
     assert all(announcement.duration_seconds == pytest.approx(0.2) for announcement in announcements.values())
