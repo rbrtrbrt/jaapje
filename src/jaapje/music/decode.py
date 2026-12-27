@@ -319,11 +319,9 @@ class FfmpegDecoder:
             return
         self._closed = True
         if self._process.poll() is None:
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-                self._process.wait()
+            # Wake pauses playback on the capture loop. FFmpeg can block flushing
+            # unread PCM on SIGTERM, and this read-only child has nothing to save.
+            self._process.kill()
+            self._process.wait()
         if self._process.stdout is not None:
             self._process.stdout.close()

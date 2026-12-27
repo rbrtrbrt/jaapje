@@ -17,7 +17,7 @@ from typing import Any
 from google import genai
 from google.genai import errors, types
 
-from .activation import CommandUnavailableError, Detector, LocalWakeListener, Wake
+from .activation import CommandUnavailableError, Detector, LocalWakeListener, NoReplyError, Wake
 from .announcements import AnnouncementKind
 from .audio import AudioHAL, PlaybackSpeechGate, pcm16_rms_dbfs
 from .capture import CaptureBridgeClosed
@@ -290,7 +290,7 @@ class JaapjeAgent:
         stopped: asyncio.Task[bool] | None = None
         try:
             self.listener.activate(wake)
-            self._begin_recording()
+            self._begin_recording(retained=wake.start is not None)
             connection = asyncio.create_task(self._connection(wake), name="activated-live")
             stopped = asyncio.create_task(self._stop.wait(), name="activation-stop")
             done, _ = await asyncio.wait(
@@ -620,6 +620,18 @@ class JaapjeAgent:
                 "[Jaapje] Wektoon: aanvraag %.0f ms, voltooid %.0f ms na detectie",
                 1000 * (cue_start - wake.detected_at), 1000 * (time.monotonic() - wake.detected_at),
             )
+            if wake.start is None:
+                assert self.listener is not None
+                if self.announce is None:
+                    raise CommandUnavailableError("clarification prompt unavailable")
+                logger.info("[Jaapje] Onduidelijk begin: vraag om herhaling zonder wekwoord")
+                # Let the original utterance finish, without waiting forever
+                # for silence in a noisy room. Nothing so far goes to Live.
+                with contextlib.suppress(TimeoutError):
+                    await self.listener.wait_initial_quiet(timeout=3.0)
+                await self.announce(AnnouncementKind.CLARIFY)
+                await self.listener.wait_for_reply()
+                self.last_activity = time.monotonic()
             # Cold SDK schema and HTTP client construction can jointly stall
             # the event loop for the entire eight-frame capture bridge.
             instruction = await self.system_instruction()
@@ -677,6 +689,8 @@ class JaapjeAgent:
             if (tasks[3] not in done or self.live_failed) and not self._shutdown:
                 self.live_failed = True
                 raise ConnectionError("Live interaction ended unexpectedly")
+        except NoReplyError:
+            logger.info("[Jaapje] Geen antwoord op herhaalvraag; lokaal afgesloten")
         except BaseException as exc:
             primary = exc
             if not entered and isinstance(exc, (errors.APIError, ValueError)):

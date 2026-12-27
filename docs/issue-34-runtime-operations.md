@@ -21,8 +21,13 @@ component evidence, not qualification of the new wake lifecycle.
 3. A two-second detector ring retains a wake utterance only if its beginning was
    established after 400 ms of local quiet inside that window. The classifier has
    no word alignment, so retained PCM includes the wake word; this is **not proof
-   of exact post-keyword-only isolation**. Saturated/ambiguous boundaries and
-   capture gaps fail closed. Setup retention is capped at 500 frames (20 seconds,
+   of exact post-keyword-only isolation**. A current hit with an unknown start
+   discards the original input. After the acknowledgement and a short pause for
+   the speaker to finish, “Sorry, wat zei je?” invites one reply without a new
+   wake. Only fresh post-prompt audio can reach Live. Three audible 40-ms frames
+   within 320 ms open the connection with that short pre-roll; six seconds without
+   a reply closes locally with the falling cue. Gaps and expired wakes still
+   fail closed. Setup retention is capped at 500 frames (20 seconds,
    640,000 PCM bytes) and never carried into another activation. It stays in RAM
    unless the independent caregiver conversation archive is explicitly enabled;
    then only the validated current utterance is copied into that local archive.

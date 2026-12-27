@@ -201,10 +201,11 @@ def test_unread_stream_remains_bounded_and_close_is_prompt(tmp_path: Path) -> No
             block = decoder.read(10**9)
             assert 0 < len(block) <= 16384 * 4
             assert block == _signal(16384)
-            # A stalled consumer must not require draining the whole track to close.
+            # Wake must pause a backpressured decoder before the 320 ms
+            # capture bridge overflows, with time left for the checkpoint.
             started = time.monotonic()
             decoder.close()
-            assert time.monotonic() - started < 1
+            assert time.monotonic() - started < 0.25
             with pytest.raises(DecodeError, match="gesloten"):
                 decoder.read(1)
         finally:

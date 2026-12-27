@@ -25,6 +25,7 @@ class AnnouncementKind(StrEnum):
     GRACE = "grace"
     CONNECTION_LOST = "connection_lost"
     CONNECTION_RESTORED = "connection_restored"
+    CLARIFY = "clarify"
     REPEAT = "repeat"
     MUSIC_INCOMPLETE = "music_incomplete"
 
@@ -37,6 +38,7 @@ TEXT: Mapping[AnnouncementKind, str] = {
     AnnouncementKind.CONNECTION_RESTORED: (
         "De verbinding is weer hersteld. Zeg Jaapje als je me nodig hebt."
     ),
+    AnnouncementKind.CLARIFY: "Sorry, wat zei je?",
     AnnouncementKind.REPEAT: (
         "Sorry, dat ging niet goed. Zeg nog eens Jaapje en herhaal je vraag."
     ),

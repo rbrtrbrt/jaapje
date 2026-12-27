@@ -22,7 +22,7 @@ Use [DEPLOYMENT.md](../DEPLOYMENT.md) for installation/backup/promotion commands
 
 ### Agreed configuration, not new questions
 
-Jaapje conversation and all five local announcements use **Tova (female)**; Trouw narration uses **Kore**; NRC narration uses **Sulafat**. Book recordings keep their original narrator. All three download/offline/private-text-TTS authorization gates have been approved; verify their private deployment settings rather than asking for approval again. New installations still default to denied.
+Jaapje conversation and all local announcements use **Tova (female)**; Trouw narration uses **Kore**; NRC narration uses **Sulafat**. Book recordings keep their original narrator. All three download/offline/private-text-TTS authorization gates have been approved; verify their private deployment settings rather than asking for approval again. New installations still default to denied.
 
 The accepted wake limitation is a bounded, known-start, silence-delimited utterance that may include the keyword, **not a claimed exact post-keyword cut**. An ambiguous start, missing frames or overflow must request repetition, never silently send a truncated command. Record this accepted deviation against #69; it does not waive actual wake, interruption or no-preactivation-upload qualification. Lost/failed activation drops pending starts; restored connectivity requires a fresh explicit request. Direct NRC tools/RSS are not a voice fallback.
 

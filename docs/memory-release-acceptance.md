@@ -146,11 +146,11 @@ not installed/promoted. Permission is not evidence of acoustic or semantic quali
 #### Announcement inspection
 
 The exact text is `TEXT` in `src/jaapje/announcements.py`; the recordings are
-`assets/announcements/{grace,connection_lost,connection_restored,repeat,music_incomplete}.wav`.
+`assets/announcements/{grace,connection_lost,connection_restored,clarify,repeat,music_incomplete}.wav`.
 Inspect/download them from branch `R1` and audition deliberately on the intended
 device/output; this clarification does not play them.
 
-Jaapje's Live conversation and all five prerecorded announcements use **Tova**
+Jaapje's Live conversation and prerecorded announcements use **Tova**
 (`en-us-tova`). The earlier Charon evidence does not qualify Tova.
 Trouw TTS uses **Kore**, NRC uses **Sulafat**; the canonical publication fixes the
 narrator, distinct from both Jaapje and the other paper. Conflicting explicit voice
@@ -185,10 +185,10 @@ or double-counting under a different topic/key.
 
 The cached classifier reports that “Jaapje” was detected, not the exact word endpoint.
 For a continuous “Jaapje, lees mijn boek”, the runtime retains the locally bounded
-utterance including the keyword when its beginning is known; the opening cue waits
-for quiet so it need not erase the already-spoken command. Ambiguous starts, capture
-gaps or overflow refuse the interaction and request repetition. Speech overlapping
-the cue can be confused with speaker echo and also requests repetition. Exact
+utterance including the keyword when its beginning is known. The opening cue
+acknowledges local detection; speech through it is retained with tone filtering.
+An ambiguous start discards the original input and invites a fresh reply without
+a second wake. Capture gaps or overflow still require a new activation. Exact
 post-keyword-only upload and reliable speech-through-cue handling are not established.
 These are product/privacy/usability limitations, not additional acceptance granted
 by passing recorded-clip tests.

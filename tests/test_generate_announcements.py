@@ -85,11 +85,12 @@ def test_default_generation_requests_bounded_assistant_audio_and_publishes_playa
     run_generator(generator, monkeypatch, tmp_path, respond)
 
     announcements = load_announcements(tmp_path)
-    assert len(requests) == len(announcements) == 5
+    assert len(requests) == len(announcements) == len(AnnouncementKind)
     assert [json.loads(request.content)["input"][0]["content"][0]["text"] for request in requests] == [
         "Ik probeer verbinding te maken.",
         "Ik heb op dit moment geen verbinding met internet. Ik laat het weten zodra het weer werkt.",
         "De verbinding is weer hersteld. Zeg Jaapje als je me nodig hebt.",
+        "Sorry, wat zei je?",
         "Sorry, dat ging niet goed. Zeg nog eens Jaapje en herhaal je vraag.",
         "Deze selectie is niet compleet. Ik speel de beschikbare nummers.",
     ]

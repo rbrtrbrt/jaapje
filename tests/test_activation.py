@@ -86,10 +86,6 @@ def test_native_detector_failure_ends_local_listening_instead_of_silent_dead_cap
 
 
 def test_ambiguous_wake_boundary_never_authorizes_earlier_audio():
-    import pytest
-
-    from jaapje.activation import CommandUnavailableError
-
     async def run():
         incoming = asyncio.Queue()
         class Detector:
@@ -101,10 +97,48 @@ def test_ambiguous_wake_boundary_never_authorizes_earlier_audio():
         try:
             await incoming.put(frame(0, 10000))
             wake = await asyncio.wait_for(listener.wait_wake(), 1)
-            with pytest.raises(CommandUnavailableError, match="boundary"):
+            listener.activate(wake)
+            assert listener.recording_preroll() == ()
+            pending_prompt_audio = [frame(n, 9000) for n in range(1, 5)]
+            reply = asyncio.create_task(listener.wait_for_reply(timeout=1))
+            await asyncio.sleep(0)
+            for item in pending_prompt_audio:
+                incoming.put_nowait(item)
+            for n in range(5, 8):
+                incoming.put_nowait(frame(n, 650))
+            await reply
+            assert [item.chunk.sequence for item in listener.recording_preroll()] == [5, 6, 7]
+            assert [(await listener.receive()).chunk.sequence for _ in range(3)] == [5, 6, 7]
+        finally:
+            await listener.close()
+    asyncio.run(run())
+
+
+def test_ambiguous_detection_invalidated_by_capture_gap_cannot_start_clarification():
+    import pytest
+
+    from jaapje.activation import CommandUnavailableError
+
+    async def run():
+        incoming = asyncio.Queue()
+
+        class Detector:
+            def process(self, pcm): return 0
+            def reset(self): pass
+            def close(self): pass
+
+        listener = LocalWakeListener(incoming.get, Detector(), threshold_dbfs=-26)
+        listener.start()
+        try:
+            incoming.put_nowait(frame(0, 10000))
+            wake = await asyncio.wait_for(listener.wait_wake(), 1)
+            incoming.put_nowait(frame(2, 10000))
+            await asyncio.wait_for(listener.wait_wake(), 1)
+            with pytest.raises(CommandUnavailableError, match="interrupted"):
                 listener.activate(wake)
         finally:
             await listener.close()
+
     asyncio.run(run())
 
 
@@ -222,10 +256,6 @@ def test_command_overflow_aborts_without_silently_truncating_or_replaying_next_a
 
 
 def test_queued_and_late_detector_positives_cannot_reactivate_released_input():
-    import pytest
-
-    from jaapje.activation import CommandUnavailableError
-
     async def run(*, ambiguous):
         incoming = asyncio.Queue()
         delivered = asyncio.Queue()
@@ -284,11 +314,9 @@ def test_queued_and_late_detector_positives_cannot_reactivate_released_input():
             await deliver(12000)
             assert await asyncio.to_thread(blocked.wait, 1)
             await deliver(13000)  # Already queued under the old generation.
+            listener.activate(wake)
             if ambiguous:
-                with pytest.raises(CommandUnavailableError, match="boundary"):
-                    listener.activate(wake)
-            else:
-                listener.activate(wake)
+                assert listener.recording_preroll() == ()
             listener.release()
 
             pending = asyncio.create_task(listener.wait_wake())

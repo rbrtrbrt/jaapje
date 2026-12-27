@@ -377,7 +377,7 @@ sudo systemctl status jaapje@testing.service --no-pager
 sudo journalctl -u jaapje@testing.service -f
 ```
 
-The target runtime starts in local wake listening, not an idle Live connection. Say one continuous “Jaapje, [command]” without pausing for the rising acknowledgement. `Wektoon` reports request and callback completion times from detection, not acoustic arrival. For a repeat request check `Activatie afgebroken` or `Activatie mislukt`. Wait for `Lokaal luisteren naar Jaapje` after local feedback before the next independent trial. Stop journal following with Ctrl+C without stopping the service.
+The target runtime starts in local wake listening, not an idle Live connection. Say one continuous “Jaapje, [command]” without pausing for the rising acknowledgement. `Wektoon` reports request and callback completion times from detection, not acoustic arrival. For `Onduidelijk begin`, verify the bundled `clarify.wav` asks “Sorry, wat zei je?” and accepts a reply without another wake. Silence should give the falling tone after six seconds without opening Live. `Activatie afgebroken` or `Activatie mislukt` indicates a failed activation requiring a fresh wake. Wait for `Lokaal luisteren naar Jaapje` after local feedback before the next independent trial. Stop journal following with Ctrl+C without stopping the service.
 
 Use the single-owner acceptance gates rather than declaring success from a device list:
 

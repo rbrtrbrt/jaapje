@@ -42,6 +42,92 @@ def connect(monkeypatch, session, closed, exit_session):
     monkeypatch.setattr(runtime.genai, 'Client', lambda **kwargs: client)
 
 
+@pytest.mark.parametrize("reply", ["speech", "silence", "gap"])
+def test_ambiguous_start_invites_one_fresh_reply_without_rewaking(monkeypatch, reply):
+    from jaapje.activation import LocalWakeListener
+    from jaapje.announcements import AnnouncementKind
+
+    async def run():
+        hal = HAL()
+        uploaded = []
+        closed = []
+        prompting = asyncio.Event()
+        rendered = asyncio.Event()
+        listening = asyncio.Event()
+        original_wait = LocalWakeListener.wait_for_reply
+
+        async def short_wait(listener):
+            listening.set()
+            await original_wait(listener, timeout=.2)
+
+        monkeypatch.setattr(LocalWakeListener, "wait_for_reply", short_wait)
+
+        async def announce(kind):
+            hal.events.append(kind)
+            prompting.set()
+            await rendered.wait()
+
+        async def exit_session():
+            pass
+
+        agent = JaapjeAgent(hal, ToolRegistry(), "test", detector=Detector(), announce=announce)
+
+        class Session:
+            async def send_realtime_input(self, *, audio):
+                uploaded.append(audio.data)
+                if len(uploaded) == 13:
+                    agent.request_end()
+
+            async def receive(self):
+                await asyncio.Event().wait()
+                yield
+
+        connect(monkeypatch, Session(), closed, exit_session)
+        task = asyncio.create_task(agent.run_session())
+        try:
+            hal.capture.put_nowait(frame(0, 10000))  # No preceding local quiet.
+            async with asyncio.timeout(2):
+                while "opening" not in hal.events:
+                    await asyncio.sleep(.001)
+                activation = agent.host.activation
+                for n in range(1, 11):
+                    hal.capture.put_nowait(frame(n))
+                await prompting.wait()
+                for n in range(11, 15):
+                    hal.capture.put_nowait(frame(n, 9000))
+                rendered.set()
+                await listening.wait()
+                assert agent.host.activation is activation and activation is not None
+                if reply == "speech":
+                    for n in range(15, 18):
+                        hal.capture.put_nowait(frame(n, 650))
+                    for n in range(18, 28):
+                        hal.capture.put_nowait(frame(n))
+                elif reply == "gap":
+                    hal.capture.put_nowait(frame(16, 6000))
+                else:
+                    hal.capture.put_nowait(frame(15, 7000))  # Isolated click.
+                    for n in range(16, 26):
+                        hal.capture.put_nowait(frame(n))
+                while agent.host.activation is not None:
+                    await asyncio.sleep(.001)
+            assert hal.events == ["capture", "opening", AnnouncementKind.CLARIFY, "closing"]
+            if reply == "speech":
+                assert uploaded == [frame(0, 650).chunk.data] * 3 + [bytes(1280)] * 10
+                assert closed == ["session", "async_client", "client"]
+            else:
+                assert not uploaded and not closed
+                assert ("activation_input_unavailable" in agent.health.snapshot()["faults"]) == (
+                    reply == "gap"
+                )
+        finally:
+            agent.request_shutdown()
+            await asyncio.wait_for(task, 2)
+            await agent.shutdown()
+
+    asyncio.run(run())
+
+
 def test_repeated_external_cancellation_during_sdk_exit_preserves_both_client_closes(monkeypatch):
     async def run():
         hal = HAL()

@@ -2,7 +2,8 @@
 
 The classifier has no word alignment. A wake authorizes only an explicitly
 silence-delimited utterance beginning inside its two-second detector window.
-Ambiguous boundaries, capture loss, inference backlog and overflow fail closed.
+A current hit with an ambiguous start can authorize a fresh, prompted reply,
+never the original audio. Capture loss, backlog and overflow fail closed.
 """
 
 from __future__ import annotations
@@ -25,12 +26,18 @@ QUIET_FRAMES = 10  # 400 ms for utterance boundaries, not for acknowledgement.
 # A freshly reset classifier can fire on room noise alone. Require at least
 # one audible frame for a repeat prompt, not the louder command boundary.
 REPEAT_FLOOR_DBFS = -40.0
+REPLY_WINDOW_FRAMES = 8  # 320 ms of post-prompt pre-roll.
+REPLY_ACTIVE_FRAMES = 3  # Reject isolated clicks without requiring loud speech.
 
 
 class Detector(Protocol):
     def process(self, pcm_frame: bytes) -> int: ...
     def reset(self) -> None: ...
     def close(self) -> None: ...
+
+
+class NoReplyError(TimeoutError):
+    """The local clarification window closed without a fresh utterance."""
 
 
 class CommandUnavailableError(RuntimeError):
@@ -60,6 +67,10 @@ class LocalWakeListener:
         self._threshold = threshold_dbfs
         self._repeat_floor = min(threshold_dbfs, REPEAT_FLOOR_DBFS)
         self._last_audible: int | None = None
+        # None discards the ambiguous utterance and prompt. A positive
+        # timestamp fences even queued callbacks captured before prompt drain.
+        self._accept_from_ns: int | None = 0
+        self._reply_hits: deque[int] | None = None
         self._frames: deque[CapturedAudio] = deque()
         self._work: queue.Queue[tuple[int, CapturedAudio] | None] = queue.Queue(maxsize=8)
         self._wake: asyncio.Queue[Wake] = asyncio.Queue(maxsize=1)
@@ -150,10 +161,13 @@ class LocalWakeListener:
                     captured = replace(captured, chunk=replace(chunk, data=data))
                 else:
                     self._cue_filter = None
+                if self._accept_from_ns and captured.chunk.captured_at_ns < self._accept_from_ns:
+                    continue
                 level = pcm16_rms_dbfs(captured.chunk.data)
                 if level >= self._repeat_floor:
                     self._last_audible = sequence
-                if level >= self._threshold:
+                threshold = self._threshold if self._accept_from_ns == 0 else self._repeat_floor
+                if level >= threshold:
                     self._quiet = 0
                     if self._start is None and self._boundary:
                         self._start = sequence
@@ -163,6 +177,19 @@ class LocalWakeListener:
                         self._boundary = True
                         if not self._active:
                             self._start = None
+                if self._accept_from_ns is None:
+                    self._changed.set()
+                    continue
+                if self._reply_hits is not None:
+                    if len(self._frames) >= REPLY_WINDOW_FRAMES:
+                        self._frames.popleft()
+                    if level >= self._repeat_floor:
+                        self._reply_hits.append(sequence)
+                        if (
+                            len(self._reply_hits) == REPLY_ACTIVE_FRAMES
+                            and sequence - self._reply_hits[0] < REPLY_WINDOW_FRAMES
+                        ):
+                            self._reply_hits = None  # Retain the whole command from here.
                 if not self._active and len(self._frames) >= DETECTOR_FRAMES:
                     expired = self._frames.popleft()
                     self._starts.pop(expired.chunk.sequence, None)
@@ -207,16 +234,31 @@ class LocalWakeListener:
         start = wake.start
         if (
             wake.generation != self._generation - 1
-            or start is None
             or not self._frames
-            or start < self._frames[0].chunk.sequence
-            or wake.detected - start >= DETECTOR_FRAMES
+            or wake.detected < self._frames[0].chunk.sequence
+            or (start is not None and start < self._frames[0].chunk.sequence)
         ):
-            self._fail("wake utterance boundary is ambiguous")
-            raise CommandUnavailableError("wake utterance boundary is ambiguous")
+            self._fail("wake utterance expired or capture was interrupted")
+            raise CommandUnavailableError("wake utterance expired or capture was interrupted")
+        self._starts.clear()
+        if start is None:
+            self._accept_from_ns = None
+            self._frames.clear()
+            self._quiet = 0
+            return
         while self._frames and self._frames[0].chunk.sequence < start:
             self._frames.popleft()
-        self._starts.clear()
+
+    async def wait_for_reply(self, *, timeout: float = 6.0) -> None:
+        """After prompt drain, retain only the fresh reply with short local pre-roll."""
+        self.check()
+        self._accept_from_ns = time.monotonic_ns()
+        self._quiet = 0
+        self._reply_hits = deque(maxlen=REPLY_ACTIVE_FRAMES)
+        try:
+            await self._wait_until(lambda: self._reply_hits is None, timeout)
+        except TimeoutError:
+            raise NoReplyError from None
 
     @property
     def retained_through(self) -> int:
@@ -235,13 +277,17 @@ class LocalWakeListener:
         if self._failure is not None:
             raise CommandUnavailableError(self._failure)
 
-    async def wait_initial_quiet(self, *, timeout: float = 20.0) -> None:
+    async def _wait_until(self, ready: Callable[[], bool], timeout: float) -> None:
         async with asyncio.timeout(timeout):
-            while self._quiet < QUIET_FRAMES:
+            while True:
                 self.check()
+                if ready():
+                    return
                 self._changed.clear()
                 await self._changed.wait()
-        self.check()
+
+    async def wait_initial_quiet(self, *, timeout: float = 20.0) -> None:
+        await self._wait_until(lambda: self._quiet >= QUIET_FRAMES, timeout)
 
     async def receive(self) -> CapturedAudio:
         while True:
@@ -259,6 +305,8 @@ class LocalWakeListener:
         self._failure = None
         self._cue_filter = None
         self._last_audible = None
+        self._accept_from_ns = 0
+        self._reply_hits = None
         self._start = None
         self._boundary = False
         self._quiet = 0
