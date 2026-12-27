@@ -40,7 +40,7 @@ Known starting limits: the full **1,902-test** result predates the voice follow-
 
 **Owner:** operator, agent-assisted. **Issues:** #93, #94.
 
-- [ ] Choose the exact uppercase-`R1` commit and record intended models, voices, gate settings, gains, device identities and release configuration. Reconcile accepted deviations with owner issues before calling them complete.
+- [ ] Choose the exact candidate commit and record intended models, voices, gate settings, gains, device identities and release configuration. Include the LiveKit WakeWord 2 model `wakeword-training/jo_jaapje.onnx` and threshold `0.80`. Reconcile accepted deviations with owner issues before calling them complete.
 - [ ] Inspect the existing deployment checkout's local changes without discarding them. Stop both instances/manual launchers before changing that checkout. The implementation worktree `/home/robert/jaapje-r1` is not an installed deployment.
 - [ ] Take consistent private backups of memory, hidden initialization markers, external operational state, canonical provider/music history and SQLite sidecars, mission and configuration. Back up credentials separately. Record the old compatible code/config and a restore procedure; preserve failed state for diagnosis.
 - [ ] Arrange a local recovery path before network/boot faults. Agree a safe listening level, recording location and present-operator consent. Identify representative authorized book/papers and an administrator-owned FLAC/MP3/M4A-AAC corpus, including vocal, instrumental, stereo, adjacent gapless tracks, a multi-disc classical work and distinguishable recordings. The documented `/mnt/ssd/music` root was absent in the latest inspection; identify/supply the real library before music acceptance, not an empty directory or tone fixtures.
@@ -57,10 +57,13 @@ With both services/manual audio stopped, use the deployment runbook to select th
 cd /home/robert/jaapje
 export PATH="$HOME/.local/bin:$PATH"
 uv sync --locked --dev
+uv run pytest -q tests/test_wake_word.py
+task test-wake-word -- --detector livekit --model wakeword-training/jo_jaapje.onnx --reference-dir tests/fixtures/wake_word --snr inf
+# With the user's approval and presence:
 task check
-uv run python -m jaapje.test_wake_word_cached
 ```
 
+- [ ] Require each synthetic “Jo Jaapje” clip to wake and all ten real “Jaapje” clips and TV/radio negatives to stay quiet. Report any false wake; do not retune on these clips. The cached detector results above are historical only.
 - [ ] Record command outputs on this candidate. `task check` includes physical `test-audio`; hearing the intended route and final `HAL test geslaagd!` are required, not just a device list. Inspect warnings/failures, rather than treating process startup as success.
 - [ ] Have a reviewer check new/changed tests as well as code: assertions must establish their named consumer-visible behavior. Keep failures/regressions fixed before continuing; rerun the affected checks after a fix.
 - [ ] Prepare timestamps at actual speech onset/keyword end, local detection/gate, queue clear, provider interruption and physical output. Use a consented external recording/loopback where necessary; a log timestamp alone cannot measure speaker silence or stereo/gapless continuity.
@@ -111,9 +114,10 @@ uv run python -m jaapje.test_wake_word_cached
 
 Repeat the sequence from idle, a book, Trouw, NRC and music; keep source identity/position/queue evidence:
 
-- [ ] Say one continuous **“Jaapje, …”** command without waiting for the beep. Content pauses locally before cloud setup; one activation opens at most one conversation. The beep acknowledges detection promptly. Speech before, during and immediately after it survives connection delay without truncation or duplication. Deliberate ambiguous-start, capture-gap and overflow cases give repeat feedback and send no stale command later.
+- [ ] Say **“Jo Jaapje, hoe laat is het?”** in one breath without waiting for the beep, from about 1 m and from the normal listening position. Check that the answer fits the entire question. Content pauses locally before cloud setup; one activation opens at most one conversation. The beep acknowledges detection promptly. Speech before, during and immediately after it survives connection delay without truncation or duplication. Deliberate ambiguous-start, capture-gap and overflow cases give repeat feedback and send no stale command later.
+- [ ] While listening locally, try “Jaapje” alone, “Jaapje, hoe laat is het?” and “Ja Jaapje”. None should activate. Repeat the positive and negative trials with classical music on the hi-fi. Check two consecutive wakes, the second immediately after the first conversation ends.
 - [ ] Speak several healthy followups without another wake word. Check rising/falling cues and end by explicit goodbye, authorized content start, and 30 seconds without user speech **after actual reply playback ends**. Long queued/playing replies and foreground tools must not trigger early timeout; accepted background jobs need not keep the session open.
-- [ ] Bare “Jaapje” offers resume and waits. Decline, remain silent, ask an unrelated question, browse or edit the queue: nothing resumes automatically. Generic continue uses last active/explicitly selected source, not the most recently browsed result; ambiguity clarifies.
+- [ ] Bare “Jo Jaapje” offers resume and waits. Decline, remain silent, ask an unrelated question, browse or edit the queue: nothing resumes automatically. Generic continue uses last active/explicitly selected source, not the most recently browsed result; ambiguity clarifies.
 - [ ] Explicitly resume the exact paused item. Switch sources, finish the Live connection and verify SDK cleanup does not erase newly authorized content. Failed/closing-cue/unsafe-cleanup activation must drop pending starts.
 - [ ] For previously playing music only, a successful same-activation volume-only command may resume. Already paused, mixed question, error, old/superseded activation, queue edit and bare wake may not.
 - [ ] Observe a background provider preparation completing after conversation end: no unsolicited Live/speech/autoplay; next explicit activation can inspect status. Confirm one original function response and no duplicated lending/download effects.
@@ -139,14 +143,14 @@ This is a known risk: historical isolated short “Stop” did not by itself sup
 
 **Owner:** operator; shared wake evidence owner #72, player evidence #78. **Issues:** #69, #72, #74, #75, #78.
 
-- [ ] Observe **≥30 minutes idle local listening** and **≥30 minutes narrated reading in total**, covering the actual book, Trouw and NRC with duration per source recorded. Exercise onset/restarts/sustained output and repeated wake→pause→connect/cue/continuous-command→multiturn→end/start/inactivity cycles. Record deliberate attempt counts and outcomes separately for each source/state.
+- [ ] Observe **≥30 minutes idle local listening** and **≥30 minutes narrated reading in total**, covering the actual book, Trouw and NRC with duration per source recorded. Record idle CPU use and dropped capture frames. Exercise onset/restarts/sustained output and repeated wake→pause→connect/cue/continuous-command→multiturn→end/start/inactivity cycles. Record deliberate attempt counts and outcomes separately for each source/state.
 - [ ] Require **zero false activations, stuck capture, overlapping owners, stale command replay, lost positions/queues or surprise resume**. Observe actual outbound connections/sends: no idle/preactivation mic upload or standing Live; identify bounded empty recovery probes separately.
 - [ ] Play representative vocal and instrumental material through the real PCM2704/external hi-fi for **≥30 minutes with 20 deliberate wake words**. Require **zero false activations and ≥19/20 with music silent ≤1 second after keyword end**. Separately verify **silence ≤500 ms after local detection or resolved local pause/stop**; do not mix these timing anchors with conversation speech onset.
 - [ ] Verify local music start **≤1 second after selection resolution/any required warning finishes**; report cloud interpretation separately. Repeat lifecycle/focus/volume-only cases during the real music trial, not a fake player.
 - [ ] Verify real PCM2704 **44.1-kHz stereo PCM16** channel separation and continuity on representative supported FLAC/MP3/M4A-AAC adjacent tracks, including movements/disc boundaries and intentional source silence. Use listening plus emitted-frame/reference and real-output measurement; analog/lossy captures need their alignment limits documented, not byte-exact comparison. No extra silence, lost/duplicated frames, crossfade, downmix or lossy re-encoding. Missing/contradictory encoder delay/padding metadata must expose `continuity_unverified`, not claim gapless or trim intentional silence; each promised supported case still needs actual musical continuity evidence.
 - [ ] Exercise append, play-next after the complete current work (including cross-disc movements), explicit after-this-track, stable future-item remove/clear and next/previous boundaries. Browsing/rescan/failed starts do not change recency; actual emission does, including mute. Natural queue end stops without repeat/discovery. Restart with the exact recording/track/ordered remainder/source position/level restored **paused**; changed/missing files never silently remap identity.
 
-**Pass:** #72's physical wake targets and #78's actual player/stereo/gapless contract both pass. Run the shared music wake trial once and link it; a tone or ten prerecorded wake clips cannot replace it.
+**Pass:** #72's physical wake targets and #78's actual player/stereo/gapless contract both pass. Run the shared music wake trial once and link it; a tone or prerecorded clips cannot replace it.
 
 ### 9. Exercise real reading, history, retention and crash recovery
 
@@ -177,6 +181,7 @@ Use Gemini-only blocking while keeping the tailnet available for admin checks; s
 - [ ] Observe recovery probes during grace and suspension: no microphone/cues/prewarming, actual bounded Live setup then closure, shared activation ownership; intervals start at 5 seconds and back off to 60 seconds, 15-second attempt timeout. Network-only success must not declare Live restored.
 - [ ] Restore required Live connectivity. Hear one Tova restored announcement, then local listening only. Everything stays paused; failed/lost activation, old tool/job starts and unavailable-time commands never replay. A fresh explicit request is required.
 - [ ] Verify the Tova repeat/incomplete announcements through the agreed overlong/uncertain/cue cases too. Check cancellation/shutdown cannot produce late warnings or a second probe/session owner.
+- [ ] During both restoration and repeat guidance, listen for “Jo Jaapje”. Stay silent through playback and its echo: neither message should trigger a wake. Then verify a deliberate “Jo Jaapje” works after each announcement.
 
 **Pass:** observed deployed audio, connection and send behavior matches the policy; fake clocks alone do not close this gate.
 

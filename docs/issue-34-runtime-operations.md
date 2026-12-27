@@ -7,10 +7,12 @@ policies in the dated verification records below. Those records remain historica
 component evidence, not qualification of the new wake lifecycle.
 
 1. Process-owned capture publishes 640-sample/40-ms mono16k PCM16 frames locally.
-   The cached LiveKit classifier uses the required pinned mel; inference runs on
-   one daemon worker with an eight-frame queue, never in a PortAudio callback.
+   LiveKit WakeWord 2 scores “Jo Jaapje” in 80-ms steps at threshold `0.80`.
+   Inference runs on one daemon worker with an eight-frame queue, never in a
+   PortAudio callback. Reset model state on each listener generation change;
+   its roughly 12 seconds of context are not the command retention limit.
    Idle/content listening opens no Live session and uploads no microphone PCM.
-   A classifier hit with no audible frame in its two-second window is ignored
+   A hit with no audible frame in the listener's two-second lookback is ignored
    before pausing content or playing a repeat request. This check uses −40 dBFS
    or the configured speech threshold if lower; it does not change the command
    boundary or impose a cooldown after a conversation.
@@ -18,7 +20,7 @@ component evidence, not qualification of the new wake lifecycle.
    Only one connection opens, with a 15-second setup bound. Repeated/late worker
    detections are generation-fenced. Failure ends the interaction; no reconnect,
    request replay, tool replay or implicit content resume follows.
-3. A two-second detector ring retains a wake utterance only if its beginning was
+3. A two-second command ring retains a wake utterance only if its beginning was
    established after 400 ms of local quiet inside that window. The classifier has
    no word alignment, so retained PCM includes the wake word; this is **not proof
    of exact post-keyword-only isolation**. A current hit with an unknown start
@@ -54,6 +56,9 @@ component evidence, not qualification of the new wake lifecycle.
    wakes open no conversation. Empty recovery probes alone may establish idle
    Live (no mic/cues/tools, 15-second bound, 5-second exponential backoff capped
    at 60 seconds); success restores availability, not the failed interaction.
+   Restoration and repeat announcements explicitly say “Jo Jaapje”. Microphone
+   frames during announcements are excluded from wake detection. Verify on the
+   actual speaker that neither announcement nor its echo activates Jaapje.
 
 HAL owns PyAudio and independent model/local-speech/hi-fi routes. Local speech has
 a separate 1 MiB bounded ring; it never counts as model/convergence/transcript

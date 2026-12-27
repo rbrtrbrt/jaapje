@@ -11,7 +11,7 @@ from .tools import ToolRegistry
 
 HOST_INSTRUCTIONS = """
 Je bent alleen verbonden tijdens een door de gebruiker gewekt gesprek.
-Een kaal 'Jaapje' zonder opdracht: bied aan gepauzeerde inhoud te hervatten en
+Een kaal 'Jo Jaapje' zonder opdracht: bied aan gepauzeerde inhoud te hervatten en
 wacht op toestemming; hervat nooit vanzelf. Een concrete opdracht gaat voor.
 Gebruik resume_content voor ongespecificeerd 'ga verder'; vraag bij onduidelijkheid.
 Gebruik end_conversation wanneer de gebruiker klaar is. TurnComplete is geen afscheid.

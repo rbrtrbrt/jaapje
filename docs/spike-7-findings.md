@@ -1,3 +1,5 @@
+> Superseded by [“Jo Jaapje” on LiveKit WakeWord 2](../README.md#getting-started). Historical findings only.
+
 # Spike #7: Wake Word Detection — Engine Choice, Custom Dutch Model & Findings
 
 **Status**: Complete. Latency follow-up resolved (see §Latency Resolution below); production integration unblocked.

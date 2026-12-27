@@ -89,9 +89,9 @@ def test_default_generation_requests_bounded_assistant_audio_and_publishes_playa
     assert [json.loads(request.content)["input"][0]["content"][0]["text"] for request in requests] == [
         "Ik probeer verbinding te maken.",
         "Ik heb op dit moment geen verbinding met internet. Ik laat het weten zodra het weer werkt.",
-        "De verbinding is weer hersteld. Zeg Jaapje als je me nodig hebt.",
+        "De verbinding is weer hersteld. Zeg Jo Jaapje als je me nodig hebt.",
         "Sorry, wat zei je?",
-        "Sorry, dat ging niet goed. Zeg nog eens Jaapje en herhaal je vraag.",
+        "Sorry, dat ging niet goed. Zeg nog eens Jo Jaapje en herhaal je vraag.",
         "Deze selectie is niet compleet. Ik speel de beschikbare nummers.",
     ]
     assert all(announcement.duration_seconds == pytest.approx(0.2) for announcement in announcements.values())

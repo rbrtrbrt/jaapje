@@ -249,7 +249,7 @@ class JaapjeAgent:
         try:
             while not self._shutdown:
                 self.health.connection("local_listening")
-                logger.info("[Jaapje] Lokaal luisteren naar Jaapje")
+                logger.info("[Jaapje] Lokaal luisteren naar Jo Jaapje")
                 wake_task = asyncio.create_task(self.listener.wait_wake(), name="wake-wait")
                 stop_task = asyncio.create_task(self._stop.wait(), name="wake-stop")
                 try:

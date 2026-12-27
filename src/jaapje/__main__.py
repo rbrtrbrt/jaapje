@@ -9,6 +9,7 @@ import os
 import signal
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -56,7 +57,7 @@ from .transcript import (
     disabled_snapshot,
 )
 from .usb_watchdog import find_alsa_capture_device, probe_capture_health
-from .wake_word import CachedLiveKitWakeWordDetector
+from .wake_word import LiveKitWakeWordDetector
 from .xvf import AECConvergenceMonitor, XVFPreflightError, preflight_hardware
 
 logger = logging.getLogger("jaapje")
@@ -64,8 +65,7 @@ logger = logging.getLogger("jaapje")
 ENV_PATH = Path(__file__).parent.parent.parent / ".env"
 PERSONALITY_PATH = Path(__file__).parent.parent.parent / "personality.txt"
 MEMORY_ROOT = Path(__file__).parent.parent.parent / "memory"
-WAKE_MODEL = Path(__file__).resolve().parents[2] / "wakeword-training" / "jaapje.onnx"
-WAKE_MEL = Path(__file__).resolve().parents[2] / "wakeword-training" / "melspectrogram.pinned.onnx"
+WAKE_MODEL = Path(__file__).resolve().parents[2] / "wakeword-training" / "jo_jaapje.onnx"
 
 
 def resolve_device(hal: AudioHAL, value: str) -> int:
@@ -100,17 +100,12 @@ async def main_async() -> None:
     parser.add_argument(
         "--wake-model", type=Path,
         default=Path(os.getenv("JAAPJE_WAKE_MODEL", str(WAKE_MODEL))),
-        help="cached wake classifier path (then JAAPJE_WAKE_MODEL)",
-    )
-    parser.add_argument(
-        "--wake-mel", type=Path,
-        default=Path(os.getenv("JAAPJE_WAKE_MEL", str(WAKE_MEL))),
-        help="required pinned mel frontend (then JAAPJE_WAKE_MEL; never stock mel)",
+        help="streaming LiveKit WakeWord 2 model path (then JAAPJE_WAKE_MODEL)",
     )
     parser.add_argument(
         "--wake-threshold", type=float,
-        default=float(os.getenv("JAAPJE_WAKE_THRESHOLD", "0.4")),
-        help="cached wake score threshold (then JAAPJE_WAKE_THRESHOLD; default 0.4)",
+        default=float(os.getenv("JAAPJE_WAKE_THRESHOLD", "0.80")),
+        help="wake score threshold (then JAAPJE_WAKE_THRESHOLD; default 0.80)",
     )
     parser.add_argument(
         "--input-device",
@@ -627,6 +622,11 @@ async def _run(args: argparse.Namespace) -> None:
         speech_hal = hal
 
         async def play_host_audio(pcm: bytes) -> None:
+            listener = agent.listener if agent is not None else None
+            with listener.announcement() if listener is not None else nullcontext():
+                await render_host_audio(pcm)
+
+        async def render_host_audio(pcm: bytes) -> None:
             duration = len(pcm) / 32_000
             speech_hal.enqueue_local_audio(pcm, 16000)
             try:
@@ -646,9 +646,8 @@ async def _run(args: argparse.Namespace) -> None:
             output_silent_for=hal.output_silent_for,
             activation_lock=activation_lock, clock=time.monotonic,
         )
-        detector = CachedLiveKitWakeWordDetector(
-            model_paths=[args.wake_model.expanduser()],
-            mel_pinned_path=args.wake_mel.expanduser(),
+        detector = LiveKitWakeWordDetector(
+            model_path=args.wake_model.expanduser(),
             threshold=args.wake_threshold,
         )
         agent = JaapjeAgent(
@@ -776,7 +775,7 @@ async def _run(args: argparse.Namespace) -> None:
         service_info = await asyncio.to_thread(capture_service_info, Path(__file__).resolve().parents[2])
         console.write(
             "\n=== Jaapje — Spraakgestuurd ===\n"
-            "Zeg Jaapje en stel meteen je vraag. De stijgende toon bevestigt dat Jaapje "
+            "Zeg Jo Jaapje en stel meteen je vraag. De stijgende toon bevestigt dat Jaapje "
             "je heeft gehoord. De dalende toon sluit het gesprek af. Ctrl+C stopt."
         )
         async def admin_progress_snapshot() -> dict[str, Any]:

@@ -454,6 +454,8 @@ def run_live(
     final memory health."""
     pa = SimulatedPortAudio()
     agent = make_agent(monkeypatch, pa)
+    # Duplex cue callbacks also feed the wake listener's 40 ms retention queue.
+    agent.hal.config.frames_per_buffer = 640
     worker = MemoryWorker(MemoryStore(root))
     agent.registry = create_registry(worker)
     agent.system_instruction = worker.instruction_provider("Basisinstructie")

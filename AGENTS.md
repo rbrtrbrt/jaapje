@@ -17,16 +17,15 @@ task lint                                     # ruff check
 task fmt                                      # ruff check --fix && ruff format
 task typecheck                                # pyright, strict: src/jaapje + both provider modules
 task test                                     # hermetic pytest suite
-task check                                    # lint + typecheck + pytest + test-audio — run before committing
+task check                                    # lint + typecheck + pytest + test-audio (ask first)
 task test-audio                               # AudioHAL smoke test: list devices, record 3s, play a tone
 task aec-probe                                # XVF3800 echo-floor measurement (needs the hardware)
-task test-wake-word                           # wake word accuracy/latency benchmark (stub detector by default)
-task record-wake-word -- --label jaapje --speaker <name>
+task record-wake-word -- --label jo_jaapje --speaker <name>
 task record-noise -- --category tv
 task lock                                     # uv lock
 ```
 
-Most `src/jaapje/test_*.py` files are argparse-driven harness scripts. The repository also has a hermetic pytest suite, including NRC binding tests; run it with `task test` or `uv run pytest -q`. `uv run python -m jaapje.test_wake_word_cached` (parity + latency checks for the cached detector) isn't wrapped in the Taskfile; run it directly.
+Most `src/jaapje/test_*.py` files are argparse-driven harness scripts. Run the hermetic pytest suite, including NRC binding tests, with `task test` or `uv run pytest -q`.
 
 The voice agent requires `.env` with `GEMINI_API_KEY` (copy from `.env.example`). Authenticated Passend Lezen reading also uses `PASSEND_LEZEN_EMAIL`/`PASSEND_LEZEN_PASSWORD`; its authorization gates are described under Content integration below. Standalone NRC tools use `NRC_USERNAME`/`NRC_PASSWORD`, private SSD `NRC_DATA_DIR` in production, and the same Gemini key for explicit alternative narration. The NRC CLI loads `.env` or an explicit `--env-file`. Never commit credentials, downloaded subscriber content or authentication state.
 
@@ -38,14 +37,21 @@ Update that runbook in the same change whenever startup flags/defaults, environm
 
 ## Before finishing a task
 
-Run `task check` (lint + typecheck + pytest + audio smoke test). For wake-word changes, also run the relevant harness directly (`uv run python -m jaapje.test_wake_word_cached` or `task test-wake-word`) — these aren't wired into `task check`.
+Run `task lint`, `task typecheck` and `task test` without hardware. Ask before `task check`: it also records three seconds of microphone audio and plays tones. For wake changes, use the real model offline (`task test-wake-word` alone uses a stub):
+
+```bash
+uv run pytest -q tests/test_wake_word.py
+task test-wake-word -- --detector livekit --model wakeword-training/jo_jaapje.onnx --reference-dir tests/fixtures/wake_word --snr inf
+```
+
+Report false wakes on the name-only recordings; do not tune the threshold on these clips. For acoustic qualification use [the release plan](docs/r1-first-release-plan.md) with the user present on Testing, not Production.
 
 ## Architecture
 
 **The voice runtime is a single process**, wired together in `__main__.py`:
 
 - `audio.py` — `AudioHAL`: PyAudio wrapper. Owns all mic/speaker I/O, built on top of `domain.py`/`playback.py`/`capture.py`'s value types and buffers (see "Audio pipeline" below).
-- `wake_word.py` — production `CachedLiveKitWakeWordDetector` with required pinned mel; `activation.py` owns continuous local capture, bounded off-callback inference, and activation-scoped command retention.
+- `wake_word.py` — streaming wake detection (see **Wake word** below); `activation.py` owns continuous local capture, bounded off-callback inference, and activation-scoped command retention.
 - `tools.py` — `ToolRegistry`: name→handler map, separate from the Gemini `FunctionDeclaration` list returned by `declarations()`. Base tools require updates to both `create_registry()` and `declarations()`; these are not auto-derived. Host tools use `host_tools.register_host_tools()`/`host_declarations()`. Passend Lezen and music handlers/declarations are installed together by `ContentRuntime.install()`.
 - `agent.py` — `JaapjeAgent` + free functions. Orchestrates the other three plus the Gemini Live session, decoding responses via `gemini_events.py`'s typed events rather than branching on raw SDK objects.
 
@@ -83,7 +89,7 @@ After static preflight, startup runs a bounded independent capture-health probe 
 
 - `run_session()` owns local capture; one local wake pauses host content before opening exactly one Live session. The same activation/audio lock excludes recovery probes and diagnostics. Lost/failed Live ends the interaction without replay or reconnect-resume; recovery probes establish availability only.
 - Follow-up turns reuse the healthy connection. `TurnComplete` ends a model turn, not a conversation. `end_conversation`, a deferred content start, or 30 s of user-speech inactivity after actual model output drains ends it; pending foreground work prevents timeout, accepted background work does not.
-- Rising cue follows connection readiness and 400 ms of initial-utterance quiet; the falling cue follows allowed model drain, before SDK cleanup/deferred start. Cue-overlap capture stays explicitly tagged, not silently erased: uncertain energy aborts with bundled repetition guidance. See [activation limits](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle) before changing retention or cue timing.
+- The rising cue acknowledges local detection before cloud setup; 400 ms of quiet gates initial upload, not the cue. Retain speech through the cue with tone filtering. An ambiguous start requests a reply without another wake; capture gaps or overflow require fresh activation. The falling cue follows allowed model drain, before SDK cleanup/deferred start. See [activation limits](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle) before changing retention or cue timing.
 - `_receive_loop` dispatches `gemini_events.decode()`'s typed events; it also records transcript deltas/terminal states and ignores completion in an interrupted message. Unknown-payload diagnostics and session resumption remain omitted.
 - Tool handlers are `handler(args, context)`: trusted Python `CallContext` carries input UTC time, run/session/turn/call IDs and activation ID, never overridden by model args. Sync handlers run off-loop; async handlers run on the loop; an independent worker keeps receive/interruption responsive. Microphone and function-response sends share one lock. One original call gets one FunctionResponse; background status is bounded for a later authorized request, not unsolicited model-event speech.
 - Free functions (`_receive_messages`, `_receive_loop`, `_handle_tool_calls`, `_play_inline`) are deliberately kept outside the `JaapjeAgent` class so they're testable without a full class instance — this split is an intentional convention, not incidental structure.
@@ -100,11 +106,7 @@ failure/cleanup and privacy limits, read [conversation recording](docs/admin-pan
 
 **Admin panel** (`admin/`, #54–#56; [editor/security/device verification](docs/admin-panel.md), [ADR-0003](docs/adr/0003-admin-panel-stdlib-thread.md)): Dashboard (`agent.health_snapshot()` plus `HabitAnalysis.snapshot()` status/alert and a manual-run button admitted by `request_run()` on the loop), raw Memory/Preferences editors and the mission editor (`analysis.mission` only, via `MemoryWorker.read_mission`/`save_mission`), served by stdlib `ThreadingHTTPServer` (at most 16 connection threads; routing serialized under one lock). Operational surfaces include searchable logs (`/logs`), playback inspection (`/playback`), confirmed audio-route diagnostics (`/audio`), supervised service restart (`/service`) and explicit analysis/habit state repair. It reads health via `run_coroutine_threadsafe` and memory only via `MemoryWorker`, off event-loop/PortAudio threads. It binds only `--admin-interface` (default `tailscale0`), fails closed into health without stopping voice, and has no auth (PRD R7). Every request passes `_network.admit` (Host, same-origin non-GET/HEAD, body cap) before `_panel.AdminPanel._route(Request)`. Script-free HTML forms carry revisions for saves, line markers, pins, person renames, confirmed resets and mission saves.
 
-**Wake word** (`wake_word.py`, `wakeword-training/`, `configs/`): a custom-trained Dutch ONNX model ("Jaapje") via LiveKit WakeWord — see `docs/spike-7-findings.md` for the underlying evaluation. Three detector implementations share one interface:
-
-- `StubDetector` — deterministic, fires every N frames, used by the harness/CI-style tests.
-- `LiveKitWakeWordDetector` — runs the full `livekit-wakeword` ONNX pipeline (mel → embeddings → classifier) every stride over a sliding 2s window.
-- `CachedLiveKitWakeWordDetector` — the production-intended variant. Caches the 15 of 16 embedding windows that don't change between strides, computing only the newest one (~12x speedup on Pi 4, ~278ms → ~22ms per prediction). This *requires* the pinned mel front-end (`wakeword-training/melspectrogram.pinned.onnx`, generated by `scripts/patch_mel_pinned.py`) because the stock mel model's global `ReduceMax` normalization breaks the shift-invariance the caching relies on — passing the unpinned mel here silently produces wrong scores on real speech.
+**Wake word** (`wake_word.py`): “Jo Jaapje”, not “Jaapje” alone. `LiveKitWakeWordDetector` loads `wakeword-training/jo_jaapje.onnx` at construction (threshold `0.80`); `StubDetector` is for deterministic tests. Keep warm-up off the listener queue and pass `SessionOptions` through LiveKit WakeWord 2 for its ARM compatibility settings. The model collects arbitrary frames into 1,280-sample (80 ms) steps; a partial step returns zero, so compare peak `last_score`. Reset streaming state on every listener generation change: the model remembers about 12 seconds, independent of the two-second command lookback. Keep microphone input out of wake detection during announcements: restoration and repetition guidance say the wake phrase.
 
 **Tools**: time, six memory tools, host `end_conversation`/`resume_content`, Passend Lezen and music. Weather/RSS, direct NRC and voice progress writers are absent. Keep handler registration and Gemini declarations together; the host's short Dutch prompt governs bare-wake offers and explicit acceptance.
 
@@ -153,7 +155,7 @@ Vocabulary:
 ## Conventions
 
 - Ruff applies across the repository (with vendored/reference exclusions); strict pyright covers `src/jaapje` and both provider modules.
-- `pyproject.toml` has no `train`/`eval`/`export`/`voxcpm` extras despite `configs/jaapje-wakeword.yaml` referencing `uv sync --extra train` — wake word *model training* (via `livekit-wakeword` CLI + VoxCPM2 Dutch TTS) is a separate, currently under-specified offline workflow from the app's own dependencies.
+- Train the wake model on the Mac in `~/repos/rbrt/jaapje-audio/yo-jaapje`. The wake training configs in this checkout are historical only.
 
 ## Agent skills
 

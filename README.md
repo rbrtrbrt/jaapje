@@ -8,9 +8,8 @@ Jaapje is a custom hardware device — a Pi in a lasercut plywood enclosure with
 
 R1 implementation is integrated on branch `r1`; it is not yet a physically qualified deployment. Current evidence and open device/live gates are recorded in the [release ledger](docs/memory-release-acceptance.md).
 
-- Local cached/pinned wake activation with disconnected idle listening, a bounded command buffer and healthy multi-turn Gemini conversations. Runtime lifecycle tests are hardware-free; end-to-end wake/acoustic qualification remains open.
+- Local **“Jo Jaapje”** activation with disconnected idle listening, a bounded command buffer and multi-turn Gemini conversations. End-to-end wake and acoustic qualification remains open.
 - Voice tools for time, memory, conversation/content ownership, Passend Lezen and local music. Weather/RSS and direct `nrc_*` voice bindings are removed.
-- A custom-trained Dutch wake word model ("Jaapje"), benchmarked on real Pi 4 hardware. See [`docs/spike-7-findings.md`](docs/spike-7-findings.md).
 - A standalone NRC edition reader remains available as a separate CLI/library, not the R1 voice route. See its [provider interface](providers/nrc/README.md).
 - Structured runtime health, opt-in private JSONL transcripts (or the SSD diagnostic profile that feeds habit learning), and bounded SIGINT/SIGTERM/resource cleanup. See [runtime operations and verification](docs/issue-34-runtime-operations.md).
 - Agent memory (spec #31) as hand-editable Markdown, one directory per domain, with a filename index, on-demand `readMemory` and pin-controlled initial context. See "Memory" below.
@@ -28,14 +27,14 @@ Phone calls, radio, physical controls and final on-device wake/reading/music/AEC
 
 - **Python 3.14**, single-process production runtime — no TypeScript, no Bun, no separate services. Vendored examples may contain other languages.
 - [`google-genai`](https://pypi.org/project/google-genai/) 2.x for the Gemini Live API (`gemini-4-live` by default), bidirectional audio + tool calling over one WebSocket session.
-- `pyaudio` for audio I/O, `livekit-wakeword` (ONNX, conv-attention) for local wake word detection.
+- `pyaudio` for audio I/O, `livekit-wakeword` 2.x for local streaming ONNX wake detection.
 - `httpx` for Passend Lezen, authorized headless Chromium for Dedicon reader text, `mutagen` for local music tags, and `ffmpeg`/`ffprobe` for local media. The standalone NRC binding retains `curl-cffi`, `selectolax`, JSON Schema and Poppler validation.
 - `uv` for dependency management, `ruff` for lint/format, `pyright` (strict mode) for type checking, [Task](https://taskfile.dev) as the command runner.
 - Target deployment: Raspberry Pi 4, remote-managed over Tailscale.
 
 ## Getting started
 
-Requires Python 3.14, [`uv`](https://docs.astral.sh/uv/), and [`task`](https://taskfile.dev). Production startup requires the pinned XVF3800 firmware/DSP preflight and cached wake models; hermetic tests use simulated hardware. Do not run live microphone/playback trials without the user's explicit approval.
+Requires Python 3.14, [`uv`](https://docs.astral.sh/uv/), and [`task`](https://taskfile.dev). Production startup requires the pinned XVF3800 firmware/DSP preflight and the bundled wake model. Stop both services before changing the shared checkout or environment. Do not run live microphone/playback trials without the user's explicit approval.
 
 ```bash
 task setup                      # uv sync --dev
@@ -47,14 +46,11 @@ Startup prints available audio devices after hardware preflight. Explicitly sele
 
 Content tools require an explicit private SSD `--data-dir`/`JAAPJE_DATA_DIR`; without it, local wake/time/memory remain available without installing phantom reading/music tools. Use [DEPLOYMENT.md](DEPLOYMENT.md) for content roots, credentials, rights/TTS authorization, the common Testing/Production supervisor and rollback. Missing Passend Lezen credentials are source-local unavailability, not a reason to disable local music or administration.
 
-Startup listens locally: say “Jaapje” to authorize one connection. `--wake-model`,
-`--wake-mel`, and `--wake-threshold` override `JAAPJE_WAKE_MODEL`,
-`JAAPJE_WAKE_MEL`, and `JAAPJE_WAKE_THRESHOLD` respectively; defaults are the
-checkout's `wakeword-training/jaapje.onnx`, required `melspectrogram.pinned.onnx`,
-and threshold `0.4`. Never substitute the unpinned mel front-end.
-Path overrides must reference the identical qualified frontend binary; cached
-detection checks its SHA-256 before creating ONNX sessions. A different frontend
-requires explicit parity/recall requalification, not a silent replacement.
+Startup listens locally: say **“Jo Jaapje”** to authorize one connection.
+“Jaapje” alone is the assistant's name, not a wake command. `--wake-model`
+and `--wake-threshold` override `JAAPJE_WAKE_MODEL` and `JAAPJE_WAKE_THRESHOLD`;
+the defaults are `wakeword-training/jo_jaapje.onnx` and `0.80`. The model includes
+its own audio front-end and requires LiveKit WakeWord 2. A missing model stops startup.
 
 `--model` selects the Gemini Live model, overriding `JAAPJE_GEMINI_MODEL` in the environment or `.env`. Unset uses `gemini-4-live`. Startup logs the selected model and installed SDK version; rejected model/access/configuration stops with an error, never a fallback. Jaapje uses [Gemini 4 Live's default fast mode](https://aistudio.google.com/docs/models/gemini-4-live#migrating) for blocking tools.
 
@@ -84,7 +80,7 @@ Newspaper narration uses distinct voices: **Kore** for Trouw and
 the assistant voice is reserved rather than reused. Audiobooks keep their original
 recorded narrator. Voice/model fallback is not automatic.
 
-Say **“Jaapje, hoe laat is het?”** in one breath. The rising beep acknowledges a local wake, not a ready connection. Keep speaking through it. The falling cue ends the interaction after allowed model drain. Capture retains a bounded wake utterance (up to 20 seconds) including the wake word. If Jaapje asks **“Sorry, wat zei je?”**, just repeat the question, without saying Jaapje again. Six seconds without a reply closes the interaction locally. Missing frames or overflow still require a fresh wake. Opening cue failure within the two-second bound remains fatal. See [activation/outage lifecycle and limits](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle).
+Say **“Jo Jaapje, hoe laat is het?”** in one breath. The rising beep acknowledges a local wake, not a ready connection. Keep speaking through it. The falling cue ends the interaction after allowed model drain. Capture retains a bounded wake utterance (up to 20 seconds) including the wake phrase. If Jaapje asks **“Sorry, wat zei je?”**, just repeat the question, without another wake. Six seconds without a reply closes the interaction locally. Missing frames or overflow still require a fresh wake. Wait until local announcements finish before saying “Jo Jaapje”: wake detection ignores microphone input during them. Opening cue failure within the two-second bound remains fatal. See [activation/outage lifecycle and limits](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle).
 
 Capture buffers now contain 640 samples at 16 kHz (40 ms), matching the speech gate's calibrated frame duration. The gate retains the unchanged -26 dBFS / 600 ms window / 280 ms active / 800 ms pre-roll defaults. When the gate confirms speech during playback, Jaapje clears its playback queue locally instead of waiting for Gemini's interruption event. Its confirmation log reports captured PCM duration, **not** speech-onset-to-speaker-silence latency. **Known limit:** a short interjection such as “Stop” is too brief for the gate. In the measured trial, Jaapje stopped about 1.3 s after speech began. See [timing correction and trial results](docs/issue-34-runtime-operations.md#issue-36-capturegate-duration-correction) and [issue #36](../../issues/36).
 
@@ -152,25 +148,30 @@ The panel binds only the configured Tailscale interface (`tailscale0`, port `808
 
 ```bash
 task              # list all tasks
-task check         # lint + typecheck + pytest suite + audio smoke test — run before committing
+task check         # lint + typecheck + pytest suite + audio smoke test (ask first)
 task lint          # ruff check
 task fmt           # ruff check --fix && ruff format
 task typecheck     # strict app + Passend Lezen/NRC provider modules
 task test          # hermetic pytest suite
 task test-audio    # list devices, record 3s, play a tone
-task test-wake-word
-task record-wake-word -- --label jaapje --speaker <name>
+task record-wake-word -- --label jo_jaapje --speaker <name>
 task record-noise -- --category tv
 ```
 
-The cached detector harness is available directly:
+Run the real wake model without audio hardware (`task test-wake-word` alone uses a stub):
 
 ```bash
-uv run python -m jaapje.test_wake_word benchmark          # accuracy/latency benchmark (stub detector by default)
-uv run python -m jaapje.test_wake_word record --label jaapje --speaker <name>
-uv run python -m jaapje.test_wake_word record-noise --category tv
-uv run python -m jaapje.test_wake_word_cached              # parity + latency tests for the cached detector
+uv run pytest -q tests/test_wake_word.py
+task test-wake-word -- --detector livekit --model wakeword-training/jo_jaapje.onnx --reference-dir tests/fixtures/wake_word --snr inf
 ```
+
+The synthetic “Jo Jaapje” clips are positives. The ten real-voice “Jaapje”
+clips and TV/radio noise are negatives. These are regression checks, not a
+threshold-tuning set or a substitute for [live trials](docs/r1-first-release-plan.md).
+
+With permission, `task record-wake-word -- --speaker user1` records “Jo Jaapje”
+under `recordings/jo_jaapje/`. To benchmark those clips instead of the default
+synthetic references, use `--reference-dir recordings/jo_jaapje`.
 
 The NRC reader uses `NRC_USERNAME`/`NRC_PASSWORD` and the existing Gemini key for
 explicit alternative narration. Set `NRC_DATA_DIR` to private SSD storage in
@@ -199,7 +200,7 @@ Explicit serialized same-day manual reruns are allowed; scheduled dates remain d
 src/jaapje/
 ├── agent.py               # JaapjeAgent: Gemini Live session, receive loop, tool dispatch
 ├── audio.py                # AudioHAL: PyAudio wrapper, mono/stereo + resampling helpers
-├── wake_word.py             # WakeWordDetector implementations (stub, LiveKit, cached LiveKit)
+├── wake_word.py             # Streaming LiveKit WakeWord 2 detector and test stub
 ├── tools.py                 # ToolRegistry + tool declarations/handlers
 ├── content_runtime.py       # Process content composition, preferences, jobs and projections
 ├── content_host.py          # Exclusive focus and generation-fenced start tickets
@@ -213,10 +214,11 @@ src/jaapje/
 
 providers/passend_lezen/       # Authenticated source, canonical tools/history, complete artifacts and local reading
 providers/nrc/                 # Standalone NRC CLI/library; not registered in R1 voice
-wakeword-training/            # Trained ONNX wake word model + pinned mel front-end + eval artifacts
-configs/                      # livekit-wakeword training configs
-scripts/                       # Pi setup, wake word profiling, mel-pinning utility
-recordings/                    # Real-voice wake word clips + noise samples used for benchmarking
+wakeword-training/            # jo_jaapje.onnx, trained on the Mac
+configs/                      # XVF3800 settings and historical wake training configs
+scripts/                       # Pi setup, hardware diagnostics and announcement generation
+tests/fixtures/wake_word/      # Synthetic “Jo Jaapje” clips
+recordings/                    # “Jaapje” alone and background noise (negative examples)
 example_code/                  # Vendored Gemini Live API reference examples (not part of the app)
 docs/                          # Spike findings and other engineering notes (see below)
 personality.txt                # Dutch system prompt loaded at startup

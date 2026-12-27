@@ -276,7 +276,7 @@ async def run_local(self):
         clock.cancel()
         await wake
 agent.JaapjeAgent.run_session = run_local
-m.CachedLiveKitWakeWordDetector = lambda **kw: TriggerDetector()
+m.LiveKitWakeWordDetector = lambda **kw: TriggerDetector()
 class Session:
     async def send_realtime_input(self, **kw): pass
     async def receive(self):

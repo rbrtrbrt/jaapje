@@ -4,6 +4,10 @@ This is the integration evidence ledger, not a declaration that R1 is acoustical
 
 For the ordered operator/user gates before first handover, use the [R1 first-release acceptance plan](r1-first-release-plan.md). It is a draft checklist, not evidence that those tests have run.
 
+The cached detector results below are historical. The streaming LiveKit WakeWord 2
+candidate uses “Jo Jaapje” at `0.80`; the ten name-only recordings are now
+**negative** examples. Earlier passes do not qualify this model or its announcements.
+
 ## Working release: 2026-11-16
 
 Implementation continues on uppercase branch `R1` in `/home/robert/jaapje-r1`, not installed over the user's existing checkout. Hardware: Raspberry Pi 4, arm64 Linux, XVF3800 enumerated, SSD mounted at `/mnt/ssd`; ALSA also reports a USB Composite Device, which is not independently verified here as an audible PCM2704 route. No live microphone recording, speaker playback, reboot, physical USB replug or service installation was performed by this implementation session.
@@ -48,7 +52,7 @@ The final scoped reviewer found no remaining hard findings in the last shared-se
 
 | Owner issues | Relevant existing branches/artifacts | Integration decision |
 | --- | --- | --- |
-| #68–#72 | `main`, `transplant-aec-poc`, wake/spike branches and recorded fixtures | Preserve capture/gate/cue/preflight/convergence foundations and pinned cached models; replace reconnect ownership with explicit activation, not historical acoustic acceptance |
+| #68–#72 | `main`, `transplant-aec-poc`, wake/spike branches and recorded fixtures | Preserve capture/gate/cue/preflight/convergence foundations; use streaming wake detection and explicit activation, not historical acoustic acceptance |
 | #73–#76 | `main` Passend Lezen recon/schema; standalone NRC from the source-control lineage | Use authenticated Passend Lezen contracts and authorized reader; retain NRC separately without an R1 fallback |
 | #77–#78 | `music-playback` at `09966c6` | Reuse published vocabulary/privacy/specification; no existing player delivery was claimed by that branch |
 | #79–#87 | `addin-memory` through `9b280b9`, merged by `da2f570` | Reuse tested store/learning substrate, then migrate authority, state-loss and current-contract behavior; remove legacy voice progress writers |
@@ -89,7 +93,7 @@ For each scenario record date, exact build/configuration, observed result, failu
 | #84/#85 | Spoken tool-call ledger plus intact actual render provenance; selected real-user-log extraction; conservative gaps/prompted evidence | Synthetic success or a provider ServerError is not real-user semantic acceptance |
 | #86/#87/#90 | Replay-safe repeated manual runs, low-evidence housekeeping, reset/repair floors, partial/uncertain outcomes, persistent failure alerts and bounded shutdown | Natural-language contradiction/proposal classification remains best-effort; it must not be described as deterministic semantic protection |
 | #88–#92 | Real tailnet browser edits/status/logs/manual-run/restart/diagnostics while deployed content/conversation/suspension are exercised | Local/headless browser and fake outputs do not prove tailnet reachability, sound or restarted production state |
-| #69/#70 | Actual local-listening/activation/command/cue/multiturn/end/content-start/outage/probe flow, observed connections and mic sends | Cached wake classifier gives no keyword endpoint; boundary-ambiguous/overflow capture must refuse upload and request repetition; cue-overlap speech remains unqualified |
+| #69/#70 | Actual local-listening/activation/command/cue/multiturn/end/content-start/outage/probe flow, observed connections and mic sends | Streaming wake model gives no keyword endpoint; boundary-ambiguous/overflow capture must refuse upload and request repetition; cue-overlap speech remains unqualified |
 | #94 | Actual SSD/device binding, fail-closed preflight, mount failures, sandboxed signals/restart and paused exact restore | Unit parser acceptance is not a service lifecycle trial |
 
 ### Single owners for physical/resource qualification
@@ -147,8 +151,9 @@ not installed/promoted. Permission is not evidence of acoustic or semantic quali
 
 The exact text is `TEXT` in `src/jaapje/announcements.py`; the recordings are
 `assets/announcements/{grace,connection_lost,connection_restored,clarify,repeat,music_incomplete}.wav`.
-Inspect/download them from branch `R1` and audition deliberately on the intended
-device/output; this clarification does not play them.
+Audition the exact candidate's recordings on the intended device/output with the
+user present. Check that `connection_restored.wav` and `repeat.wav` both say
+“Jo Jaapje” and neither activates the listener, including after playback ends.
 
 Jaapje's Live conversation and prerecorded announcements use **Tova**
 (`en-us-tova`). The earlier Charon evidence does not qualify Tova.
@@ -183,8 +188,8 @@ or double-counting under a different topic/key.
 
 #### Wake boundary limitation
 
-The cached classifier reports that “Jaapje” was detected, not the exact word endpoint.
-For a continuous “Jaapje, lees mijn boek”, the runtime retains the locally bounded
+The streaming model reports detection of “Jo Jaapje”, not the exact phrase endpoint.
+For a continuous “Jo Jaapje, lees mijn boek”, the runtime retains the locally bounded
 utterance including the keyword when its beginning is known. The opening cue
 acknowledges local detection; speech through it is retained with tone filtering.
 An ambiguous start discards the original input and invites a fresh reply without

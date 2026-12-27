@@ -348,13 +348,42 @@ def test_queued_and_late_detector_positives_cannot_reactivate_released_input():
     asyncio.run(run(ambiguous=True))
 
 
-def test_cached_detector_refuses_unknown_frontend_before_any_model_session(tmp_path):
-    import pytest
+def test_announcement_cannot_wake_even_with_delayed_capture_or_partial_model_state():
+    async def run():
+        incoming = asyncio.Queue()
+        primed = asyncio.Event()
+        loop = asyncio.get_running_loop()
 
-    from jaapje.wake_word import CachedLiveKitWakeWordDetector
+        class Detector:
+            def reset(self):
+                self.partial = False
 
-    frontend = tmp_path / 'unpinned.onnx'
-    frontend.write_bytes(b'not the qualified pinned mel graph')
-    detector = CachedLiveKitWakeWordDetector([tmp_path / 'classifier.onnx'], frontend)
-    with pytest.raises(ValueError, match='qualified pinned mel'):
-        detector.process(bytes(1280))
+            def process(self, pcm):
+                if pcm == frame(0, 10000).chunk.data:
+                    self.partial = True
+                    loop.call_soon_threadsafe(primed.set)
+                elif self.partial or pcm == frame(0, 12000).chunk.data:
+                    return 0
+                return -1
+
+            def close(self):
+                pass
+
+        listener = LocalWakeListener(incoming.get, Detector(), threshold_dbfs=-26)
+        listener.start()
+        try:
+            incoming.put_nowait(frame(0, 10000))
+            await asyncio.wait_for(primed.wait(), 1)
+            with listener.announcement():
+                incoming.put_nowait(frame(1, 12000))
+                await asyncio.sleep(0)
+                delayed = frame(2, 12000)
+            incoming.put_nowait(delayed)
+            incoming.put_nowait(frame(3, 9000))
+            incoming.put_nowait(frame(4, 12000))
+            wake = await asyncio.wait_for(listener.wait_wake(), 1)
+            assert wake.detected == 4
+        finally:
+            await listener.close()
+
+    asyncio.run(run())

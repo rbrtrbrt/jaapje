@@ -1,7 +1,8 @@
 """Local-only capture owner and bounded, activation-scoped command retention.
 
 The classifier has no word alignment. A wake authorizes only an explicitly
-silence-delimited utterance beginning inside its two-second detector window.
+silence-delimited utterance beginning within two seconds before detection,
+independent of how much history the streaming model uses.
 A current hit with an ambiguous start can authorize a fresh, prompted reply,
 never the original audio. Capture loss, backlog and overflow fail closed.
 """
@@ -13,7 +14,8 @@ import queue
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
@@ -77,6 +79,8 @@ class LocalWakeListener:
         self._changed = asyncio.Event()
         self._closed = threading.Event()
         self._active = False
+        self._announcements = 0
+        self._listen_from_ns = 0
         self._generation = 0
         self._quiet = 0
         self._boundary = False
@@ -95,6 +99,18 @@ class LocalWakeListener:
         self._thread = threading.Thread(target=self._infer, name="local-wake", daemon=True)
         self._thread.start()
         self._pump = asyncio.create_task(self._capture(), name="local-capture")
+
+    @contextmanager
+    def announcement(self) -> Generator[None]:
+        """Keep host speech out of wake inference, including late capture deliveries."""
+        if not self._active:
+            self.release()  # Fence queued hits and reset streaming history.
+        self._announcements += 1
+        try:
+            yield
+        finally:
+            self._listen_from_ns = time.monotonic_ns()
+            self._announcements -= 1
 
     def _infer(self) -> None:
         generation = -1
@@ -151,6 +167,10 @@ class LocalWakeListener:
                         self._last_audible = None
                         self._generation += 1
                 self._last_sequence = sequence
+                if not self._active and (
+                    self._announcements or captured.chunk.captured_at_ns < self._listen_from_ns
+                ):
+                    continue
                 if captured.cue_overlap:
                     if not self._active:
                         continue  # Do not feed the closing tail to wake inference.
@@ -207,7 +227,7 @@ class LocalWakeListener:
                     try:
                         self._work.put_nowait((self._generation, captured))
                     except queue.Full:
-                        # A discontinuous classifier window cannot authorize
+                        # A discontinuous capture stream cannot authorize
                         # any preceding PCM. Re-prime after the backlog drains.
                         self._generation += 1
                         self._boundary = False

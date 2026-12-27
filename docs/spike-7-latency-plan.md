@@ -1,3 +1,5 @@
+> Superseded by [“Jo Jaapje” on LiveKit WakeWord 2](../README.md#getting-started). Historical plan only.
+
 # Spike #7 Follow-up: Wake Word Latency Reduction Plan
 
 **Status**: A2 (pin mel + cache) and A4 (session tuning) complete — real-time at 80 ms stride, cached predict ~22 ms, recall 10/10. Next: A6 (incremental mel → ~14 ms), A3 (re-prime stall), A5/A7/A8.

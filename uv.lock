@@ -350,7 +350,7 @@ requires-dist = [
     { name = "google-genai", specifier = ">=2.13,<3" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "jsonschema", specifier = ">=4.26,<5" },
-    { name = "livekit-wakeword", specifier = ">=0.2.0" },
+    { name = "livekit-wakeword", specifier = ">=2.2,<3" },
     { name = "mutagen", specifier = ">=1.47" },
     { name = "pyaudio", specifier = ">=0.2.14" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
@@ -394,15 +394,15 @@ wheels = [
 
 [[package]]
 name = "livekit-wakeword"
-version = "0.2.1"
+version = "2.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "onnxruntime" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/34/29/30cadc7d03635f76dfe7aeb0359cd0e2fdccaf08ed101936dac0c26dc6f7/livekit_wakeword-0.2.1.tar.gz", hash = "sha256:cf2d9cf4867812c06788f64c15e49abd909d9d6291f0a13f1c3f9cb649fa6127", size = 1891150, upload-time = "2026-05-20T22:47:23.94Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a5/f3/d3c20912b8aee58bb73d7741180d5d6cd3307732dc2c3c0a97807a03256c/livekit_wakeword-2.2.0.tar.gz", hash = "sha256:4619e82c919483e0afab29bebe093446a677cc6ddce50a1c33f9b4e85f16aac2", size = 68719, upload-time = "2026-12-16T16:43:20.333Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/76/ee/47127a539b73361e141d578ab0e3afdeae16918048359f378cf1c7116a2e/livekit_wakeword-0.2.1-py3-none-any.whl", hash = "sha256:9576e103b6777619342ef9cce1d47727c39f1d6b7b564238f3467ace4d10a99a", size = 1911465, upload-time = "2026-05-20T22:47:21.824Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/47/22862923d643af60a7ff47627cb365f45fcb4670a03b5aaf4f60c50d3462/livekit_wakeword-2.2.0-py3-none-any.whl", hash = "sha256:0c95cb0b72efd0985cfc15b3bf79ddb971920f2fc8fa3608b8e10fed89b68620", size = 79272, upload-time = "2026-12-16T16:43:19.026Z" },
 ]
 
 [[package]]

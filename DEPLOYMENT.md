@@ -209,6 +209,13 @@ to `/home/robert/.config/jaapje/common.env`.
 
 CLI arguments override environment settings; environment settings override shipped defaults. The checkout-root `.env` does not overwrite an already supplied environment value. Keep credentials, calibration and explicit model selection identical between Testing and Production. Invalid models fail visibly; there is no automatic substitute. Standalone NRC credentials remain separate and are not a daily-paper fallback for R1.
 
+For local **“Jo Jaapje”** detection, use the bundled `wakeword-training/jo_jaapje.onnx`
+and threshold `0.80`. Check `common.env` and `.env` for stale `JAAPJE_WAKE_MODEL`
+or `JAAPJE_WAKE_THRESHOLD` overrides (`--wake-model` and `--wake-threshold` take
+precedence). A missing wake model stops startup. Deploy and roll back the detector,
+model and locked environment together with both instances stopped: the streaming
+LiveKit WakeWord 2 model is incompatible with the earlier runtime and vice versa.
+
 An existing `common.env` model pin overrides the new `gemini-4-live` default. For
 Testing-only qualification while Production is still pinned, a `jaapje@testing.service.d/`
 drop-in named `live-model-trial.conf` with `[Service]` and `UnsetEnvironment=JAAPJE_GEMINI_MODEL`
@@ -377,14 +384,14 @@ sudo systemctl status jaapje@testing.service --no-pager
 sudo journalctl -u jaapje@testing.service -f
 ```
 
-The target runtime starts in local wake listening, not an idle Live connection. Say one continuous “Jaapje, [command]” without pausing for the rising acknowledgement. `Wektoon` reports request and callback completion times from detection, not acoustic arrival. For `Onduidelijk begin`, verify the bundled `clarify.wav` asks “Sorry, wat zei je?” and accepts a reply without another wake. Silence should give the falling tone after six seconds without opening Live. `Activatie afgebroken` or `Activatie mislukt` indicates a failed activation requiring a fresh wake. Wait for `Lokaal luisteren naar Jaapje` after local feedback before the next independent trial. Stop journal following with Ctrl+C without stopping the service.
+The target runtime starts in local wake listening, not an idle Live connection. Say “Jo Jaapje, hoe laat is het?” in one breath without pausing for the rising acknowledgement. `Wektoon` reports request and callback completion times from detection, not acoustic arrival. For `Onduidelijk begin`, verify the bundled `clarify.wav` asks “Sorry, wat zei je?” and accepts a reply without another wake. Silence should give the falling tone after six seconds without opening Live. `Activatie afgebroken` or `Activatie mislukt` indicates a failed activation requiring a fresh wake. Wait for local feedback to finish and listening to resume before the next independent trial. Stop journal following with Ctrl+C without stopping the service.
 
 Use the single-owner acceptance gates rather than declaring success from a device list:
 
 1. Observe no idle/pre-activation microphone uploads or standing Live session. Exercise healthy follow-ups, semantic end and inactivity after actual playback, then a fresh activation.
 2. Exercise real book, Trouw, NRC and hi-fi selections, exact pause/resume/checkpoints, validated article generation and source/version identity. SDK cleanup must not clear newly authorized local content.
 3. Follow [#71](https://github.com/rbrtrbrt/jaapje/issues/71) for conversational acoustic qualification and [#72](https://github.com/rbrtrbrt/jaapje/issues/72) for the one shared idle/reading/music qualification run. Historical gate logs do not establish physical silence.
-4. Observe outage grace/cutoff/prerecorded output and bounded empty Live recovery probes. Recovery restores availability only; neither content nor an interrupted request resumes.
+4. Observe outage grace/cutoff/prerecorded output and bounded empty Live recovery probes. Recovery restores availability only; neither content nor an interrupted request resumes. Verify that restoration and repeat guidance both say “Jo Jaapje” without triggering a wake. Microphone input is excluded from detection during announcements; try a fresh wake after each finishes.
 5. Over the tailnet browser, inspect real playback and logs, edit memory/preferences/mission, run analysis, and explicitly test restart and each diagnostic route. Diagnostics are audible and are never automatic acceptance.
 6. Record actual build, device routes/levels, source/model, counts/timing and failures in the [release ledger](docs/memory-release-acceptance.md); link the single actual-Pi admin resource comparison rather than inventing thresholds.
 

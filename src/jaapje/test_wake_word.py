@@ -8,9 +8,9 @@ Three modes:
                  latency, and resource usage.
 
 Usage:
-  python -m jaapje.test_wake_word record --label jaapje --speaker user1 --duration 2
+  python -m jaapje.test_wake_word record --label jo_jaapje --speaker user1 --duration 2
   python -m jaapje.test_wake_word record-noise --category tv --duration 30
-  python -m jaapje.test_wake_word benchmark --detector stub
+  python -m jaapje.test_wake_word benchmark --detector livekit --model wakeword-training/jo_jaapje.onnx
 """
 
 import argparse
@@ -39,7 +39,9 @@ from .wake_word import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_RECORD_DIR = Path("recordings")
+DEFAULT_LABEL = "jo_jaapje"
+DEFAULT_RECORD_DIR = Path("recordings") / DEFAULT_LABEL
+DEFAULT_REFERENCE_DIR = Path("tests/fixtures/wake_word")
 DEFAULT_NOISE_DIR = Path("recordings/noise")
 DEFAULT_RESULTS_DIR = Path("benchmark_results")
 
@@ -232,7 +234,8 @@ def record_utterance(
     path = output_dir / filename
 
     print(f"\n🎤 Opname '{label}' (spreker: {speaker}, {duration}s)")
-    print(f"   Spreek '{label}' uit na de piep...")
+    phrase = "Jo Jaapje" if label == DEFAULT_LABEL else label
+    print(f"   Spreek '{phrase}' uit na de piep...")
     sys.stdout.flush()
     time.sleep(1)
 
@@ -282,11 +285,14 @@ def _load_clips(directory: Path) -> list[AudioClip]:
                     sw * 8,
                 )
                 continue
-            # Parse label from filename: label_speaker_timestamp.wav
+            # Recorded and synthetic clips use label_speaker_timestamp-or-index.wav.
             stem = wav_path.stem
-            parts = stem.split("_")
-            label = parts[0] if parts else stem
-            speaker = parts[1] if len(parts) > 1 else "unknown"
+            if stem.startswith(f"{DEFAULT_LABEL}_"):
+                label = DEFAULT_LABEL
+                rest = stem.removeprefix(f"{label}_")
+            else:
+                label, _, rest = stem.partition("_")
+            speaker = rest.partition("_")[0] or "unknown"
             clips.append(
                 AudioClip(pcm=pcm, sample_rate=sr, label=label, speaker=speaker, path=wav_path)
             )
@@ -333,7 +339,7 @@ def _run_trial(
     """
     detector.reset()
     frame_bytes = detector.frame_length * WAKE_WORD_SAMPLE_WIDTH
-    total_frames = max(len(audio) // frame_bytes, 1)
+    total_frames = (len(audio) + frame_bytes - 1) // frame_bytes
 
     detections: list[DetectionEvent] = []
     detection_queue: list[DetectionEvent] = []
@@ -620,16 +626,16 @@ def save_results(run: BenchmarkRun, output_dir: Path) -> Path:
 # ── CLI ────────────────────────────────────────────────────────────────────
 
 
-def _make_detector(name: str, model_paths: list[str] | None = None) -> WakeWordDetector:
+def _make_detector(name: str, model_path: Path | None = None) -> WakeWordDetector:
     if name == "stub":
         return StubDetector(detect_every_n_frames=50)
     if name == "livekit":
-        paths = model_paths or []
-        if not paths:
+        if model_path is None:
             raise ValueError(
-                "--model is required for detector 'livekit' (e.g. --model jaapje.onnx)"
+                "--model is required for detector 'livekit' "
+                "(e.g. --model wakeword-training/jo_jaapje.onnx)"
             )
-        return LiveKitWakeWordDetector(model_paths=paths)
+        return LiveKitWakeWordDetector(model_path=model_path)
     raise ValueError(f"Unknown detector: {name}. Available: stub, livekit")
 
 
@@ -639,7 +645,7 @@ def main() -> None:
 
     # record
     rec = sub.add_parser("record", help="Record wake-word utterances")
-    rec.add_argument("--label", default="jaapje", help="Wake word label")
+    rec.add_argument("--label", default=DEFAULT_LABEL, help="Wake word label (default: jo_jaapje)")
     rec.add_argument("--speaker", default="user1", help="Speaker identifier")
     rec.add_argument("--duration", type=float, default=2.0, help="Recording duration in seconds")
     rec.add_argument("--count", type=int, default=1, help="Number of recordings")
@@ -659,12 +665,12 @@ def main() -> None:
 
     # benchmark
     bench = sub.add_parser("benchmark", help="Run wake word benchmark")
-    bench.add_argument("--detector", default="stub", help="Detector to use (stub)")
+    bench.add_argument("--detector", default="stub", choices=("stub", "livekit"))
     bench.add_argument(
         "--reference-dir",
         type=Path,
-        default=DEFAULT_RECORD_DIR,
-        help="Directory with reference .wav files",
+        default=DEFAULT_REFERENCE_DIR,
+        help="Positive Jo Jaapje WAVs (default: synthetic clips; use recordings/jo_jaapje for local recordings)",
     )
     bench.add_argument(
         "--noise-dir", type=Path, default=DEFAULT_NOISE_DIR, help="Directory with noise .wav files"
@@ -688,9 +694,7 @@ def main() -> None:
         default=10.0,
         help="Duration of false-positive trials in seconds",
     )
-    bench.add_argument(
-        "--model", nargs="+", help="Paths to ONNX model files (for livekit detector)"
-    )
+    bench.add_argument("--model", type=Path, help="ONNX model file (required for livekit)")
     bench.add_argument("--output-dir", type=Path, default=DEFAULT_RESULTS_DIR)
 
     args = parser.parse_args()
@@ -716,7 +720,7 @@ def main() -> None:
 
     elif args.command == "benchmark":
         snr_levels: list[float] = [float("inf") if s == float("inf") else s for s in args.snr]
-        detector = _make_detector(args.detector, model_paths=getattr(args, "model", None))
+        detector = _make_detector(args.detector, model_path=args.model)
 
         print("\n=== Wake Word Benchmark ===\n")
         print(f"Detector:     {args.detector}")

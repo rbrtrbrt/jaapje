@@ -36,11 +36,11 @@ TEXT: Mapping[AnnouncementKind, str] = {
         "Ik heb op dit moment geen verbinding met internet. Ik laat het weten zodra het weer werkt."
     ),
     AnnouncementKind.CONNECTION_RESTORED: (
-        "De verbinding is weer hersteld. Zeg Jaapje als je me nodig hebt."
+        "De verbinding is weer hersteld. Zeg Jo Jaapje als je me nodig hebt."
     ),
     AnnouncementKind.CLARIFY: "Sorry, wat zei je?",
     AnnouncementKind.REPEAT: (
-        "Sorry, dat ging niet goed. Zeg nog eens Jaapje en herhaal je vraag."
+        "Sorry, dat ging niet goed. Zeg nog eens Jo Jaapje en herhaal je vraag."
     ),
     AnnouncementKind.MUSIC_INCOMPLETE: (
         "Deze selectie is niet compleet. Ik speel de beschikbare nummers."
