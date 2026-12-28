@@ -557,12 +557,16 @@ class PassendLezenSource:
             raise AccessError("The personal download conditions were not accepted.", reason="conditions_not_accepted")
         if not loan.downloadable:
             raise AccessError("This loan offers no personal download.", reason="no_download")
+        # The shelf's streaming ID is for lending. Dedicon accepts it when
+        # issuing a wizard URL but fails to build the ZIP for that ID.
+        if not loan.website_id:
+            raise parsing.drift("download book identity")
         ensure_private_directory(directory)
         link = parsing.parse_download_link(
             await self._read(
                 "/user/books/downloadlink",
                 {
-                    "loisid__book": loan.item_id,
+                    "loisid__book": loan.website_id,
                     "category__product": loan.category_code,
                     "lecturekind__product": loan.product_type or "AL",
                 },
@@ -578,7 +582,7 @@ class PassendLezenSource:
             self._send("GET", _DNL_ROOT + "createZip.php", what="download preparation", params={"id": token}, headers=xhr)
         )
         try:
-            await self._await_preparation(token, xhr, create, poll_interval, prepare_timeout, start_grace)
+            await self._await_preparation(token, loan.website_id, xhr, create, poll_interval, prepare_timeout, start_grace)
         finally:
             if not create.done():
                 create.cancel()
@@ -590,11 +594,12 @@ class PassendLezenSource:
         except BaseException:
             staging.unlink(missing_ok=True)
             raise
-        return await asyncio.to_thread(publish_daisy, staging, directory, loan.website_id or loan.item_id.rstrip("s"))
+        return await asyncio.to_thread(publish_daisy, staging, directory, loan.website_id)
 
     async def _await_preparation(
         self,
         token: str,
+        website_id: str,
         xhr: Mapping[str, str],
         create: asyncio.Task[httpx.Response],
         poll_interval: float,
@@ -611,6 +616,8 @@ class PassendLezenSource:
                 params={"id": token, "stamp": str(int(self._clock().timestamp() * 1000))},
                 headers=xhr,
             )
+            if response.status_code != 200:
+                raise SourceError("Dedicon did not report download progress.", reason="status_unavailable", retry="later")
             try:
                 status = parsing.parse_download_status(response.json())
             except ValueError:
@@ -621,7 +628,9 @@ class PassendLezenSource:
                 if re.search(r"limiet|maximaal|quota|limit|60", status.message, re.I):
                     raise QuotaError("The monthly download limit was reached.", reason="download_limit")
                 raise SourceError("Dedicon could not prepare the download.", reason="preparation_failed", retry="later")
-            if status.percent >= 100:
+            if status.book_id is not None and status.book_id != website_id:
+                raise parsing.drift("download book identity")
+            if status.percent == 100:
                 return
             elapsed = self._monotonic() - started
             failed_start = create.done() and not create.cancelled() and (

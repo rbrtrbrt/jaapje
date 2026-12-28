@@ -1,9 +1,10 @@
-"""ChromiumReader's DevTools conversation against a scripted fake browser (no Chromium)."""
+"""ChromiumReader's DevTools conversation and local, synthetic reader DOM."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,81 @@ GROUPS = [
     GroupRequest(2, "Opinie 017", (ArticleRef("d1e55", "Second", "two.html", "d1e55"),), ("d1e55",)),
 ]
 ARTICLE = {"articles": [{"fragment": "d1e23", "blocks": [], "full_text": ""}]}
+
+
+@pytest.fixture
+def local_reader(tmp_path: Path) -> tuple[ChromiumReader, Secret]:
+    chromium = shutil.which("chromium")
+    if chromium is None:
+        pytest.skip("Chromium is required for local reader DOM navigation")
+    page = tmp_path / "reader.html"
+    page.write_text(
+        """<!doctype html>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<button class="button-toolbar" onclick="draw()">Open Inhoudsopgave en bladwijzers</button>
+<ul class="toc-list"></ul><div class="text-content"></div>
+<script>
+const groups = [
+  {label: 'Binnenland 002', open: false, articles: [['A & B', 'Eerste'], ['A & B', 'Tweede']]},
+  {label: 'Opinie 017', open: true, articles: [['Column', 'Derde']]}
+];
+const menu = document.querySelector('.toc-list');
+function draw() {
+  menu.innerHTML = groups.map(({label, open, articles}, i) => `
+    <li class="toc-list__item--subsection--level-1">
+      <button class="open-button ${open ? 'open-button--active' : ''}" data-group="${i}"></button>
+      <button class="toc-list__section-button" data-group="${i}">${label}</button>
+    </li>` + (open ? '<li><ul>' + articles.map(([title], j) => `
+    <li class="toc-list__item--subsection--level-2">
+      <button class="toc-list__section-button" data-group="${i}" data-entry="${j}">${title}</button>
+    </li>`).join('') + '</ul></li>' : '')).join('');
+}
+menu.onclick = ({target}) => {
+  const group = groups[target.dataset.group];
+  if (target.classList.contains('open-button')) {
+    group.open = !group.open;
+    draw();  // Detach all rows; clicks on stale controls no longer reach the menu.
+    return;
+  }
+  const [title, body] = group.articles[target.dataset.entry ?? 0];
+  setTimeout(() => menu.replaceChildren(), 150);
+  document.querySelector('.text-content').innerHTML = `
+    <div class="article" id="story"><h2 class="articleTitle" id="shared"></h2><p>${body}</p></div>`;
+  document.querySelector('.articleTitle').textContent = title.replaceAll('&', '&amp;');
+};
+</script>""",
+        encoding="utf-8",
+    )
+    renderer = ChromiumReader(profile_root(tmp_path), executable=Path(chromium), load_timeout=3, group_timeout=2)
+    return renderer, Secret(page.as_uri())
+
+
+_NEWS = (
+    ArticleRef("first", "A & B", "one.html", "shared"),
+    ArticleRef("second", "A & B", "two.html", "shared"),
+)
+_COLUMN = ArticleRef("third", "Column", "three.html", "shared")
+
+
+async def test_reader_selects_sibling_rows_after_expansion(local_reader: tuple[ChromiumReader, Secret]) -> None:
+    renderer, url = local_reader
+    groups = [
+        GroupRequest(0, "Binnenland 002", _NEWS, ("second",)),
+        GroupRequest(1, "Opinie 017", (_COLUMN,), ("third",)),
+    ]
+    rendered = await renderer.render(url, 2, groups)
+    assert [
+        [(article["anchor"], article["blocks"][-1]["text"]) for article in group["articles"]]
+        for group in rendered
+    ] == [[("second", "Tweede")], [("third", "Derde")]]
+
+
+async def test_reader_rejects_sibling_from_next_group(local_reader: tuple[ChromiumReader, Secret]) -> None:
+    renderer, url = local_reader
+    wrong_group = GroupRequest(0, "Binnenland 002", (*_NEWS, _COLUMN), ("third",))
+    with pytest.raises(SourceError) as error:
+        await renderer.render(url, 2, [wrong_group])
+    assert error.value.reason == "reader_article_navigation_mismatch"
 
 
 async def test_render_navigates_in_an_attached_session_and_cleans_up(tmp_path: Path) -> None:

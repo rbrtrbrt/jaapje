@@ -179,8 +179,28 @@ def _timeline(archive: zipfile.ZipFile, names: dict[str, zipfile.ZipInfo], navig
     anchors: dict[tuple[str, str], Decimal] = {}
     elapsed = Decimal(0)
     ordered = list(dict.fromkeys(node.target for node in navigation))
-    if set(ordered) != {name for name in names if name.lower().endswith(".smil")}:
-        raise _invalid()
+    extra = {name for name in names if name.lower().endswith(".smil")} - set(ordered)
+    if extra:
+        # DAISY 2.02 master.smil is an index, not another track. It must
+        # confirm the complete NCC order, not add or hide playable content.
+        if len(extra) != 1:
+            raise _invalid()
+        master = extra.pop()
+        if posixpath.basename(master).lower() != "master.smil":
+            raise _invalid()
+        index = ET.fromstring(re.sub(r"<!DOCTYPE[^>]*>", "", _text(archive, names[master])))
+        refs: list[str] = []
+        for element in index.iter():
+            tag = element.tag.rsplit("}", 1)[-1].lower()
+            if tag == "ref":
+                target, fragment = _reference(master, element.get("src") or "")
+                if fragment:
+                    raise _invalid()
+                refs.append(target)
+            elif tag not in {"smil", "head", "meta", "metadata", "layout", "region", "body", "seq"}:
+                raise _invalid()
+        if refs != ordered:
+            raise _invalid()
     for name in ordered:
         root = ET.fromstring(re.sub(r"<!DOCTYPE[^>]*>", "", _text(archive, names[name])))
         anchors[name, ""] = elapsed
@@ -213,12 +233,23 @@ def _timeline(archive: zipfile.ZipFile, names: dict[str, zipfile.ZipInfo], navig
                 clips.append({"file": file, "clip_begin": float(begin), "clip_end": float(end), "source_start": float(elapsed), "source_end": float(finish)})
                 elapsed = finish
             elif tag == "par":
-                if sum(child.tag.rsplit("}", 1)[-1].lower() == "audio" for child in element.iter()) != 1:
+                # One audio branch may be a sequence of clips. Parallel audio
+                # branches cannot be concatenated without changing source time.
+                branch = None
+                for child in element:
+                    kind = child.tag.rsplit("}", 1)[-1].lower()
+                    if kind == "text":
+                        visit(child, depth + 1)
+                    elif kind in {"audio", "seq"} and branch is None:
+                        branch = child
+                    else:
+                        raise _invalid()
+                if branch is None:
                     raise _invalid()
-                # Parallel text anchors denote the start of the par, regardless of XML order.
-                children = sorted(element, key=lambda child: child.tag.rsplit("}", 1)[-1].lower() == "audio")
-                for child in children:
-                    visit(child, depth + 1)
+                start = elapsed
+                visit(branch, depth + 1)
+                if elapsed == start:
+                    raise _invalid()
             elif tag in {"smil", "body", "seq"}:
                 for child in element:
                     visit(child, depth + 1)

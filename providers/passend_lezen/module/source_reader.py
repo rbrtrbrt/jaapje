@@ -31,31 +31,60 @@ LOG = logging.getLogger("providers.passend_lezen.reader")
 
 TOC_ITEMS = "li.toc-list__item--subsection--level-1"
 
-# One navigation group: click its contents entry in the ordinary reader menu, wait until
-# every expected article anchor is rendered, then return each article's direct children.
+# The reader can start with the contents pane hidden and closes it on article
+# selection. Wait for the toolbar on initial load, then reopen only when needed.
+_TOC_BUTTON = """[...document.querySelectorAll('button.button-toolbar')]
+  .find(b => b.innerText.includes('Inhoudsopgave'))"""
+
 _GROUP_SCRIPT = """
-async ({index, label, articles, selected, timeoutMs}) => {
+async ({index, label, articles, selected, timeoutMs, tocSize, groupSelector}, menuButton) => {
   const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
-  const items = [...document.querySelectorAll('li.toc-list__item--subsection--level-1')];
-  if (items.length <= index) return {error: 'toc_missing'};
-  const button = items[index].querySelector('button.toc-list__section-button');
-  if (!button || !norm(button.textContent).endsWith(label)) return {error: 'toc_label_mismatch'};
-  button.click();
   const deadline = Date.now() + timeoutMs;
   const pause = () => new Promise(r => setTimeout(r, 100));
+  const articleSelector = 'li.toc-list__item--subsection--level-2';
   const results = [];
-  let currentFile = articles.length ? articles[0].content_file : null;
+  let currentFile = articles[0]?.content_file;
   for (let position = 0; position < articles.length; position++) {
     const ref = articles[position];
     if (!selected.includes(ref.anchor)) continue;
-    // Source navigation position disambiguates repeated fragments in different files.
-    const entries = [...items[index].querySelectorAll('li.toc-list__item--subsection--level-2')];
-    const entry = entries[position];
-    const control = entry && entry.querySelector('button.toc-list__section-button');
-    if (!control || !norm(control.textContent).endsWith(ref.title)) return {error: 'article_navigation_mismatch'};
+    // Each expansion can replace the menu. Level-2 rows follow their level-1
+    // row in document order, not necessarily under the same DOM parent.
+    let opened = false, expanded = false, control;
+    while (true) {
+      const rows = [...document.querySelectorAll(`${groupSelector},${articleSelector}`)];
+      const groups = rows.filter(row => row.matches(groupSelector));
+      if (!groups.length) {
+        const button = menuButton();
+        if (!opened && button) { button.click(); opened = true; }
+      } else {
+        if (groups.length !== tocSize) return {error: 'structure_mismatch'};
+        const group = groups[index];
+        const heading = group.querySelector('button.toc-list__section-button');
+        if (!heading || !norm(heading.textContent).endsWith(label)) return {error: 'toc_label_mismatch'};
+        const first = rows.indexOf(group) + 1;
+        const end = groups[index + 1] ? rows.indexOf(groups[index + 1]) : rows.length;
+        if (first < end) {
+          if (end - first !== articles.length) return {error: 'article_navigation_mismatch'};
+          control = rows[first + position].querySelector('button.toc-list__section-button');
+          if (!control || !norm(control.textContent).endsWith(ref.title)) return {error: 'article_navigation_mismatch'};
+          break;
+        }
+        if (!expanded) {
+          const toggle = group.querySelector('button.open-button');
+          if (!toggle) return {error: 'article_navigation_mismatch'};
+          toggle.click();
+          expanded = true;
+        }
+      }
+      if (Date.now() > deadline) return {error: 'timeout'};
+      await pause();
+    }
     const previous = [...document.querySelectorAll('.text-content [id]')]
       .filter(e => e.id === ref.fragment).map(e => e.closest('div.article'));
     const fileChanged = currentFile !== ref.content_file;
+    // The rendered title can contain a literal &amp; where the TOC has &.
+    const expected = norm(ref.title);
+    const escaped = expected.replaceAll('&', '&amp;');
     control.click();
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     let container;
@@ -64,9 +93,12 @@ async ({index, label, articles, selected, timeoutMs}) => {
         .filter(e => e.id === ref.fragment)
         .map(e => e.closest('div.article'))
         .filter(e => e && (!fileChanged || !previous.includes(e))
-          && norm((e.querySelector('.articleTitle') || {}).textContent) === norm(ref.title));
+          && [expected, escaped].includes(norm(e.querySelector('.articleTitle')?.textContent)));
       const unique = [...new Set(matches)];
-      if (unique.length === 1) { container = unique[0]; break; }
+      // The article may render before the old contents pane finishes closing.
+      if (unique.length === 1 && !document.querySelector(groupSelector)) {
+        container = unique[0]; break;
+      }
       if (Date.now() > deadline) return {error: 'timeout'};
       await pause();
     }
@@ -233,20 +265,23 @@ class ChromiumReader:
         deadline = self._clock() + self._load_timeout
         while True:
             count = await cdp.evaluate(
-                f"document.querySelectorAll({json.dumps(TOC_ITEMS)}).length", session=session, timeout=10
+                f"document.querySelectorAll({json.dumps(TOC_ITEMS)}).length || ({_TOC_BUTTON} ? 'closed' : 0)",
+                session=session, timeout=10,
             )
-            if isinstance(count, int) and count > 0:
+            if count == "closed" or (isinstance(count, int) and count > 0):
                 break
             if self._clock() > deadline:
                 raise _failure("reader_timeout")
             await asyncio.sleep(0.25)
-        if count != toc_size:
+        if count != "closed" and count != toc_size:
             raise _failure("reader_structure_mismatch")
         rendered: list[Mapping[str, Any]] = []
         for group in groups:
             arguments = json.dumps(
                 {
                     "index": group.index,
+                    "tocSize": toc_size,
+                    "groupSelector": TOC_ITEMS,
                     "label": group.label,
                     "articles": [
                         {"anchor": a.anchor, "title": a.title, "content_file": a.content_file, "fragment": a.fragment}
@@ -257,7 +292,7 @@ class ChromiumReader:
                 }
             )
             value = await cdp.evaluate(
-                f"({_GROUP_SCRIPT})({arguments})",
+                f"({_GROUP_SCRIPT})({arguments}, () => {_TOC_BUTTON})",
                 session=session,
                 timeout=self._group_timeout + 10,
                 await_promise=True,

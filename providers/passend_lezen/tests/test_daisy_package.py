@@ -81,6 +81,46 @@ def test_complete_package_preserves_original_and_orders_repeated_clips(tmp_path:
     assert artifact.path.read_bytes() == original == (staging / "personal.zip").read_bytes()
     assert not result.restrictions  # No rights are inferred from a downloaded ZIP.
 
+
+@pytest.mark.parametrize("defect", [None, "reversed_master", "parallel_audio", "orphan_text"])
+def test_master_index_and_text_anchors_into_sequential_audio(tmp_path: Path, mp3: bytes, defect: str | None) -> None:
+    artifact = package(tmp_path, mp3)
+    path = tmp_path / "indexed.zip"
+    refs = ["one.smil", "two.smil"]
+    if defect == "reversed_master":
+        refs.reverse()
+    master = "".join(f'<ref src="{name}"/>' for name in refs)
+    text = '<text id="a" src="ncc.html#heading"/>'
+    clips = ('<audio src="audio/voice.mp3" clip-end="0.1s"/>'
+             '<audio src="audio/voice.mp3" clip-begin="0.1s" clip-end="0.4s"/>')
+    if defect != "parallel_audio":
+        clips = f"<seq>{clips}</seq>"
+    par = f'<par id="intro">{text}{clips}</par>'
+    if defect == "orphan_text":
+        par = text + f'<par id="intro">{clips}</par>'
+    with zipfile.ZipFile(artifact.path) as source, zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("book/master.smil", f"<smil><body>{master}</body></smil>")
+        for member in source.namelist():
+            data = source.read(member)
+            if member == "book/ncc.html":
+                data = data.replace(b"<h1>", b'<h1 id="heading">', 1)
+            if member == "book/one.smil":
+                data = data[:data.index(b"<par")] + par.encode() + data[data.index(b'<par id="b"'):]
+            archive.writestr(member, data)
+    artifact = replace(artifact, path=path, size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    staging = tmp_path / "private"
+    if defect:
+        with pytest.raises(PLError) as error:
+            prepare(artifact, staging)
+        assert error.value.reason == "invalid_artifact"
+        assert not list(staging.iterdir())
+        return
+    result = prepare(artifact, staging)
+    assert [node.start_seconds for node in result.nodes] == pytest.approx([0, 0.4, 0.7])
+    assert result.duration_seconds == pytest.approx(0.9)
+    assert (staging / path.name).read_bytes() == path.read_bytes()
+
+
 def test_existing_manifest_is_never_replaced_and_failure_removes_new_files(tmp_path: Path, mp3: bytes) -> None:
     artifact = package(tmp_path, mp3)
     staging = tmp_path / "private"

@@ -670,10 +670,36 @@ async def test_download_runs_the_wizard_and_publishes_a_validated_zip(tmp_path: 
     artifact = await make_source(site).download_daisy(LOAN, private(tmp_path), conditions_accepted=True)
     assert artifact.mp3_files == 1 and artifact.path.read_bytes() == tiny_daisy()
     (link,) = site.calls("GET", API + "/user/books/downloadlink")
-    assert dict(link.url.params) == {"loisid__book": "a900001s", "category__product": "as", "lecturekind__product": "AL"}
+    assert dict(link.url.params) == {"loisid__book": "a900001", "category__product": "as", "lecturekind__product": "AL"}
     (download,) = site.calls("POST", "/dnl/download.php")
     assert download.url.params["id"] == "0123456789abcdef0123456789abcdef"
     assert "dedicon" not in repr(artifact) and "0123456789abcdef" not in repr(artifact)
+
+
+async def test_download_does_not_guess_a_missing_website_id(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    site = Site()
+    with pytest.raises(SourceError) as error:
+        await make_source(site).download_daisy(replace(LOAN, website_id=""), private(tmp_path), conditions_accepted=True)
+    assert error.value.reason == "source_drift"
+    assert not site.requests
+
+
+@pytest.mark.parametrize(
+    ("code", "payload"),
+    [
+        (500, {"status": 100, "errorCode": 0}),
+        (200, {"status": 100, "errorCode": 0, "bookId": "a900002"}),
+        (200, {"status": 101, "errorCode": 0}),
+    ],
+)
+async def test_unverified_preparation_cannot_authorize_delivery(tmp_path: Path, code: int, payload: dict) -> None:
+    site = download_site()
+    site.on("GET", "/dnl/status.php", payload, status=code)
+    with pytest.raises(SourceError):
+        await make_source(site).download_daisy(LOAN, private(tmp_path), conditions_accepted=True)
+    assert not site.calls("POST", "/dnl/download.php")
 
 
 async def test_download_requires_accepted_conditions_before_any_request(tmp_path: Path) -> None:

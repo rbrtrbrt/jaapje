@@ -803,6 +803,7 @@ class DownloadStatus:
     percent: int
     error_code: int
     message: str
+    book_id: str | None
 
 
 def parse_download_status(value: object) -> DownloadStatus | None:
@@ -816,6 +817,7 @@ def parse_download_status(value: object) -> DownloadStatus | None:
         status = int(status)
     if isinstance(code, str) and code.lstrip("-").isdigit():
         code = int(code)
-    if not isinstance(status, int) or not isinstance(code, int) or isinstance(status, bool):
+    if type(status) is not int or type(code) is not int or not 0 <= status <= 100:
         raise drift("download status")
-    return DownloadStatus(status, code, _text(body.get("errorMessage")))
+    book_id = _required(body, "bookId", "download book identity") if "bookId" in body else None
+    return DownloadStatus(status, code, _text(body.get("errorMessage")), book_id)

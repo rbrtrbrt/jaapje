@@ -290,17 +290,26 @@ def validate_daisy_zip(path: Path) -> DaisyReport:
                 elif target.lower().endswith(".mp3"):
                     audio.add(target)
         text_ids = {ncc_info.filename: {node.attributes.get("id") for node in tree.css("[id]")}}
-        for target, fragment, require_par in fragments:
+        # NCC links can identify a par directly or its synchronized text child,
+        # never an arbitrary element such as an individual audio clip.
+        navigation_ids: dict[str, set[str | None]] = {}
+        for target, fragment, navigation in fragments:
             if not fragment:
-                if require_par:
+                if navigation:
                     raise _invalid("missing_reference")
                 continue
-            if target in roots:
-                found = any(
-                    element.get("id") == fragment
-                    and (not require_par or element.tag.rsplit("}", 1)[-1] == "par")
-                    for element in roots[target].iter()
-                )
+            if target in roots and navigation:
+                if target not in navigation_ids:
+                    ids: set[str | None] = set()
+                    for par in roots[target].iter():
+                        if par.tag.rsplit("}", 1)[-1] == "par":
+                            ids.add(par.get("id"))
+                            ids.update(child.get("id") for child in par
+                                       if child.tag.rsplit("}", 1)[-1] == "text" and child.get("src"))
+                    navigation_ids[target] = ids
+                found = fragment in navigation_ids[target]
+            elif target in roots:
+                found = any(element.get("id") == fragment for element in roots[target].iter())
             else:
                 if target not in text_ids:
                     document = HTMLParser(_read_text(archive, names[target]))
