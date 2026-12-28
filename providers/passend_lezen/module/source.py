@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -26,7 +28,9 @@ from typing import Any, Literal, Self, cast
 import httpx
 
 from . import source_parsing as parsing
-from .source_daisy import ensure_private_directory, publish_daisy
+from .daisy_package import prepare_daisy
+from .ports import BookPackage
+from .source_daisy import ensure_private_directory
 from .source_models import (
     AccessError,
     AccountState,
@@ -546,8 +550,8 @@ class PassendLezenSource:
         poll_interval: float = 3.0,
         prepare_timeout: float = 1800.0,
         start_grace: float = 60.0,
-    ) -> DaisyArtifact:
-        """Run Dedicon's personal-download wizard and publish only a validated complete ZIP.
+    ) -> BookPackage:
+        """Download and unpack one personal book; the caller owns its validation gate.
 
         `conditions_accepted` records that the user accepted the wizard's conditions
         (personal use, personal watermark, 60 titles/month). After preparation starts the
@@ -590,11 +594,22 @@ class PassendLezenSource:
                 await create
         staging = directory / f".staging-{uuid.uuid4().hex}.zip"
         try:
-            await self._fetch_zip(token, link.page_url, staging)
-        except BaseException:
+            download = await self._fetch_zip(token, link.page_url, staging)
+            cancel = threading.Event()
+            worker = asyncio.create_task(asyncio.to_thread(prepare_daisy, download, directory, cancel=cancel))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # The staging owner must not discard the directory under a live extractor.
+                cancel.set()
+                while not worker.done():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait((worker,))
+                if not worker.cancelled():
+                    worker.exception()
+                raise
+        finally:
             staging.unlink(missing_ok=True)
-            raise
-        return await asyncio.to_thread(publish_daisy, staging, directory, loan.website_id)
 
     async def _await_preparation(
         self,
@@ -641,12 +656,13 @@ class PassendLezenSource:
             if elapsed >= prepare_timeout:
                 raise SourceError("The download preparation did not finish in time.", reason="preparation_timeout", retry="later")
 
-    async def _fetch_zip(self, token: str, page_url: Secret, staging: Path) -> None:
+    async def _fetch_zip(self, token: str, page_url: Secret, staging: Path) -> DaisyArtifact:
         try:
             descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except OSError as error:
             raise StorageError("The private book store is not writable.", reason="io_failure") from error
         written = 0
+        digest = hashlib.sha256()
         try:
             with os.fdopen(descriptor, "wb") as output:
                 try:
@@ -667,15 +683,15 @@ class PassendLezenSource:
                             if written > _MAX_ZIP_BYTES:
                                 raise SourceError("The download is implausibly large.", reason="oversized")
                             output.write(chunk)
+                            digest.update(chunk)
                 except httpx.HTTPError:
                     raise NetworkError("The book download was interrupted.", reason="transport", retry="later") from None
-                output.flush()
-                os.fsync(output.fileno())
         except OSError as error:
             raise StorageError("The private book store could not be written.", reason="io_failure") from error
         if written == 0:
             raise SourceError("Dedicon delivered an empty download.", reason="not_a_zip")
-        LOG.info("Downloaded personal DAISY package (%d bytes); validating", written)
+        LOG.info("Downloaded personal DAISY package (%d bytes); extracting", written)
+        return DaisyArtifact(staging, written, digest.hexdigest())
 
     # ------------------------------------------------------------------
     # Newspapers

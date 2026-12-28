@@ -40,7 +40,7 @@ def package(tmp_path: Path, audio: bytes, *, extra: tuple[str, bytes] | None = N
         archive.writestr("book/watermark.txt", "personal watermark; unchanged")
         if extra:
             archive.writestr(*extra)
-    return DaisyArtifact(path, path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest(), 5, 1, 2, 3, "Test", "00:00:00.8")
+    return DaisyArtifact(path, path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest())
 
 
 def prepare(artifact: DaisyArtifact, staging: Path) -> Any:
@@ -50,7 +50,7 @@ def prepare(artifact: DaisyArtifact, staging: Path) -> Any:
     return prepare_daisy(artifact, staging)
 
 
-def test_complete_package_preserves_original_and_orders_repeated_clips(tmp_path: Path, mp3: bytes) -> None:
+def test_complete_package_keeps_original_audio_and_orders_repeated_clips(tmp_path: Path, mp3: bytes) -> None:
     artifact = package(tmp_path, mp3)
     original = artifact.path.read_bytes()
     staging = tmp_path / "private"
@@ -58,8 +58,8 @@ def test_complete_package_preserves_original_and_orders_repeated_clips(tmp_path:
     manifest = json.loads((staging / "daisy-playback.json").read_text())
     assert result.source_version == artifact.sha256
     assert result.duration_seconds == pytest.approx(0.8)
-    assert manifest["schema"] == 1
-    assert manifest["archive"] == "personal.zip"
+    assert manifest["schema"] == 2
+    assert "archive" not in manifest
     assert manifest["source_version"] == artifact.sha256
     assert manifest["duration_seconds"] == pytest.approx(0.8)
     assert manifest["clips"] == [
@@ -73,12 +73,14 @@ def test_complete_package_preserves_original_and_orders_repeated_clips(tmp_path:
     assert len({node.node_key for node in result.nodes}) == 3
     assert all(node.node_key.startswith("daisy_") for node in result.nodes)
     assert manifest["nodes"][1]["path"] == ["Hoofdstuk", "Onderdeel"]
-    assert set(result.files) == {"personal.zip", "daisy-playback.json", "audio-000001.mp3"}
+    assert set(result.files) == {p.name for p in staging.iterdir()}
+    assert b"personal watermark; unchanged" in [p.read_bytes() for p in staging.glob("source-*.bin")]
     for name in result.files:
         assert Path(name).name == name
         assert stat.S_IMODE((staging / name).stat().st_mode) == 0o400
     assert (staging / "audio-000001.mp3").read_bytes() == mp3
-    assert artifact.path.read_bytes() == original == (staging / "personal.zip").read_bytes()
+    assert artifact.path.read_bytes() == original
+    assert not list(staging.glob("*.zip"))
     assert not result.restrictions  # No rights are inferred from a downloaded ZIP.
 
 
@@ -118,7 +120,7 @@ def test_master_index_and_text_anchors_into_sequential_audio(tmp_path: Path, mp3
     result = prepare(artifact, staging)
     assert [node.start_seconds for node in result.nodes] == pytest.approx([0, 0.4, 0.7])
     assert result.duration_seconds == pytest.approx(0.9)
-    assert (staging / path.name).read_bytes() == path.read_bytes()
+    assert (staging / "audio-000001.mp3").read_bytes() == mp3
 
 
 def test_existing_manifest_is_never_replaced_and_failure_removes_new_files(tmp_path: Path, mp3: bytes) -> None:
@@ -176,34 +178,45 @@ def test_missing_middle_source_reference_is_not_silently_skipped(tmp_path: Path,
 
 
 @pytest.mark.parametrize("audio", [b"ID3" + b"\x00" * 300, b"not an mp3"])
-def test_invalid_mp3_is_rejected_even_with_sniffable_header(tmp_path: Path, audio: bytes) -> None:
+async def test_invalid_mp3_is_rejected_even_with_sniffable_header(tmp_path: Path, audio: bytes) -> None:
     artifact = package(tmp_path, audio)
     original = artifact.path.read_bytes()
+    staging = tmp_path / "private"
+    result = prepare(artifact, staging)
     with pytest.raises(PLError) as caught:
-        prepare(artifact, tmp_path / "private")
+        await result.validation.check_first(staging, 0)
     assert caught.value.code == "source_error"
     assert caught.value.reason == "invalid_artifact"
     assert artifact.path.read_bytes() == original
-    assert list((tmp_path / "private").iterdir()) == []
+    with pytest.raises(PLError):
+        await result.validation.wait_for("audio-000001.mp3")
 
 
-def test_unreferenced_invalid_mp3_also_prevents_complete_package(tmp_path: Path, mp3: bytes) -> None:
+async def test_unreferenced_invalid_mp3_also_prevents_complete_package(tmp_path: Path, mp3: bytes) -> None:
     artifact = package(tmp_path, mp3, extra=("book/unreferenced.mp3", b"ID3" + b"\x00" * 300))
+    staging = tmp_path / "private"
+    result = prepare(artifact, staging)
+    await result.validation.check_first(staging, 0)
     with pytest.raises(PLError) as caught:
-        prepare(artifact, tmp_path / "private")
+        await result.validation.finish(staging, lambda done, total: None)
     assert caught.value.reason == "invalid_artifact"
-    assert list((tmp_path / "private").iterdir()) == []
+    with pytest.raises(PLError):
+        await result.validation.wait_for("audio-000001.mp3")
 
 
-def test_decoder_unavailable_is_sanitized(tmp_path: Path, mp3: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_decoder_unavailable_is_sanitized(tmp_path: Path, mp3: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
     artifact = package(tmp_path, mp3)
     monkeypatch.setenv("PATH", str(tmp_path / "no-programs"))
+    staging = tmp_path / "private"
+    result = prepare(artifact, staging)
     with pytest.raises(PLError) as caught:
-        prepare(artifact, tmp_path / "private")
+        await result.validation.check_first(staging, 0)
     assert caught.value.code == "source_error"
     assert caught.value.reason == "decoder_unavailable"
     assert str(tmp_path) not in str(caught.value)
-    assert list((tmp_path / "private").iterdir()) == []
+    with pytest.raises(PLError) as wait:
+        await result.validation.wait_for("audio-000001.mp3")
+    assert wait.value.reason == "decoder_unavailable"
 
 
 def test_symlink_members_are_rejected_without_following(tmp_path: Path, mp3: bytes) -> None:
@@ -249,7 +262,7 @@ def test_compressed_member_corruption_returns_sanitized_error(tmp_path: Path, mp
     assert list((tmp_path / "private").iterdir()) == []
 
 
-def test_probed_mp3_with_corrupt_middle_fails_full_decode(tmp_path: Path, mp3: bytes) -> None:
+async def test_probed_mp3_with_corrupt_middle_fails_full_decode(tmp_path: Path, mp3: bytes) -> None:
     damaged = mp3[:1800] + b"\xff" * 800 + mp3[2600:]
     fixture = tmp_path / "damaged.mp3"
     fixture.write_bytes(damaged)
@@ -258,10 +271,13 @@ def test_probed_mp3_with_corrupt_middle_fails_full_decode(tmp_path: Path, mp3: b
     assert probe.returncode == 0
     assert b"duration=" in probe.stdout
     artifact = package(tmp_path, damaged)
+    staging = tmp_path / "private"
+    result = prepare(artifact, staging)
     with pytest.raises(PLError) as caught:
-        prepare(artifact, tmp_path / "private")
+        await result.validation.finish(staging, lambda done, total: None)
     assert caught.value.reason == "invalid_artifact"
-    assert list((tmp_path / "private").iterdir()) == []
+    with pytest.raises(PLError):
+        await result.validation.wait_for("audio-000001.mp3")
 
 
 def test_wrapped_ncc_headings_and_real_page_nodes_keep_hierarchy(tmp_path: Path, mp3: bytes) -> None:
@@ -283,19 +299,16 @@ def test_wrapped_ncc_headings_and_real_page_nodes_keep_hierarchy(tmp_path: Path,
     assert result.nodes[2].start_seconds == pytest.approx(0.3)
 
 
-def test_already_staged_original_zip_is_retained_without_extra_copy(tmp_path: Path, mp3: bytes) -> None:
+def test_caller_owned_zip_is_not_an_asset(tmp_path: Path, mp3: bytes) -> None:
     from providers.passend_lezen.module.daisy_package import prepare_daisy
 
     artifact = package(tmp_path, mp3)
-    original = artifact.path.read_bytes()
     staging = tmp_path / "private"
     staging.mkdir(mode=0o700)
-    staged = staging / artifact.path.name
-    artifact.path.rename(staged)
-    staged.chmod(0o400)
+    staged = artifact.path.rename(staging / artifact.path.name)
     result = prepare_daisy(replace(artifact, path=staged), staging)
-    assert staged.read_bytes() == original
-    assert set(path.name for path in staging.iterdir()) == set(result.files)
+    assert staged.name not in result.files
+    assert {path.name for path in staging.iterdir() if path != staged} == set(result.files)
 
 
 @pytest.mark.parametrize(("begin", "end", "duration"), [

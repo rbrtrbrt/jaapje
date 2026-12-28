@@ -1,7 +1,7 @@
-"""Read the agreed schema-1 immutable DAISY source-time clip manifest.
+"""Read ZIP-free DAISY manifests and legacy manifests with a retained archive.
 
-The source adapter validates the whole original ZIP and extracted MP3 assets before
-publication. Here source time is cumulative SMIL clip time, never raw MP3 time.
+Source time is cumulative SMIL clip time, never raw MP3 time. The player gates
+decoding on MP3 validation independently of this structural check.
 No page/phrase alignment is inferred from labels. The provider owns node lookup.
 """
 from __future__ import annotations
@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from .ports import PlayableMedia
+
+_MANIFEST_FIELDS = frozenset({"schema", "source_version", "duration_seconds", "clips", "nodes"})
+_CLIP_FIELDS = frozenset({"file", "clip_begin", "clip_end", "source_start", "source_end"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +101,18 @@ def load_timeline(media: PlayableMedia) -> Timeline:
         if not isinstance(raw, dict):
             raise ValueError("invalid_manifest")
         data = cast(dict[str, Any], raw)
-        if data.get("schema") != 1 or data.get("archive") not in files or not data.get("source_version") or abs(_number(data.get("duration_seconds")) - duration) > .001:
+        schema = data.get("schema")
+        version = data.get("source_version")
+        if (type(schema) is not int or schema not in (1, 2)
+                or not isinstance(version, str) or not version.strip()
+                or abs(_number(data.get("duration_seconds")) - duration) > .001):
+            raise ValueError("invalid_manifest")
+        if schema == 1:
+            archive = data.get("archive")
+            if not isinstance(archive, str) or archive not in files or not archive.lower().endswith(".zip"):
+                raise ValueError("invalid_manifest")
+        elif (data.keys() != _MANIFEST_FIELDS or not isinstance(data["nodes"], list)
+              or any(name.lower().endswith(".zip") for name in files)):
             raise ValueError("invalid_manifest")
         raw_clips = data.get("clips")
         if not isinstance(raw_clips, list) or not raw_clips:
@@ -109,6 +123,8 @@ def load_timeline(media: PlayableMedia) -> Timeline:
             if not isinstance(raw_clip, dict):
                 raise ValueError("invalid_clip")
             item = cast(dict[str, Any], raw_clip)
+            if schema == 2 and item.keys() != _CLIP_FIELDS:
+                raise ValueError("invalid_clip")
             name = item.get("file")
             if not isinstance(name, str) or name not in files or not name.lower().endswith(".mp3"):
                 raise ValueError("missing_clip_asset")

@@ -23,6 +23,7 @@ from .contracts import TTS_MODEL, Effect, Json, Ledger, PLError, Unavailable, in
 from .jobs import BoundedLog, Job, JobKind, JobManager, Redelivery, new_id
 from .ports import (
     DESIRED_STATE,
+    BookValidation,
     Clock,
     HostLink,
     Invocation,
@@ -194,6 +195,7 @@ class PassendLezenProvider:
         self.access_cache: dict[str, Json] = {}
         self.failures = BoundedLog()
         self._lookahead: asyncio.Task[None] | None = None
+        self._validating_books: set[str] = set()
         self._closed = False
         self._speech_volume: float | None = None
         self._preference_states: dict[str, PreferenceState] = {}
@@ -1776,7 +1778,7 @@ class PassendLezenProvider:
             if first is None:
                 raise Unavailable("end_of_scope", skipped=skipped)
             try:
-                await self._prepare_item(first, job, args)
+                record = await self._prepare_item(first, job, args)
                 break
             except (PLError, Unavailable) as exc:
                 first.state = "unavailable"
@@ -1789,14 +1791,38 @@ class PassendLezenProvider:
                     raise
                 skipped.append({"entity_id": first.entity_id, **first.failure})
                 self.reader.current = self.reader.queue.pop(0) if self.reader.queue else None
-        self._position_first(first, args, selection)
+        plan_id = self.reader.plan_id
+        gate = self.artifacts.validation(record.artifact_id)
+        try:
+            self._position_first(first, args, selection)
+            if gate is not None:
+                job.stage = "validating"
+                directory = self.artifacts.path(record.artifact_id)
+                await gate.check_first(directory, first.start_seconds)
+                first.state = "ready"
+            outcome = self.reader.start(generation)
+            self._schedule_lookahead()
+            if gate is not None:
+                await self._finish_book(gate, self.artifacts.path(record.artifact_id), job)
+                self.artifacts.confirm_book(record.artifact_id)
+                self._published_book(job, record)
+        except BaseException as exc:
+            if gate is not None:
+                self.reader.release_pending(generation)
+                reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else "validation_failed"
+                try:
+                    self.reader.reject_book(first, reason)
+                finally:
+                    self.artifacts.discard_book(record.artifact_id)
+            raise
+        finally:
+            if gate is not None:
+                self._validating_books.discard(first.owner_id)
         job.stage = "ready"
-        outcome = self.reader.start(generation)
-        self._schedule_lookahead()
         return self._ok(
             selection=selection.to_json(),
             coverage=coverage.to_json(),
-            plan_id=self.reader.plan_id,
+            plan_id=plan_id,
             start=outcome,
             playback=self.reader.playback(),
             queue=self.reader.queue_projection(),
@@ -2166,6 +2192,8 @@ class PassendLezenProvider:
         local_only = args.get("access") == "local_only"
         require_cached = args.get("reuse") == "require_cached"
         if item.artifact_id is not None:
+            if self.artifacts.validation(item.artifact_id) is not None:
+                raise Unavailable("not_offline_ready", detail="validation_pending")
             record = self.artifacts.get(item.artifact_id)
             if record is None:
                 raise Unavailable("not_offline_ready", artifact_id=item.artifact_id, detail="exact_copy_missing")
@@ -2180,7 +2208,7 @@ class PassendLezenProvider:
         if item.range_start is not None and item.range_end is None:
             item.range_end = self._node_end(record, item.range_start)
         item.artifact_id = record.artifact_id
-        item.state = "ready"
+        item.state = "preparing" if self.artifacts.validation(record.artifact_id) else "ready"
         fields: Json = {
             **item.identity.to_json_fields(),
             "artifact_id": record.artifact_id,
@@ -2198,6 +2226,19 @@ class PassendLezenProvider:
         )
         return later[0] if later else None
 
+    @staticmethod
+    async def _finish_book(gate: BookValidation, directory: Path, job: Job | None) -> None:
+        def progress(done: int, total: int) -> None:
+            if job is not None and job.tool == "pl_listen":
+                job.completed_units, job.total_units = done, total
+
+        await gate.finish(directory, progress)
+
+    @staticmethod
+    def _published_book(job: Job, record: ArtifactRecord) -> None:
+        job.artifact_ids.append(record.artifact_id)
+        job.ledger.add("artifact_published", [record.artifact_id], "committed", "book_audio")
+
     async def _prepare_book(
         self, book_id: str, job: Job | None, *, local_only: bool, require_cached: bool, refresh: bool = False
     ) -> ArtifactRecord:
@@ -2206,6 +2247,20 @@ class PassendLezenProvider:
             return existing
         if local_only or require_cached:
             raise Unavailable("not_offline_ready", entity_id=book_id)
+        if book_id in self._validating_books:
+            raise Unavailable("not_offline_ready", detail="validation_pending")
+        self._validating_books.add(book_id)
+        try:
+            record = await self._download_book(book_id, job)
+        finally:
+            self._validating_books.discard(book_id)
+        if self.artifacts.validation(record.artifact_id) is not None:
+            self._validating_books.add(book_id)
+        elif job is not None:
+            self._published_book(job, record)
+        return record
+
+    async def _download_book(self, book_id: str, job: Job | None) -> ArtifactRecord:
         entity = self.refs.entity(book_id)
         if job is not None:
             job.stage = "downloading"
@@ -2215,10 +2270,16 @@ class PassendLezenProvider:
             package = await self.source.download_book(entity.key, staging.path)
             if job is not None:
                 job.stage = "validating"
+            gate = package.validation
+            if gate is not None and (job is None or job.tool != "pl_listen"):
+                # Library and look-ahead work have no foreground start to unblock.
+                await self._finish_book(gate, staging.path, job)
+                gate = None
             self.retention.make_room(0, staged_bytes=sum(p.stat().st_size for p in staging.path.iterdir()))
-            record = self.artifacts.publish(
+            return self.artifacts.publish(
                 staging,
                 kind="book_audio",
+                validation=gate,
                 owner_id=book_id,
                 identity=self._artifact_identity(entity),
                 source_version=package.source_version,
@@ -2239,10 +2300,6 @@ class PassendLezenProvider:
                 restrictions=dict(package.restrictions),
                 expires_at=None,
             )
-        if job is not None:
-            job.artifact_ids.append(record.artifact_id)
-            job.ledger.add("artifact_published", [record.artifact_id], "committed", "book_audio")
-        return record
 
     @staticmethod
     def _artifact_identity(entity: SourceEntity) -> dict[str, str]:
@@ -2731,6 +2788,7 @@ class PassendLezenProvider:
         self._closed = True
         if self._lookahead is not None:
             self._lookahead.cancel()
+            await asyncio.gather(self._lookahead, return_exceptions=True)
         await self.jobs.close()
         self.reader.close()
 

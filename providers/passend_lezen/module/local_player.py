@@ -52,6 +52,7 @@ class LocalPlayer:
         self._end = 0.0
         self._speed = 1.0
         self._playing = False
+        self._waiting_for_validation = False
         self._closed = False
 
     def bind(self, listener: PlayerListener) -> None:
@@ -72,6 +73,7 @@ class LocalPlayer:
     def _interrupt(self) -> None:
         self._epoch += 1
         self._playing = False
+        self._waiting_for_validation = False
         for task in self._tasks:
             if not task.cancelling():
                 task.cancel()
@@ -147,7 +149,10 @@ class LocalPlayer:
         return self._playing
 
     def snapshot(self) -> Mapping[str, object]:
-        return {"state": "playing" if self._playing else "paused", "position_seconds": self._position,
+        state = "playing" if self._playing else "paused"
+        if self._waiting_for_validation:
+            state = "waiting_for_validation"
+        return {"state": state, "position_seconds": self._position,
                 "duration_seconds": self._media.duration_seconds if self._media else None,
                 "end_seconds": self._end, "speed": self._speed, "volume": self._output.volume,
                 "artifact_id": self._media.artifact_id if self._media else None,
@@ -239,11 +244,19 @@ class LocalPlayer:
 
     async def _run(self, epoch: int) -> None:
         try:
-            assert self._timeline is not None
+            assert self._timeline is not None and self._media is not None
+            validation = self._media.validation
             clips = self._timeline.ranges(self._position, self._end)
             for clip in clips:
                 if epoch != self._epoch:
                     return
+                if validation is not None:
+                    # Keep playback intent live for pause, seek and speed changes.
+                    self._waiting_for_validation = True
+                    await validation.wait_for(clip.path.name)
+                    if epoch != self._epoch:
+                        return
+                    self._waiting_for_validation = False
                 if not self._timeline.unchanged():
                     raise ValueError("artifact_changed")
                 await self._decode(clip, epoch)
@@ -256,7 +269,7 @@ class LocalPlayer:
             raise
         except Exception:
             if epoch == self._epoch:
-                self._fail("local_decode_or_output_failed")
+                self._fail("validation_failed" if self._waiting_for_validation else "local_decode_or_output_failed")
 
     async def close(self) -> None:
         self._closed = True

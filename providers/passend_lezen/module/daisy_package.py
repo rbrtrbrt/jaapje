@@ -1,6 +1,6 @@
 """Prepare complete private DAISY audio without publication or audio output.
 
-The unchanged personal ZIP retains all watermark and source restrictions. Schema-1
+The extracted MP3s retain their original bytes and watermarks. Schema-2
 ``daisy-playback.json`` records ordered clip/source-time intervals and real NCC
 navigation. No entitlement is inferred here; the source adapter owns access checks.
 """
@@ -14,11 +14,11 @@ import os
 import posixpath
 import re
 import stat
-import subprocess
+import threading
 import zipfile
 import zlib
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
@@ -26,9 +26,10 @@ from xml.etree import ElementTree as ET
 
 from selectolax.parser import HTMLParser
 
+from .book_validation import AudioValidation
 from .contracts import PLError
 from .ports import BookPackage, NodeAnchor
-from .source_daisy import smil_clock, validate_daisy_zip
+from .source_daisy import smil_clock, validate_daisy_zip, validate_mp3
 from .source_models import DaisyArtifact, PassendLezenError
 
 _MANIFEST = "daisy-playback.json"
@@ -105,36 +106,6 @@ def _text(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
     return data.decode("utf-8-sig")
 
 
-def _duration(path: Path) -> Decimal:
-    try:
-        probe = subprocess.run(
-            ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-show_entries", "stream=codec_name:format=duration", "-of", "json", str(path)],
-            stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=30,
-        )
-        if probe.returncode != 0:
-            raise _invalid()
-        data = json.loads(probe.stdout)
-        if not data.get("streams") or any(stream.get("codec_name") != "mp3" for stream in data["streams"]):
-            raise _invalid()
-        duration = Decimal(str(data["format"]["duration"]))
-        if not duration.is_finite() or duration <= 0:
-            raise _invalid()
-        decoded = subprocess.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode", "-protocol_whitelist", "file,pipe", "-i", str(path), "-map", "0:a", "-f", "null", "-"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=False, timeout=max(30, float(duration) * 2 + 10),
-        )
-        if decoded.returncode != 0:
-            raise _invalid()
-        return duration
-    except FileNotFoundError:
-        raise PLError("source_error", "De lokale audiodecoder is niet beschikbaar.", reason="decoder_unavailable") from None
-    except subprocess.TimeoutExpired:
-        raise PLError("source_error", "De audiocontrole duurde te lang.", reason="decoder_timeout") from None
-    except (ValueError, KeyError, TypeError, InvalidOperation):
-        raise _invalid() from None
-
-
 @dataclass(frozen=True, slots=True)
 class _Navigation:
     target: str
@@ -174,7 +145,13 @@ def _navigation(text: str, ncc: str, names: dict[str, zipfile.ZipInfo]) -> list[
     return result
 
 
-def _timeline(archive: zipfile.ZipFile, names: dict[str, zipfile.ZipInfo], navigation: list[_Navigation], audio: dict[str, tuple[str, Decimal]]) -> tuple[list[dict[str, str | float]], dict[tuple[str, str], Decimal], Decimal]:
+def _timeline(
+    archive: zipfile.ZipFile, names: dict[str, zipfile.ZipInfo], navigation: list[_Navigation],
+    audio: dict[str, Path], cancel: threading.Event | None,
+) -> tuple[list[dict[str, str | float]], dict[tuple[str, str], Decimal], Decimal, AudioValidation]:
+    ends = {path.name: 0.0 for path in audio.values()}
+    schedule: list[tuple[float, str]] = []
+    checked: dict[str, Decimal] = {}
     clips: list[dict[str, str | float]] = []
     anchors: dict[tuple[str, str], Decimal] = {}
     elapsed = Decimal(0)
@@ -223,13 +200,21 @@ def _timeline(archive: zipfile.ZipFile, names: dict[str, zipfile.ZipInfo], navig
                 target, fragment = _reference(name, element.get("src") or "")
                 if target not in audio or fragment:
                     raise _invalid()
-                file, duration = audio[target]
+                file = audio[target].name
                 begin = smil_clock(element.get("clip-begin") or element.get("clipBegin") or "0")
                 end_value = element.get("clip-end") or element.get("clipEnd")
-                end = smil_clock(end_value) if end_value else duration
-                if begin >= end or end > duration:
+                if end_value:
+                    end = smil_clock(end_value)
+                else:
+                    # An open-ended clip needs exact decoded duration to place later anchors.
+                    if file not in checked:
+                        checked[file] = Decimal(str(validate_mp3(audio[target], cancel=cancel)))
+                    end = checked[file]
+                if begin >= end:
                     raise _invalid()
+                ends[file] = max(ends[file], float(end))
                 finish = elapsed + end - begin
+                schedule.append((float(finish), file))
                 clips.append({"file": file, "clip_begin": float(begin), "clip_end": float(end), "source_start": float(elapsed), "source_end": float(finish)})
                 elapsed = finish
             elif tag == "par":
@@ -259,14 +244,18 @@ def _timeline(archive: zipfile.ZipFile, names: dict[str, zipfile.ZipInfo], navig
         visit(root)
     if not clips or not math.isfinite(float(elapsed)):
         raise _invalid()
-    return clips, anchors, elapsed
+    if any(ends[name] > float(duration) + 0.001 for name, duration in checked.items()):
+        raise _invalid()
+    return clips, anchors, elapsed, AudioValidation(ends, schedule, checked=frozenset(checked))
 
 
-def prepare_daisy(artifact: DaisyArtifact, staging: Path) -> BookPackage:
-    """Validate every original ZIP member and every MP3, then return staged files.
+def prepare_daisy(
+    artifact: DaisyArtifact, staging: Path, *, cancel: threading.Event | None = None
+) -> BookPackage:
+    """Extract once to private flat paths, preserving external caller-owned archives.
 
-    Staging must already be private. All newly created files are removed on failure;
-    neither the original ZIP nor any caller-owned entry is changed or published.
+    The download owner removes the temporary ZIP. No file may play until checked
+    by the returned gate; publication additionally requires successful finish().
     """
     created: list[Path] = []
     complete = False
@@ -282,24 +271,36 @@ def prepare_daisy(artifact: DaisyArtifact, staging: Path) -> BookPackage:
                 raise _invalid()
         with zipfile.ZipFile(artifact.path) as archive:
             names = _inventory(archive)  # Bounds and collision checks precede CRC/decompression.
-            validate_daisy_zip(artifact.path)
+            audio: dict[str, Path] = {}
+            files = sorted(name for name in names if name.lower().endswith(".mp3"))
+            for index, name in enumerate(files, 1):
+                audio[name] = staging / f"audio-{index:06d}.mp3"
+
+            def extract(source: zipfile.ZipFile, member: zipfile.ZipInfo) -> None:
+                # Keep navigation, license and watermark sidecars inert, without
+                # handing an archive-controlled filename to the filesystem.
+                path = audio.get(member.filename)
+                if path is None:
+                    path = staging / f"source-{len(created):06d}.bin"
+                with source.open(member) as stream, path.open("xb") as output:
+                    created.append(path)
+                    os.fchmod(output.fileno(), 0o600)
+                    while chunk := stream.read(_CHUNK):
+                        if cancel is not None and cancel.is_set():
+                            raise _invalid()
+                        output.write(chunk)
+                    output.flush()
+                    os.fsync(output.fileno())
+                path.chmod(0o400)
+
+            if any(not names[name].file_size for name in audio):
+                raise _invalid()
+            validate_daisy_zip(artifact.path, extract_member=extract)
             nccs = [name for name in names if posixpath.basename(name).lower() == "ncc.html"]
             if len(nccs) != 1:
                 raise _invalid()
             navigation = _navigation(_text(archive, names[nccs[0]]), nccs[0], names)
-            audio: dict[str, tuple[str, Decimal]] = {}
-            for index, name in enumerate(sorted(name for name in names if name.lower().endswith(".mp3")), 1):
-                file = f"audio-{index:06d}.mp3"
-                path = staging / file
-                with path.open("xb") as output:
-                    created.append(path)
-                    os.fchmod(output.fileno(), 0o600)
-                    with archive.open(names[name]) as source:
-                        while chunk := source.read(_CHUNK):
-                            output.write(chunk)
-                audio[name] = file, _duration(path)
-                path.chmod(0o400)
-            clips, anchors, duration = _timeline(archive, names, navigation, audio)
+            clips, anchors, duration, gate = _timeline(archive, names, navigation, audio, cancel)
         nodes: list[NodeAnchor] = []
         hierarchy: list[tuple[int, str]] = []
         previous = Decimal(-1)
@@ -315,22 +316,7 @@ def prepare_daisy(artifact: DaisyArtifact, staging: Path) -> BookPackage:
                 hierarchy.append((node.level, node.label))
             key = "daisy_" + hashlib.sha256(f"{artifact.sha256}:{index}:{node.target}#{node.fragment}".encode()).hexdigest()[:32]
             nodes.append(NodeAnchor(key, node.label, node.kind, path, float(start)))
-        archive_name = artifact.path.name
-        if archive_name in {_MANIFEST, *(item[0] for item in audio.values())} or not archive_name.lower().endswith(".zip"):
-            raise _invalid()
-        destination = staging / archive_name
-        if artifact.path.absolute() != destination.absolute():
-            with destination.open("xb") as output:
-                created.append(destination)
-                os.fchmod(output.fileno(), 0o600)
-                with artifact.path.open("rb") as source:
-                    while chunk := source.read(_CHUNK):
-                        output.write(chunk)
-            with destination.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != artifact.sha256:
-                    raise _invalid()
-            destination.chmod(0o400)
-        manifest = {"schema": 1, "archive": archive_name, "source_version": artifact.sha256,
+        manifest = {"schema": 2, "source_version": artifact.sha256,
                     "duration_seconds": float(duration), "clips": clips,
                     "nodes": [{"node_key": node.node_key, "label": node.label, "kind": node.kind, "path": list(node.path), "start_seconds": node.start_seconds} for node in nodes]}
         with (staging / _MANIFEST).open("x", encoding="utf-8") as output:
@@ -340,7 +326,10 @@ def prepare_daisy(artifact: DaisyArtifact, staging: Path) -> BookPackage:
             output.write("\n")
         (staging / _MANIFEST).chmod(0o400)
         complete = True
-        return BookPackage(artifact.sha256, float(duration), tuple(nodes), (archive_name, _MANIFEST, *(item[0] for item in audio.values())))
+        return BookPackage(
+            artifact.sha256, float(duration), tuple(nodes),
+            tuple(path.name for path in created), validation=gate,
+        )
     except PLError:
         raise
     except OSError as error:

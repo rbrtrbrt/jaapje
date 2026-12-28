@@ -222,29 +222,140 @@ def test_progress_checkpoints_are_within_four_source_seconds(tmp_path: Path) -> 
     asyncio.run(run())
 
 
-def test_synthetic_daisy_multiple_mp3_clips_end_at_selected_range(tmp_path: Path) -> None:
+class _Validation:
+    def __init__(self) -> None:
+        self.requests: asyncio.Queue[tuple[str, asyncio.Future[None]]] = asyncio.Queue()
+
+    async def check_first(self, directory: Path, seconds: float) -> None:
+        raise AssertionError("Only the preparation job should validate audio")
+
+    async def finish(self, directory: Path, progress: Callable[[int, int], None]) -> None:
+        raise AssertionError("Only the preparation job should validate audio")
+
+    async def wait_for(self, filename: str) -> None:
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.requests.put_nowait((filename, ready))
+        try:
+            await asyncio.shield(ready)
+        except asyncio.CancelledError:
+            # Exercise a late validation result after a pause, seek or stop.
+            await ready
+
+    async def request(self, expected: str) -> asyncio.Future[None]:
+        filename, ready = await asyncio.wait_for(self.requests.get(), 15)
+        assert filename == expected
+        return ready
+
+
+def _daisy_media(tmp_path: Path, validation: _Validation | None = None) -> PlayableMedia:
     for name, frequency in (("one.mp3", 220), ("two.mp3", 440)):
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
                         "-i", f"sine=frequency={frequency}:sample_rate=16000", "-t", "1",
                         "-ac", "1", str(tmp_path / name)], check=True, capture_output=True)
-    (tmp_path / "original.zip").write_bytes(b"synthetic-original-watermark")
-    (tmp_path / "daisy-playback.json").write_text(json.dumps({
-        "schema": 1, "archive": "original.zip", "source_version": "synthetic", "duration_seconds": .8,
+    files: tuple[str, ...] = ("one.mp3", "two.mp3", "daisy-playback.json")
+    manifest: dict[str, object] = {
+        "schema": 2, "source_version": "synthetic", "duration_seconds": .8,
         "nodes": [{"node_key": "chapter", "label": "Synthetic", "kind": "chapter", "path": ["chapter"], "start_seconds": 0}],
         "clips": [{"file": "one.mp3", "clip_begin": .1, "clip_end": .4, "source_start": 0, "source_end": .3},
-                  {"file": "two.mp3", "clip_begin": .2, "clip_end": .7, "source_start": .3, "source_end": .8}]}))
+                  {"file": "two.mp3", "clip_begin": .2, "clip_end": .7, "source_start": .3, "source_end": .8}]}
+    if validation is None:
+        (tmp_path / "original.zip").write_bytes(b"synthetic-original-watermark")
+        files += ("original.zip",)
+        manifest.update(schema=1, archive="original.zip")
+    (tmp_path / "daisy-playback.json").write_text(json.dumps(manifest))
+    return PlayableMedia("daisy", tmp_path, files, .8, "book", end_seconds=.55, validation=validation)
+
+
+def test_synthetic_daisy_multiple_mp3_clips_end_at_selected_range(tmp_path: Path) -> None:
+    original = _daisy_media(tmp_path)
     async def run() -> None:
         output, listener = Output(), Listener()
         player = LocalPlayer(output)
         player.bind(listener)
-        player.start(PlayableMedia("daisy", tmp_path, ("original.zip", "one.mp3", "two.mp3", "daisy-playback.json"),
-                                   .8, "book", end_seconds=.55), seconds=.2, speed=1, volume=1)
+        player.start(original, seconds=.2, speed=1, volume=1)
         await render_to_completion(output, listener)
         assert listener.ends == 1
         assert not listener.errors
         assert abs(player.position() - .55) < .00001
         assert abs(output.emitted_bytes / 32000 - .35) < .002
         assert (tmp_path / "original.zip").read_bytes() == b"synthetic-original-watermark"
+        await player.close()
+    asyncio.run(run())
+
+
+def test_unchecked_mp3_blocks_at_clip_boundary_until_validated(tmp_path: Path) -> None:
+    async def run() -> None:
+        output, listener, validation = Output(), Listener(), _Validation()
+        player = LocalPlayer(output)
+        player.bind(listener)
+        player.start(_daisy_media(tmp_path, validation), seconds=.2, speed=1, volume=1)
+        first = await validation.request("one.mp3")
+        assert player.snapshot()["state"] == "waiting_for_validation"
+        assert not output.queue
+        first.set_result(None)
+        device = asyncio.create_task(render_to_completion(output, listener))
+        second = await validation.request("two.mp3")
+        assert player.snapshot()["state"] == "waiting_for_validation"
+        assert player.is_playing() and not output.queue
+        assert player.position() == pytest.approx(.3)
+        assert output.emitted_bytes / 32000 == pytest.approx(.1, abs=.002)
+        second.set_result(None)
+        await device
+        assert listener.ends == 1 and not listener.errors
+        assert output.emitted_bytes / 32000 == pytest.approx(.35, abs=.002)
+        await player.close()
+    asyncio.run(run())
+
+
+def test_seek_and_resume_gate_target_and_stop_fences_late_results(tmp_path: Path) -> None:
+    async def run() -> None:
+        output, listener, validation = Output(), Listener(), _Validation()
+        player = LocalPlayer(output)
+        player.bind(listener)
+        player.start(_daisy_media(tmp_path, validation), seconds=0, speed=1, volume=1)
+        first = await validation.request("one.mp3")
+        first.set_result(None)
+        await queued(output)
+        player.seek(.4)
+        second = await validation.request("two.mp3")
+        assert not output.queue and player.position() == .4
+        player.pause()
+        assert player.snapshot()["state"] == "paused"
+        player.resume()
+        resumed = await validation.request("two.mp3")
+        second.set_result(None)
+        await asyncio.sleep(0)
+        assert player.snapshot()["state"] == "waiting_for_validation"
+        assert not output.queue
+        player.stop()
+        resumed.set_exception(ValueError("late corruption"))
+        await asyncio.sleep(0)
+        assert player.snapshot()["state"] == "paused"
+        assert not player.is_playing() and player.position() == .4
+        await player.close()
+        assert not output.queue and not listener.errors and not listener.ends
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["corrupt", "replaced"])
+def test_failed_validation_or_changed_file_never_plays(tmp_path: Path, failure: str) -> None:
+    async def run() -> None:
+        output, listener, validation = Output(), Listener(), _Validation()
+        player = LocalPlayer(output)
+        player.bind(listener)
+        player.start(_daisy_media(tmp_path, validation), seconds=.4, speed=1, volume=1)
+        ready = await validation.request("two.mp3")
+        if failure == "corrupt":
+            ready.set_exception(ValueError("corrupt MP3"))
+            expected = "validation_failed"
+        else:
+            (tmp_path / "two.mp3").write_bytes((tmp_path / "one.mp3").read_bytes())
+            ready.set_result(None)
+            expected = "local_decode_or_output_failed"
+        await asyncio.wait_for(listener.finished.wait(), 15)
+        assert listener.errors == [expected] and not listener.ends
+        assert player.position() == .4 and not player.is_playing()
+        assert not output.queue and output.emitted_bytes == 0
         await player.close()
     asyncio.run(run())
 

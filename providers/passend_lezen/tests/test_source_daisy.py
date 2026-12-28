@@ -1,15 +1,14 @@
-"""Complete-package validation and atomic publication of personal DAISY ZIPs (synthetic packages)."""
+"""Complete-package validation of personal DAISY ZIPs (synthetic packages)."""
 
 from __future__ import annotations
 
-import stat
 import struct
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from providers.passend_lezen.module.source_daisy import publish_daisy, validate_daisy_zip
+from providers.passend_lezen.module.source_daisy import ensure_private_directory, validate_daisy_zip
 from providers.passend_lezen.module.source_models import SourceError, StorageError
 from providers.passend_lezen.tests.source_test_audio import tiny_mp3
 
@@ -198,46 +197,15 @@ def test_non_zip_fails(tmp_path: Path) -> None:
     assert error.value.reason == "not_a_zip"
 
 
-def private_dir(tmp_path: Path) -> Path:
-    directory = tmp_path / "books"
-    directory.mkdir(mode=0o700)
-    return directory
-
-
-def test_publish_removes_staging_and_sets_content_addressed_read_only_artifact(tmp_path: Path) -> None:
-    directory = private_dir(tmp_path)
-    staging = package(directory / ".staging-1.zip")
-    artifact = publish_daisy(staging, directory, "a900001")
-    assert not staging.exists()
-    assert artifact.path.parent == directory and artifact.path.name.startswith("a900001-")
-    assert stat.S_IMODE(artifact.path.stat().st_mode) == 0o400
-    assert artifact.size == artifact.path.stat().st_size and len(artifact.sha256) == 64
-    assert [p.name for p in directory.iterdir()] == [artifact.path.name]
-
-
-def test_publish_of_identical_package_reuses_existing_artifact(tmp_path: Path) -> None:
-    directory = private_dir(tmp_path)
-    first = publish_daisy(package(directory / ".staging-1.zip"), directory, "a900001")
-    second = publish_daisy(package(directory / ".staging-2.zip"), directory, "a900001")
-    assert first.path == second.path and len(list(directory.iterdir())) == 1
-
-
-def test_invalid_package_is_never_published_and_staging_is_removed(tmp_path: Path) -> None:
-    directory = private_dir(tmp_path)
-    staging = package(directory / ".staging-1.zip", omit=("part1.mp3",))
-    with pytest.raises(SourceError):
-        publish_daisy(staging, directory, "a900001")
-    assert list(directory.iterdir()) == []
-
-
-def test_publish_refuses_non_private_or_symlinked_directory(tmp_path: Path) -> None:
+def test_download_refuses_non_private_or_symlinked_directory(tmp_path: Path) -> None:
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o755)
     shared.chmod(0o755)
     with pytest.raises(StorageError):
-        publish_daisy(package(shared / ".staging.zip"), shared, "a900001")
-    real = private_dir(tmp_path)
+        ensure_private_directory(shared)
+    real = tmp_path / "books"
+    real.mkdir(mode=0o700)
     link = tmp_path / "link"
     link.symlink_to(real)
     with pytest.raises(StorageError):
-        publish_daisy(package(real / ".staging.zip"), link, "a900001")
+        ensure_private_directory(link)

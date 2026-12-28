@@ -1,9 +1,9 @@
 """Private, immutable reading artifacts on the configured SSD.
 
-Complete downloads and narrations are assembled in ``root/staging/<random>``,
-validated, fsynced and atomically renamed to ``root/artifacts/<artifact_id>``
-before an index row in ``root/artifacts.sqlite3`` makes them visible. A partial
-or invalid staging directory therefore never masquerades as complete audio.
+Downloads and narrations are assembled in ``root/staging/<random>``, fsynced
+and atomically renamed to ``root/artifacts/<artifact_id>``. Only fully validated
+artifacts enter ``root/artifacts.sqlite3``. A book still being checked can be
+played by id but cannot be discovered as offline audio or survive a restart.
 Artifacts are never overwritten: a refresh publishes a new id. In-memory use
 leases protect playing artifacts from deletion. Nothing here touches
 listening history; an evicted artifact only means the audio is gone.
@@ -21,14 +21,14 @@ import sqlite3
 import stat
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Self, cast
 
 from .contracts import Json, PLError, Unavailable
-from .ports import Clock
+from .ports import BookValidation, Clock
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +63,15 @@ def _invalid_artifact() -> PLError:
         "De gedownloade of gemaakte audio is onvolledig of ongeldig en is niet bewaard.",
         retry="backoff",
         reason="invalid_artifact",
+    )
+
+
+def _in_use() -> PLError:
+    return PLError(
+        "storage_error",
+        "Deze audio wordt nu gebruikt en kan niet worden verwijderd.",
+        retry="after_user_action",
+        reason="in_use",
     )
 
 
@@ -126,6 +135,12 @@ class ArtifactRecord:
             "last_used_at": self.last_used_at.isoformat(),
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
         }
+
+
+@dataclass
+class _PendingBook:
+    record: ArtifactRecord
+    validation: BookValidation
 
 
 class Staging:
@@ -243,6 +258,7 @@ class ArtifactStore:
         self._staging = root / "staging"
         self._lock = threading.RLock()
         self._leases: dict[str, list[Lease]] = {}
+        self._pending: dict[str, _PendingBook] = {}
         try:
             self._db = self._open(root / "artifacts.sqlite3")
             self._recover()
@@ -302,11 +318,14 @@ class ArtifactStore:
         restrictions: Mapping[str, object],
         expires_at: datetime | None,
         validator: Callable[[Path], None] | None = None,
+        validation: BookValidation | None = None,
     ) -> ArtifactRecord:
-        """Validate, fsync and atomically publish a complete staging directory."""
+        """Seal and move the artifact; defer indexing books with outstanding validation."""
         if staging.published or staging.path.parent != self._staging:
             raise _invalid_artifact()
         try:
+            if validation is not None and kind != "book_audio":
+                raise _invalid_artifact()
             files, size = self._seal(staging.path)
             if validator is not None:
                 validator(staging.path)
@@ -320,7 +339,7 @@ class ArtifactStore:
         now = self._clock.now()
         with self._lock:
             artifact_id = f"art_{secrets.token_hex(12)}"
-            while (self._artifacts / artifact_id).exists():
+            while (self._artifacts / artifact_id).exists() or self.get(artifact_id) is not None:
                 artifact_id = f"art_{secrets.token_hex(12)}"
             target = self._artifacts / artifact_id
             try:
@@ -332,7 +351,10 @@ class ArtifactStore:
                 _fsync_dir(self._artifacts)
                 _fsync_dir(self._staging)
             except OSError as exc:
-                staging.discard()
+                if staging.published:
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    staging.discard()
                 raise _io_failure() from exc
             record = ArtifactRecord(
                 artifact_id=artifact_id,
@@ -350,31 +372,64 @@ class ArtifactStore:
                 last_used_at=now,
                 expires_at=expires_at,
             )
-            try:
-                self._db.execute(
-                    f"INSERT INTO artifacts ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        artifact_id,
-                        kind,
-                        owner_id,
-                        json.dumps(record.identity),
-                        source_version,
-                        narration,
-                        size,
-                        json.dumps(list(files)),
-                        duration_seconds,
-                        json.dumps(record.metadata),
-                        json.dumps(record.restrictions),
-                        now.isoformat(),
-                        now.isoformat(),
-                        expires_at.isoformat() if expires_at else None,
-                    ),
-                )
-            except sqlite3.Error as exc:
-                shutil.rmtree(target, ignore_errors=True)
-                raise _io_failure() from exc
-        log.info("published %s artifact %s (%d bytes)", kind, artifact_id, size)
+            if validation is not None:
+                self._pending[artifact_id] = _PendingBook(record, validation)
+            else:
+                try:
+                    self._insert(record)
+                except PLError:
+                    shutil.rmtree(target, ignore_errors=True)
+                    raise
         return record
+
+    def _insert(self, record: ArtifactRecord) -> None:
+        try:
+            self._db.execute(
+                f"INSERT INTO artifacts ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    record.artifact_id,
+                    record.kind,
+                    record.owner_id,
+                    json.dumps(record.identity),
+                    record.source_version,
+                    record.narration,
+                    record.bytes,
+                    json.dumps(record.files),
+                    record.duration_seconds,
+                    json.dumps(record.metadata),
+                    json.dumps(record.restrictions),
+                    record.created_at.isoformat(),
+                    record.last_used_at.isoformat(),
+                    record.expires_at.isoformat() if record.expires_at else None,
+                ),
+            )
+        except sqlite3.Error as exc:
+            raise _io_failure() from exc
+        log.info("published %s artifact %s (%d bytes)", record.kind, record.artifact_id, record.bytes)
+
+    def validation(self, artifact_id: str) -> BookValidation | None:
+        with self._lock:
+            book = self._pending.get(artifact_id)
+            return book.validation if book is not None else None
+
+    def confirm_book(self, artifact_id: str) -> None:
+        """Index the validated book in place without interrupting existing leases."""
+        with self._lock:
+            book = self._pending.get(artifact_id)
+            if book is None:
+                raise Unavailable("artifact_missing", artifact_id=artifact_id)
+            self._insert(book.record)
+            del self._pending[artifact_id]
+
+    def discard_book(self, artifact_id: str) -> None:
+        """After playback stops, drop an unconfirmed book. Never remove an indexed copy."""
+        with self._lock:
+            if artifact_id not in self._pending:
+                return
+            if self.leased(artifact_id):
+                raise _in_use()
+            del self._pending[artifact_id]
+            shutil.rmtree(self._artifacts / artifact_id, ignore_errors=True)
 
     @staticmethod
     def _seal(path: Path) -> tuple[tuple[str, ...], int]:
@@ -409,7 +464,11 @@ class ArtifactStore:
         return [_record(cast(tuple[Any, ...], row)) for row in rows]
 
     def get(self, artifact_id: str) -> ArtifactRecord | None:
-        found = self._query("WHERE artifact_id = ?", (artifact_id,))
+        with self._lock:
+            book = self._pending.get(artifact_id)
+            if book is not None:
+                return book.record
+            found = self._query("WHERE artifact_id = ?", (artifact_id,))
         return found[0] if found else None
 
     def find(
@@ -443,10 +502,15 @@ class ArtifactStore:
 
     def touch(self, artifact_id: str) -> None:
         with self._lock:
+            now = self._clock.now()
+            book = self._pending.get(artifact_id)
+            if book is not None:
+                book.record = replace(book.record, last_used_at=now)
+                return
             try:
                 self._db.execute(
                     "UPDATE artifacts SET last_used_at = ? WHERE artifact_id = ?",
-                    (self._clock.now().isoformat(), artifact_id),
+                    (now.isoformat(), artifact_id),
                 )
             except sqlite3.Error as exc:
                 raise _io_failure() from exc
@@ -457,7 +521,8 @@ class ArtifactStore:
                 row = self._db.execute("SELECT COALESCE(SUM(bytes), 0) FROM artifacts").fetchone()
             except sqlite3.Error as exc:
                 raise _io_failure() from exc
-        return int(cast(tuple[int], row)[0])
+            pending = sum(book.record.bytes for book in self._pending.values())
+            return int(cast(tuple[int], row)[0]) + pending
 
     # ----------------------------------------------------------------- leases
 
@@ -490,13 +555,8 @@ class ArtifactStore:
     def delete(self, artifact_id: str, *, reason: str) -> None:
         """Remove an unleased artifact: index row first, then its files."""
         with self._lock:
-            if self.leased(artifact_id):
-                raise PLError(
-                    "storage_error",
-                    "Deze audio wordt nu gebruikt en kan niet worden verwijderd.",
-                    retry="after_user_action",
-                    reason="in_use",
-                )
+            if artifact_id in self._pending or self.leased(artifact_id):
+                raise _in_use()
             if not _ID.fullmatch(artifact_id):
                 return
             try:
@@ -508,4 +568,7 @@ class ArtifactStore:
 
     def close(self) -> None:
         with self._lock:
+            for artifact_id in self._pending:
+                shutil.rmtree(self._artifacts / artifact_id, ignore_errors=True)
+            self._pending.clear()
             self._db.close()

@@ -1,13 +1,7 @@
-"""Validation and atomic publication of complete personal DAISY 2.02 ZIP packages.
-
-The archive is kept byte-for-byte (including its personal watermark); validation only
-reads it. Only a package whose every CRC, NCC/SMIL reference and MP3 member checks out
-is published, under a content-addressed read-only name in a caller-owned private directory.
-"""
+"""Structural checks on personal DAISY 2.02 downloads and strict per-file audio verification."""
 
 from __future__ import annotations
 
-import hashlib
 import os
 import posixpath
 import re
@@ -15,7 +9,10 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
@@ -25,7 +22,7 @@ from xml.etree import ElementTree
 
 from selectolax.parser import HTMLParser
 
-from .source_models import DaisyArtifact, SourceError, StorageError
+from .source_models import SourceError, StorageError
 
 _MAX_MEMBER_BYTES = 8 * 1024 * 1024
 _MAX_ARCHIVE_ENTRIES = 20_000
@@ -98,64 +95,84 @@ def _declared_mp3_frames(media: BinaryIO) -> int | None:
     return None
 
 
-def _audio_duration(archive: zipfile.ZipFile, info: zipfile.ZipInfo, storage_directory: Path) -> float:
-    """Fully decode to a null sink, bounded in time, disk and captured output."""
-    with tempfile.TemporaryDirectory(dir=storage_directory) as directory:
-        path = Path(directory) / "audio.mp3"
-        with archive.open(info) as source, path.open("wb") as destination:
-            shutil.copyfileobj(source, destination, length=1024 * 1024)
+def _run_decoder(args: list[str], output: BinaryIO, cancel: threading.Event | None) -> None:
+    deadline = time.monotonic() + _DECODE_TIMEOUT_SECONDS
+    with subprocess.Popen(
+        args, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL
+    ) as process:
         try:
-            with tempfile.TemporaryFile(dir=directory) as probe, path.open("rb") as media:
-                subprocess.run(
-                    ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-                     "stream=codec_name,duration,start_time,sample_rate:packet=pos,size",
-                     "-of", "compact", str(path)],
-                    check=True, stdout=probe, stderr=subprocess.DEVNULL,
-                    timeout=_DECODE_TIMEOUT_SECONDS,
-                )
-                probe.seek(0)
-                audio_metadata: dict[str, str] = {}
-                declared_frames = _declared_mp3_frames(media)
-                packets = 0
-                for line in probe:
-                    fields = line.decode().strip().split("|")
-                    values = dict(field.split("=", 1) for field in fields[1:] if "=" in field)
-                    if fields[0] == "packet":
-                        media.seek(int(values["pos"]))
-                        _check_mp3_packet(media.read(4), int(values["size"]))
-                        packets += 1
-                    elif fields[0] == "stream":
-                        audio_metadata = values
-                if declared_frames is not None and packets != declared_frames:
-                    raise ValueError("incomplete indexed MP3")
-            if audio_metadata.get("codec_name") != "mp3":
-                raise ValueError("not MP3")
-            expected = float(audio_metadata.get("duration", ""))
-            start = float(audio_metadata.get("start_time", "0"))
-            sample_rate = float(audio_metadata.get("sample_rate", ""))
-            with tempfile.TemporaryFile(dir=directory) as progress:
-                subprocess.run(
-                    ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
-                     "-i", str(path), "-map", "0:a:0", "-progress", "pipe:1",
-                     "-stats_period", "3600", "-f", "null", "-"],
-                    check=True, stdout=progress, stderr=subprocess.DEVNULL,
-                    timeout=_DECODE_TIMEOUT_SECONDS,
-                )
-                progress.seek(0)
-                duration = 0.0
-                for line in progress:
-                    if line.startswith(b"out_time_us="):
-                        duration = int(line.partition(b"=")[2]) / 1_000_000
-            # MP3 duration includes encoder delay and up to one padded frame.
-            if duration <= 0 or abs(expected - start - duration) > 1152 / sample_rate + 0.002:
-                raise ValueError("incomplete MP3")
-            return duration
-        except FileNotFoundError:
-            raise SourceError("The local audio decoder is unavailable.", reason="decoder_unavailable") from None
-        except subprocess.TimeoutExpired:
-            raise SourceError("The complete local audio validation timed out.", reason="decoder_timeout") from None
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError, ZeroDivisionError):
-            raise _invalid("invalid_audio") from None
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise _invalid("cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(args, _DECODE_TIMEOUT_SECONDS)
+                try:
+                    code = process.wait(timeout=min(remaining, 0.1))
+                except subprocess.TimeoutExpired:
+                    continue
+                if code:
+                    raise _invalid("invalid_audio")
+                return
+        finally:
+            if process.returncode is None:
+                process.kill()
+
+
+def validate_mp3(path: Path, *, cancel: threading.Event | None = None) -> float:
+    """Verify packet boundaries, index and complete decode once, outside the audio loop."""
+    try:
+        # Keep unnamed probe output on the private SSD.
+        with tempfile.TemporaryFile(dir=path.parent) as probe, path.open("rb") as media:
+            _run_decoder(
+                ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-show_entries",
+                 "stream=codec_name,duration,start_time,sample_rate:packet=pos,size",
+                 "-of", "compact", str(path)], probe, cancel,
+            )
+            probe.seek(0)
+            audio_metadata: dict[str, str] = {}
+            declared_frames = _declared_mp3_frames(media)
+            packets = 0
+            for line in probe:
+                fields = line.decode().strip().split("|")
+                values = dict(field.split("=", 1) for field in fields[1:] if "=" in field)
+                if fields[0] == "packet":
+                    if cancel is not None and cancel.is_set():
+                        raise _invalid("cancelled")
+                    media.seek(int(values["pos"]))
+                    _check_mp3_packet(media.read(4), int(values["size"]))
+                    packets += 1
+                elif fields[0] == "stream":
+                    if audio_metadata or values.get("codec_name") != "mp3":
+                        raise _invalid("invalid_audio")
+                    audio_metadata = values
+            if not packets or (declared_frames is not None and packets != declared_frames):
+                raise _invalid("invalid_audio")
+        expected = float(audio_metadata["duration"])
+        start = float(audio_metadata.get("start_time", "0"))
+        sample_rate = float(audio_metadata["sample_rate"])
+        with tempfile.TemporaryFile(dir=path.parent) as progress:
+            _run_decoder(
+                ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+                 "-protocol_whitelist", "file,pipe", "-i", str(path), "-map", "0:a:0",
+                 "-progress", "pipe:1", "-stats_period", "3600", "-f", "null", "-"],
+                progress, cancel,
+            )
+            progress.seek(0)
+            duration = 0.0
+            for line in progress:
+                if line.startswith(b"out_time_us="):
+                    duration = int(line.partition(b"=")[2]) / 1_000_000
+        # MP3 duration includes encoder delay and up to one padded frame.
+        if duration <= 0 or abs(expected - start - duration) > 1152 / sample_rate + 0.002:
+            raise _invalid("invalid_audio")
+        return duration
+    except FileNotFoundError:
+        raise SourceError("The local audio decoder is unavailable.", reason="decoder_unavailable") from None
+    except subprocess.TimeoutExpired:
+        raise SourceError("The complete local audio validation timed out.", reason="decoder_timeout") from None
+    except (OSError, KeyError, ValueError, TypeError, ZeroDivisionError):
+        raise _invalid("invalid_audio") from None
 
 
 def _resolve(base: str, reference: str) -> str:
@@ -204,8 +221,10 @@ def smil_clock(value: str) -> Decimal:
         raise _invalid("invalid_clip") from None
 
 
-def validate_daisy_zip(path: Path) -> DaisyReport:
-    """Check every member CRC, NCC→SMIL and SMIL→text/audio reference and MP3 member."""
+def validate_daisy_zip(
+    path: Path, *, extract_member: Callable[[zipfile.ZipFile, zipfile.ZipInfo], None] | None = None
+) -> DaisyReport:
+    """Check structure and CRCs. An extractor consumes each member to EOF for later gated decode."""
     try:
         archive = zipfile.ZipFile(path)
     except zipfile.BadZipFile as error:
@@ -232,8 +251,13 @@ def validate_daisy_zip(path: Path) -> DaisyReport:
             if info.filename.lower().endswith((".html", ".htm", ".smil", ".xml")) and info.file_size > _MAX_MEMBER_BYTES:
                 raise _invalid("oversized_navigation")
         try:
-            if archive.testzip() is not None:
-                raise _invalid("crc_mismatch")
+            for info in infos:
+                if extract_member is not None and info.file_size:
+                    extract_member(archive, info)
+                else:
+                    with archive.open(info) as member:
+                        while member.read(1024 * 1024):
+                            pass
         except zipfile.BadZipFile as error:
             raise _invalid("crc_mismatch") from error
         except OSError as error:
@@ -321,15 +345,23 @@ def validate_daisy_zip(path: Path) -> DaisyReport:
         mp3_members = [n for n in names if n.lower().endswith(".mp3")]
         if not mp3_members or not audio:
             raise _invalid("no_audio")
-        durations = {name: _audio_duration(archive, names[name], path.parent) for name in mp3_members}
-        for target, element in clips:
-            if target not in durations:
-                raise _invalid("invalid_audio")
-            begin = float(smil_clock(element.get("clip-begin") or element.get("clipBegin") or "0"))
-            end_value = element.get("clip-end") or element.get("clipEnd")
-            end = float(smil_clock(end_value)) if end_value is not None else durations[target]
-            if not 0 <= begin < end <= durations[target] + 0.001:
-                raise _invalid("invalid_clip")
+        if extract_member is None:
+            # Standalone archive inspection has no playback job to finish the checks.
+            durations: dict[str, float] = {}
+            with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+                media = Path(directory) / "audio.mp3"
+                for name in mp3_members:
+                    with archive.open(names[name]) as source, media.open("wb") as destination:
+                        shutil.copyfileobj(source, destination, length=1024 * 1024)
+                    durations[name] = validate_mp3(media)
+            for target, element in clips:
+                if target not in durations:
+                    raise _invalid("invalid_audio")
+                begin = float(smil_clock(element.get("clip-begin") or element.get("clipBegin") or "0"))
+                end_value = element.get("clip-end") or element.get("clipEnd")
+                end = float(smil_clock(end_value)) if end_value is not None else durations[target]
+                if not 0 <= begin < end <= durations[target] + 0.001:
+                    raise _invalid("invalid_clip")
         return DaisyReport(
             entries=len(infos),
             mp3_files=len(mp3_members),
@@ -347,51 +379,3 @@ def ensure_private_directory(directory: Path) -> None:
         raise _storage(error) from error
     if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077 or info.st_uid != os.getuid():
         raise StorageError("The book directory must be a private directory owned by this user.", reason="unsafe_directory")
-
-
-def _digest(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
-def publish_daisy(staging: Path, directory: Path, website_id: str) -> DaisyArtifact:
-    """Validate `staging` (inside `directory`) and publish it read-only; staging never survives."""
-    try:
-        ensure_private_directory(directory)
-        if not re.fullmatch(r"[a-z]?[0-9]{3,12}", website_id):
-            raise StorageError("The book identity cannot name a local file.", reason="invalid_identity")
-        try:
-            report = validate_daisy_zip(staging)
-            digest = _digest(staging)
-            with staging.open("rb") as stream:
-                os.fsync(stream.fileno())
-            staging.chmod(0o400)
-            final = directory / f"{website_id}-{digest[:16]}.zip"
-            if final.exists():
-                if _digest(final) != digest:
-                    raise StorageError("A different local copy already uses this name.", reason="conflict")
-            else:
-                os.link(staging, final)
-            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            return DaisyArtifact(
-                path=final,
-                size=final.stat().st_size,
-                sha256=digest,
-                entries=report.entries,
-                mp3_files=report.mp3_files,
-                smil_files=report.smil_files,
-                smil_references=report.smil_references,
-                title=report.title,
-                total_time=report.total_time,
-            )
-        except OSError as error:
-            raise _storage(error) from error
-    finally:
-        staging.unlink(missing_ok=True)

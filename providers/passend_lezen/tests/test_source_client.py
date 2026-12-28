@@ -665,10 +665,19 @@ def private(tmp_path: Path) -> Path:
     return directory
 
 
-async def test_download_runs_the_wizard_and_publishes_a_validated_zip(tmp_path: Path) -> None:
+async def test_download_extracts_original_audio_and_discards_zip_before_playback(tmp_path: Path) -> None:
+    import hashlib
+
     site = download_site('{"status":0,"errorCode":0}', '{"status":50,"errorCode":0}', '{"status":100,"errorCode":0}')
-    artifact = await make_source(site).download_daisy(LOAN, private(tmp_path), conditions_accepted=True)
-    assert artifact.mp3_files == 1 and artifact.path.read_bytes() == tiny_daisy()
+    directory = private(tmp_path)
+    artifact = await make_source(site).download_daisy(LOAN, directory, conditions_accepted=True)
+    assert set(artifact.files) == {p.name for p in directory.iterdir()}
+    assert "daisy-playback.json" in artifact.files and not list(directory.glob("*.zip"))
+    assert (directory / "audio-000001.mp3").read_bytes() == tiny_mp3()
+    assert artifact.source_version == hashlib.sha256(tiny_daisy()).hexdigest()
+    assert artifact.validation is not None
+    await artifact.validation.check_first(directory, 0)
+    await artifact.validation.finish(directory, lambda done, total: None)
     (link,) = site.calls("GET", API + "/user/books/downloadlink")
     assert dict(link.url.params) == {"loisid__book": "a900001", "category__product": "as", "lecturekind__product": "AL"}
     (download,) = site.calls("POST", "/dnl/download.php")
@@ -735,7 +744,10 @@ async def test_corrupt_delivery_is_not_published(tmp_path: Path) -> None:
     directory = private(tmp_path)
     damaged = bytearray(tiny_daisy())
     damaged[60] ^= 0xFF
+    from providers.passend_lezen.module.contracts import PLError
+
     site = download_site('{"status":100,"errorCode":0}', archive=bytes(damaged))
-    with pytest.raises(SourceError):
+    with pytest.raises(PLError) as error:
         await make_source(site).download_daisy(LOAN, directory, conditions_accepted=True)
+    assert error.value.reason == "invalid_artifact"
     assert list(directory.iterdir()) == []

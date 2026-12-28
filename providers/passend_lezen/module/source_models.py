@@ -394,12 +394,8 @@ class MutationResult:
 
 @dataclass(frozen=True, slots=True)
 class DaisyArtifact:
+    """Temporary private ZIP, identified by the digest of the downloaded bytes."""
+
     path: Path
     size: int
     sha256: str
-    entries: int
-    mp3_files: int
-    smil_files: int
-    smil_references: int
-    title: str
-    total_time: str

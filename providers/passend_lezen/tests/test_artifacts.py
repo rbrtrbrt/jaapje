@@ -2,15 +2,24 @@
 
 import json
 import os
+import sqlite3
 import stat
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from providers.passend_lezen.module.artifacts import ArtifactStore, Staging, require_ssd_root
+from providers.passend_lezen.module.artifacts import (
+    ArtifactKind,
+    ArtifactStore,
+    Staging,
+    require_ssd_root,
+)
+from providers.passend_lezen.module.book_validation import AudioValidation
 from providers.passend_lezen.module.contracts import PLError, Unavailable
+from providers.passend_lezen.module.ports import BookValidation
 
 
 class FakeClock:
@@ -46,18 +55,25 @@ def store(root: Path, clock: FakeClock) -> ArtifactStore:
     return ArtifactStore(root, clock=clock)
 
 
+@pytest.fixture
+def validation() -> AudioValidation:
+    return AudioValidation({"part1.mp3": 12.5}, [(12.5, "part1.mp3")])
+
+
 def publish(
     store: ArtifactStore,
     owner: str = "book_1",
     *,
+    kind: ArtifactKind = "book_audio",
     narration: str | None = None,
     data: bytes = b"audio",
+    validation: BookValidation | None = None,
 ):
     with store.staging() as staging:
         (staging.path / "part1.mp3").write_bytes(data)
         return store.publish(
             staging,
-            kind="book_audio",
+            kind=kind,
             owner_id=owner,
             identity={"source_key": "b\x1f1", "label": "Boek"},
             source_version="v1",
@@ -66,6 +82,7 @@ def publish(
             metadata={"nodes": []},
             restrictions={},
             expires_at=None,
+            validation=validation,
         )
 
 
@@ -284,6 +301,122 @@ def test_touch_updates_last_used_at(store: ArtifactStore, clock: FakeClock):
     assert touched is not None
     assert touched.last_used_at == clock.at
     assert touched.created_at == record.created_at
+
+
+# --------------------------------------------------------------------------- books under validation
+
+
+def test_pending_book_can_play_but_does_not_replace_offline_copy_until_confirmed(
+    store: ArtifactStore, root: Path, clock: FakeClock, validation: AudioValidation
+):
+    cached = publish(store, data=b"cached")
+    clock.advance(minutes=1)
+    pending = publish(store, validation=validation)
+    identifier = pending.artifact_id
+    assert identifier != cached.artifact_id
+    assert store.validation(identifier) is validation
+    assert store.validation(cached.artifact_id) is None
+    assert store.get(identifier) == pending
+    assert store.find("book_1", "book_audio") == cached
+    assert store.records() == [cached]
+    assert store.bytes_used() == cached.bytes + pending.bytes
+
+    with pytest.raises(PLError) as caught:
+        store.delete(identifier, reason="manual")
+    assert caught.value.reason == "in_use"
+
+    with store.lease(identifier, "reader"):
+        path = store.path(identifier) / "part1.mp3"
+        assert path.read_bytes() == b"audio"
+        clock.advance(seconds=20)
+        store.touch(identifier)
+        touched = replace(pending, last_used_at=clock.at)
+        assert store.get(identifier) == touched
+        store.confirm_book(identifier)
+        assert store.validation(identifier) is None
+        assert store.find("book_1", "book_audio") == touched
+        assert store.records() == [cached, touched]
+        assert store.bytes_used() == cached.bytes + pending.bytes
+        assert store.holders(identifier) == ("reader",)
+        with pytest.raises(PLError) as caught:
+            store.delete(identifier, reason="manual")
+        assert caught.value.reason == "in_use"
+
+    store.discard_book(identifier)
+    store.close()
+    reopened = ArtifactStore(root, clock=clock)
+    assert reopened.get(identifier) == touched
+    assert path.read_bytes() == b"audio"
+
+
+def test_failed_book_is_discarded_only_after_playback_stops(
+    store: ArtifactStore, validation: AudioValidation
+):
+    cached = publish(store)
+    identifier = publish(store, validation=validation).artifact_id
+    with store.lease(identifier, "reader"):
+        with pytest.raises(PLError) as caught:
+            store.discard_book(identifier)
+        assert caught.value.reason == "in_use"
+        assert store.path(identifier).is_dir()
+    store.discard_book(identifier)
+    assert not store.path(identifier).exists()
+    assert store.get(identifier) is None
+    assert store.validation(identifier) is None
+    assert store.bytes_used() == cached.bytes
+    with pytest.raises(Unavailable):
+        store.lease(identifier, "reader")
+    with pytest.raises(Unavailable):
+        store.confirm_book(identifier)
+    assert store.records() == [cached]
+
+
+def test_index_failure_preserves_pending_book_until_safe_to_discard(
+    store: ArtifactStore, root: Path, validation: AudioValidation
+):
+    identifier = publish(store, validation=validation).artifact_id
+    with sqlite3.connect(root / "artifacts.sqlite3") as db:
+        db.execute(
+            "CREATE TRIGGER reject BEFORE INSERT ON artifacts "
+            "BEGIN SELECT RAISE(FAIL, 'index failed'); END"
+        )
+    db.close()
+    with store.lease(identifier, "reader"):
+        with pytest.raises(PLError) as caught:
+            store.confirm_book(identifier)
+        assert caught.value.reason == "io_failure"
+        assert store.records() == []
+        assert store.validation(identifier) is validation
+        assert store.path(identifier).is_dir()
+    store.discard_book(identifier)
+    assert not store.path(identifier).exists()
+    assert store.bytes_used() == 0
+
+
+def test_only_book_audio_allows_deferred_validation(
+    store: ArtifactStore, root: Path, validation: AudioValidation
+):
+    with pytest.raises(PLError) as caught:
+        publish(store, kind="book_preview", validation=validation)
+    assert caught.value.reason == "invalid_artifact"
+    assert not published_ids(root)
+    assert not list((root / "staging").iterdir())
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_unconfirmed_book_is_removed_on_close_or_crash_recovery(
+    store: ArtifactStore, root: Path, clock: FakeClock, validation: AudioValidation, crash: bool
+):
+    kept = publish(store)
+    identifier = publish(store, validation=validation).artifact_id
+    if not crash:
+        store.close()
+        assert not store.path(identifier).exists()
+    reopened = ArtifactStore(root, clock=clock)
+    assert reopened.validation(identifier) is None
+    assert reopened.get(identifier) is None
+    assert reopened.records() == [kept]
+    assert published_ids(root) == [kept.artifact_id]
 
 
 # --------------------------------------------------------------------------- leases and delete

@@ -235,6 +235,8 @@ class Reader:
 
     def state_label(self) -> str:
         if self.player.is_playing():
+            if self.player.snapshot().get("state") == "waiting_for_validation":
+                return "waiting_for_validation"
             return "playing"
         if self.pending is not None:
             return "preparing"
@@ -271,6 +273,7 @@ class Reader:
             end = item.range_end if item.range_end is not None else duration
             row["active"] = {
                 **item.public(),
+                "validating": bool(record and self.artifacts.validation(record.artifact_id)),
                 "position_source_seconds": seconds,
                 "position_accuracy": "player_reported_source_time",
                 "artifact_duration_source_seconds": duration,
@@ -435,6 +438,7 @@ class Reader:
             duration_seconds=record.duration_seconds or 0.0,
             kind=item.kind,
             end_seconds=item.range_end,
+            validation=self.artifacts.validation(record.artifact_id),
         )
         self.player.start(
             media, seconds=seconds, speed=self.settings.speed, volume=self.settings.volume
@@ -782,7 +786,29 @@ class Reader:
         )
         self._finish(item, end)
 
+    def reject_book(self, item: PlanItem, reason: str) -> None:
+        """Invalidate only this provisional copy, never a later play or its pending ticket."""
+        if item is not self.current or item.state == "unavailable":
+            return
+        self._cancel_resume()
+        self.autoplay = False
+        self.waiting = True
+        item.state = "unavailable"
+        item.failure = {"reason": reason}
+        if self._started:
+            item.start_seconds = self.player.position()
+            self.player.stop()
+            self._started = False
+        self._release_lease()
+        self.last_error = {"code": "source_error", "reason": reason}
+        self.revision += 1
+        self._save_plan()
+        self._on_event({"kind": "pl_playback_failed", "reason": reason})
+
     def failed(self, reason: str) -> None:
+        if reason == "validation_failed" and self.current is not None:
+            self.reject_book(self.current, reason)
+            return
         self.last_error = {"code": "output_unavailable", "reason": reason}
         self.autoplay = False
         self._checkpoint(force=True)

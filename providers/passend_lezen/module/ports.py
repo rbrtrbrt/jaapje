@@ -5,7 +5,7 @@ protocols are its only view of the website (``SourcePort``), the exact
 ``gemini-3.8-flash-tts`` narrator (``NarrationPort``), local audio output
 (``PlayerPort``), time (``Clock``) and the host's exclusive-content arbitration
 (``HostLink``). Every value crossing a port is immutable and JSON-safe except
-private paths, which never reach model-facing results.
+private paths and in-process validation gates, which never reach model-facing results.
 """
 
 from __future__ import annotations
@@ -173,15 +173,26 @@ class NodeAnchor:
     start_seconds: float
 
 
+class BookValidation(Protocol):
+    """One preparation job validates the files; playback can only wait for them."""
+
+    async def check_first(self, directory: Path, seconds: float) -> None: ...
+
+    async def finish(self, directory: Path, progress: Callable[[int, int], None]) -> None: ...
+
+    async def wait_for(self, filename: str) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class BookPackage:
-    """A complete, adapter-validated DAISY download staged in ``files``."""
+    """A structurally complete download. A pending gate bars offline publication."""
 
     source_version: str
     duration_seconds: float
     nodes: tuple[NodeAnchor, ...]
     files: tuple[str, ...]
     restrictions: Mapping[str, object] = field(default_factory=dict[str, object])
+    validation: BookValidation | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +339,7 @@ class PlayableMedia:
     kind: Literal["book", "newspaper"]
     end_seconds: float | None = None
     """Exclusive selected-range end; the local decoder must not render audio beyond it."""
+    validation: BookValidation | None = None
 
 
 class PlayerListener(Protocol):

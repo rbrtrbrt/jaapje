@@ -6,9 +6,9 @@ honest capability/coverage translation. DAISY extraction is local complete valid
 """
 from __future__ import annotations
 
-import asyncio
 import re
 from collections.abc import Awaitable, Mapping, Sequence
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Literal, cast
@@ -450,10 +450,8 @@ class SourceAdapter:
             raise PLError('access_denied','Dit exacte boek staat niet op de leenplank.',reason='loan_missing')
         if not loan.downloadable:
             raise Unavailable('no_download')
-        artifact=await self._read(self.client.download_daisy(loan,staging,conditions_accepted=True))
-        from .daisy_package import prepare_daisy
-        package=await asyncio.to_thread(prepare_daisy,artifact,staging)
-        self._packages[book]=package
+        package=await self._read(self.client.download_daisy(loan,staging,conditions_accepted=True))
+        self._packages[book]=replace(package, validation=None)
         return package
 
     async def book_preview(self,book:SourceKey,staging:Path) -> BookPackage:
