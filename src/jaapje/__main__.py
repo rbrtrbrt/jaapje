@@ -31,7 +31,7 @@ from .admin import (
     ToneReport,
     capture_service_info,
 )
-from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig
+from .agent import DEFAULT_MODEL, JaapjeAgent, VadConfig, live_client
 from .announcements import AnnouncementKind, Announcer, load_announcements
 from .audio import AudioConfig, AudioHAL, PlaybackSpeechGate
 from .calibration import GATE_THRESHOLD_ENV_KEY
@@ -448,7 +448,7 @@ async def _run_monitored_session(
 
 async def probe_live(api_key: str, model: str) -> None:
     """Bounded recovery-only empty Live establishment; no audio, tools or cues."""
-    client = genai.Client(api_key=api_key)
+    client = live_client(api_key)
     cleanup = Cleanup()
     primary: BaseException | None = None
     try:

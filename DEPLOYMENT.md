@@ -402,7 +402,11 @@ sudo systemctl stop jaapje@testing.service
 sudo journalctl -u jaapje@testing.service -n 30 --no-pager
 ```
 
-Require graceful cleanup; investigate timeouts/forced termination. Leave Testing disabled at boot.
+Require graceful cleanup; investigate timeouts/forced termination. Live allows
+two seconds for the peer to acknowledge a WebSocket close before disconnecting
+locally. A `Cleanup failed:` entry names the failing stage and error type;
+check it even if systemd has already restarted the service. Leave Testing
+disabled at boot.
 
 ## Production
 

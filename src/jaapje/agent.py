@@ -77,6 +77,15 @@ type SystemInstructionProvider = Callable[[], Awaitable[str]]
 """Awaited once per authorized activation, before acquiring any cloud resource."""
 
 
+def live_client(api_key: str) -> genai.Client:
+    # Let the WebSocket abort a stalled close handshake and confirm transport
+    # loss before Cleanup's four-second session guard cancels the SDK.
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(async_client_args={"close_timeout": 2.0}),
+    )
+
+
 def static_instruction(text: str) -> SystemInstructionProvider:
     async def provide() -> str:
         return text
@@ -639,7 +648,7 @@ class JaapjeAgent:
             if self.listener is not None:
                 self.listener.check()
             try:
-                creating = asyncio.create_task(asyncio.to_thread(genai.Client, api_key=self.api_key))
+                creating = asyncio.create_task(asyncio.to_thread(live_client, self.api_key))
                 try:
                     client = await asyncio.shield(creating)
                 except asyncio.CancelledError:

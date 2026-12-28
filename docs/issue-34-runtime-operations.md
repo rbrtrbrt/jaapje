@@ -690,6 +690,12 @@ has a seven-second outer allowance. Transcript and console closing each wait at
 most two seconds. These are per-stage bounds, not one global shutdown deadline.
 Repeated audio shutdown awaits the same cleanup result rather than closing again.
 
+Live connections and empty recovery probes allow two seconds for the WebSocket
+close handshake. A silent peer can therefore be disconnected locally before
+the activation's four-second session guard expires. A failed cleanup still
+prevents deferred playback and triggers shutdown. Look for `Cleanup failed:`
+in the journal for the stage and error type; the log omits exception text.
+
 Native/terminal/filesystem calls run on daemon threads, not the default asyncio
 executor. Python cannot safely kill a blocked native call: a timed-out thread may
 remain until process exit. A timed-out stream close forbids another audio close or

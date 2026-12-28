@@ -185,7 +185,7 @@ m.main()
     assert finals[-1]["connection"] == "stopped"
 
 
-def test_operator_shutdown_does_not_hide_session_cleanup_failure(monkeypatch):
+def test_operator_shutdown_does_not_hide_session_cleanup_failure(monkeypatch, caplog):
     pa = SimulatedPortAudio()
     agent = make_agent(monkeypatch, pa)
     agent.hal.config.frames_per_buffer = 640
@@ -232,6 +232,8 @@ def test_operator_shutdown_does_not_hide_session_cleanup_failure(monkeypatch):
 
     asyncio.run(run())
     assert closed == ["session", "async_client", "client"]
+    assert "session close (OSError)" in caplog.text
+    assert "session close failed" not in caplog.text
     assert all(s.closed for s in pa.streams)
     assert pa.terminate_calls == 1
 

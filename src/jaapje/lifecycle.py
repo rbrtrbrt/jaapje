@@ -1,8 +1,11 @@
 """Bounded cleanup without handing blocking native calls to asyncio's executor."""
 
 import asyncio
+import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterable
+
+logger = logging.getLogger(__name__)
 
 CLEANUP_TIMEOUT = 2.0
 
@@ -63,6 +66,7 @@ class Cleanup:
         try:
             await bounded(operation, timeout=timeout)
         except Exception as exc:
+            logger.error("Cleanup failed: %s (%s)", stage, type(exc).__name__)
             exc.add_note(f"cleanup stage: {stage}")
             self.errors.append(exc)
             return False
