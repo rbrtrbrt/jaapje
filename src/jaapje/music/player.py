@@ -5,10 +5,12 @@ new tracks at natural end. Storage/decoder work stays off the PortAudio callback
 """
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -27,6 +29,14 @@ FRAME_BYTES = 4
 LOOKAHEAD_FRAMES = RATE * 2
 CHECKPOINT_FRAMES = RATE
 MAX_UNSAVED_FRAMES = RATE * 4
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 class MusicOutput(Protocol):
@@ -95,8 +105,10 @@ class MusicPlayer:
         self._chunks: deque[_Chunk] = deque()
         self._buffered = 0
         self._generation = 0
-        self._thread: threading.Thread | None = None
-        self._decoder: Decoder | None = None
+        self._producer: threading.Thread | None = None
+        self._saved_plan = self._plan
+        self._startup: Future[str | None] | None = None
+        self._requested: tuple[int, Future[str | None] | None] | None = None
         self._emissions: dict[TrackId, datetime] = {}
         self._last_emitted_index: int | None = None
         self._emitted_total = 0
@@ -117,8 +129,8 @@ class MusicPlayer:
     def replace(self, selection: ListeningSelection) -> None:
         """Install an already-resolved immutable selection, paused, never start it."""
         tracks = self._resolve_tracks(selection)
-        self.pause()
-        with self._lock:
+        with self._condition:
+            self._fence_locked()
             self._plan = Plan(tracks, level=self._plan.level)
             self._problem = None
         self.checkpoint()
@@ -141,64 +153,138 @@ class MusicPlayer:
         return tuple(result)
 
     def resume(self) -> None:
-        if self.is_playing():
-            return
-        if not self.has_resumable():
-            raise ContentUnavailable("Er is geen muziek om verder mee te gaan.")
-        if self._store_problem:
-            raise ContentUnavailable(self._problem or "Het muziekplan is niet beschikbaar.")
+        with self._condition:
+            if self._playing:
+                return
+            if not self.has_resumable():
+                raise ContentUnavailable("Er is geen muziek om verder mee te gaan.")
+            if self._store_problem:
+                raise ContentUnavailable(self._problem or "Het muziekplan is niet beschikbaar.")
+            self._fence_locked()
+            startup = self._begin_locked()
+        if not _on_event_loop():
+            self._started(startup, startup.result())
+
+    def _begin_locked(self) -> Future[str | None]:
+        # Publish ownership before returning to ContentHost. Wake/outage can now
+        # pause us even while the decoder or native stream is still opening.
+        self._last_emitted_index = None
+        self._problem = None
+        self._playing = True
+        self._startup = Future[str | None]()
+        self._producer = None
+        self._request_locked()
+        return self._startup
+
+    async def wait_started(self) -> None:
+        """Observe this start once; cancellation revokes only this authorization."""
         with self._lock:
-            self._generation += 1
-            generation = self._generation
-            self._output_epoch += 1
-            epoch = self._output_epoch
-            self._pending.clear()
-            self._chunks.clear()
-            self._buffered = 0
-            self._last_emitted_index = None
-            self._problem = None
-            self._playing = True
-            self._thread = threading.Thread(target=self._produce, args=(generation,), daemon=True, name="music-decode")
-            self._thread.start()
-            # A ready start has a small prebuffer; producer continues across tracks.
+            startup = self._startup
+        if startup is None:
+            return
+        try:
+            reason = await asyncio.shield(asyncio.wrap_future(startup))
+        except asyncio.CancelledError:
+            with self._condition:
+                if self._startup is startup:
+                    self._fence_locked()
+                    self._request_locked()
+            raise
+        self._started(startup, reason)
+
+    def _started(self, startup: Future[str | None], reason: str | None) -> None:
+        with self._lock:
+            if self._startup is not startup:
+                return
+            self._startup = None
+        if reason is not None:
+            raise ContentUnavailable(reason)
+
+    def _request_locked(self) -> None:
+        # One daemon serializes native starts, coalescing work to the latest
+        # intent. A stalled driver cannot hold asyncio's executor open at exit.
+        idle = self._requested is None
+        self._requested = (self._output_epoch, self._startup)
+        if idle:
+            threading.Thread(target=self._control, daemon=True, name="music-control").start()
+
+    def _control(self) -> None:
+        while True:
+            with self._lock:
+                request = self._requested
+                assert request is not None
+                epoch, startup = request
+            try:
+                self._save(epoch)
+                if startup is not None and not startup.done():
+                    self._start_output(epoch)
+            except ContentUnavailable as exc:
+                with self._condition:
+                    if epoch == self._output_epoch and self._playing:
+                        self._fail_locked(exc.reason)
+            with self._lock:
+                if self._requested is request:
+                    self._requested = None
+                    return
+
+    def _start_output(self, epoch: int) -> None:
+        with self._condition:
+            if epoch != self._output_epoch or not self._playing:
+                return
+            self._decode_locked(self._plan.index, self._plan.frame)
             deadline = time.monotonic() + 0.8
-            while self._playing and self._buffered < RATE // 4 and not any(c.end for c in self._chunks):
+            while self._playing and epoch == self._output_epoch:
+                if self._buffered >= RATE // 4 or any(c.end for c in self._chunks):
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self._fail_locked("De muziekdecoder is niet op tijd klaar.")
-                    break
+                    raise ContentUnavailable("De muziekdecoder is niet op tijd klaar.")
                 self._condition.wait(remaining)
-            if not self._playing:
-                raise ContentUnavailable(self._problem or "De muziek kan niet worden afgespeeld.")
+            else:
+                return
         try:
-            self._output.start(lambda frames: self.render(frames, epoch=epoch), self.output_failed,
+            self._output.start(lambda frames: self.render(frames, epoch=epoch),
+                               lambda reason: self.output_failed(reason, epoch=epoch),
                                on_emitted=lambda frames: self.emitted(frames, epoch=epoch))
-        except Exception as exc:
-            self.output_failed(str(exc))
-            raise ContentUnavailable(str(exc)) from exc
+        except Exception:
+            self.output_failed("De muziekuitgang is niet beschikbaar.", epoch=epoch)
+            return
+        with self._lock:
+            if epoch != self._output_epoch or not self._playing:
+                self._output.stop()
+                return
+            assert self._startup is not None
+            self._startup.set_result(None)
+
+    def _fence_locked(self) -> None:
+        self._output.stop()
+        self._playing = False
+        self._generation += 1
+        self._output_epoch += 1
+        if self._startup is not None and not self._startup.done():
+            self._startup.set_result(None)
+        self._startup = None
+        self._pending.clear()
+        self._chunks.clear()
+        self._buffered = 0
+        self._condition.notify_all()
 
     def pause(self) -> None:
-        # This fences the callback before waiting for any disk/decoder work.
-        self._output.stop()
         with self._condition:
-            self._playing = False
-            self._generation += 1
-            self._output_epoch += 1
-            self._pending.clear()
-            decoder = self._decoder
-            self._decoder = None
-            self._chunks.clear()
-            self._buffered = 0
-            self._condition.notify_all()
-        if decoder is not None:
-            decoder.close()
+            self._fence_locked()
         self.checkpoint()
 
     def stop(self) -> None:
         self.pause()
 
     def close(self) -> None:
+        with self._lock:
+            producer = self._producer
         self.pause()
+        if producer is not None and not _on_event_loop():
+            # Runtime shutdown runs off-loop; allow the bounded decoder read
+            # to finish and reap ffmpeg, never wait on a stalled native open.
+            producer.join(timeout=2.5)
 
     def navigation_available(self, delta: int) -> None:
         if delta not in (-1, 1):
@@ -209,12 +295,13 @@ class MusicPlayer:
                 raise ContentUnavailable("Er is geen volgend nummer in dit luisterplan." if delta > 0 else "Er is geen vorig nummer in dit luisterplan.")
 
     def navigate(self, delta: int) -> None:
-        self.navigation_available(delta)
-        self.pause()
-        with self._lock:
+        with self._condition:
+            self.navigation_available(delta)
+            self._fence_locked()
             self._plan = replace(self._plan, index=self._plan.index + delta, frame=0, ended=False)
-        self.checkpoint()
-        self.resume()
+            startup = self._begin_locked()
+        if not _on_event_loop():
+            self._started(startup, startup.result())
 
     def set_volume(self, *, level: int | None = None, direction: str | None = None) -> int:
         if (level is None) == (direction is None):
@@ -230,46 +317,70 @@ class MusicPlayer:
         self.checkpoint()
         return value
 
-    def output_failed(self, reason: str) -> None:
-        self._output.stop()
+    def output_failed(self, reason: str, *, epoch: int | None = None) -> None:
         with self._condition:
+            if not self._playing or (epoch is not None and epoch != self._output_epoch):
+                return
+            self._output.stop()
+            if self._startup is not None and not self._startup.done():
+                reason = "De muziekuitgang is niet beschikbaar. Controleer de hifi-aansluiting."
             self._fail_locked(reason or "De hi-fi-uitgang is niet beschikbaar. Hervat na herstel expliciet.")
-        with suppress(ContentUnavailable):
-            self.checkpoint()
+            self._request_locked()
 
     def _fail_locked(self, reason: str) -> None:
         self._problem = reason
         self._playing = False
         self._generation += 1
+        if self._startup is not None and not self._startup.done():
+            self._startup.set_result(reason)
         self._condition.notify_all()
 
     def checkpoint(self) -> None:
-        """Persist callback-confirmed progress and recency, off the audio callback."""
+        """Persist confirmed progress; never wait for the storage lock on asyncio."""
+        with self._lock:
+            if _on_event_loop():
+                self._request_locked()
+                return
+            epoch = self._output_epoch
+        self._save(epoch)
+
+    def _save(self, epoch: int) -> None:
         with self._save_lock:
             with self._lock:
+                if epoch != self._output_epoch:
+                    return
                 if self._store_problem:
                     raise ContentUnavailable(self._problem or "Het muziekplan is niet leesbaar.")
                 plan, total = self._plan, self._emitted_total
+                if plan is self._saved_plan and not self._emissions:
+                    return
                 emissions = dict(self._emissions)
             try:
                 self._store.save(plan)
                 for track_id, when in emissions.items():
                     self._recency.record_emitted(track_id, when)
-            except (PlanError, RecencyError) as exc:
+            except (OSError, PlanError, RecencyError) as exc:
                 with self._condition:
-                    self._fail_locked(str(exc))
-                self._output.stop()
-                raise ContentUnavailable(str(exc)) from exc
+                    if epoch != self._output_epoch:
+                        return
+                    reason = "Ik kan de muziekpositie niet bewaren; de muziek blijft gepauzeerd."
+                    self._output.stop()
+                    self._fail_locked(reason)
+                raise ContentUnavailable(reason) from exc
             with self._lock:
+                self._saved_plan = plan
                 self._saved_total = total
                 for track_id, when in emissions.items():
                     if self._emissions.get(track_id) == when:
                         del self._emissions[track_id]
 
-    def _produce(self, generation: int, index: int | None = None, frame: int | None = None) -> None:
-        with self._lock:
-            index = self._plan.index if index is None else index
-            frame = self._plan.frame if frame is None else frame
+    def _decode_locked(self, index: int, frame: int) -> None:
+        self._producer = threading.Thread(target=self._produce,
+                                          args=(self._generation, self._output_epoch, index, frame),
+                                          name="music-decode", daemon=True)
+        self._producer.start()
+
+    def _produce(self, generation: int, epoch: int, index: int, frame: int) -> None:
         try:
             while True:
                 with self._condition:
@@ -284,7 +395,7 @@ class MusicPlayer:
                         self._condition.wait(0.05)
                         needs_save = True
                 if needs_save:
-                    self.checkpoint()
+                    self._save(epoch)
                 if index >= len(plan.tracks):
                     continue
                 catalog = self._catalog()
@@ -293,14 +404,12 @@ class MusicPlayer:
                 planned = plan.tracks[index]
                 with catalog.open_track(TrackId(planned.track_id)) as handle:
                     decoder = self._factory(handle, start_frame=frame, codec=Codec(planned.codec))
-                    with self._lock:
-                        if generation != self._generation:
-                            decoder.close()
-                            return
-                        self._decoder = decoder
-                        if decoder.continuity_unverified:
-                            self._diagnostics[planned.track_id] = ("continuity_unverified", *decoder.diagnostics)
                     try:
+                        with self._lock:
+                            if generation != self._generation:
+                                return
+                            if decoder.continuity_unverified:
+                                self._diagnostics[planned.track_id] = ("continuity_unverified", *decoder.diagnostics)
                         while True:
                             with self._condition:
                                 while generation == self._generation and self._playing and self._buffered >= LOOKAHEAD_FRAMES:
@@ -312,7 +421,7 @@ class MusicPlayer:
                                 needs_save = self._emitted_total - self._saved_total >= CHECKPOINT_FRAMES or bool(self._emissions)
                                 available = LOOKAHEAD_FRAMES - self._buffered
                             if needs_save:
-                                self.checkpoint()
+                                self._save(epoch)
                             if available <= 0:
                                 continue
                             pcm = decoder.read(min(4096, available))
@@ -331,22 +440,25 @@ class MusicPlayer:
                                 self._buffered += count
                                 self._condition.notify_all()
                     finally:
+                        # The producer owns the bounded read and reaps its child.
+                        # Neither pause nor a new start waits for decoder teardown.
                         decoder.close()
-                        with self._lock:
-                            if self._decoder is decoder:
-                                self._decoder = None
                 index += 1
                 frame = 0
         except Exception as exc:
             with self._condition:
                 if generation != self._generation:
                     return
-                reason = "Die exacte muziekbron is verdwenen of gewijzigd." if isinstance(exc, SourceUnavailableError) else str(exc)
-                self._fail_locked(reason or "De muziek kan niet worden gedecodeerd.")
-            self._output.stop()
+                reason = "De muziek kan niet worden gedecodeerd."
+                if isinstance(exc, SourceUnavailableError):
+                    reason = "Die exacte muziekbron is verdwenen of gewijzigd."
+                elif isinstance(exc, ContentUnavailable):
+                    reason = exc.reason
+                self._output.stop()
+                self._fail_locked(reason)
         finally:
             with suppress(ContentUnavailable):
-                self.checkpoint()
+                self._save(epoch)
 
     def render(self, frames: int, *, epoch: int | None = None) -> bytes:
         """Reserve decoded PCM. Only the output's emitted receipt confirms progress."""
@@ -354,6 +466,8 @@ class MusicPlayer:
         with self._condition:
             if not self._playing or (epoch is not None and epoch != self._output_epoch):
                 return b""
+            if self._startup is not None and not self._startup.done():
+                return b""  # Native start may pull before it succeeds.
             remaining = min(frames, MAX_UNSAVED_FRAMES - (self._emitted_total - self._saved_total))
             if remaining <= 0:
                 self._fail_locked("Ik kan de muziekpositie niet tijdig bewaren; de muziek is gepauzeerd.")
@@ -414,7 +528,9 @@ class MusicPlayer:
         with self._lock:
             plan = self._plan
             current = plan.tracks[plan.index] if plan.tracks else None
-            return {"state": "playing" if self._playing else "paused", "ended": plan.ended,
+            starting = self._startup is not None and not self._startup.done()
+            state = "starting" if starting else ("playing" if self._playing else "paused")
+            return {"state": state, "ended": plan.ended,
                     "track_id": current.track_id if current else None,
                     "album_id": current.album_id if current else None,
                     "recording_id": current.recording_id if current else None,
@@ -486,7 +602,7 @@ class MusicPlayer:
         """Keep buffered unchanged prefix; re-decode only the edited suffix."""
         self._plan = replace(self._plan, tracks=tracks,
                              ended=self._plan.ended and len(tracks) <= self._plan.index + 1)
-        if not self._playing:
+        if not self._playing or self._producer is None:
             return
         self._generation += 1
         self._chunks = deque(c for c in self._chunks if c.index < changed_at)
@@ -495,8 +611,5 @@ class MusicPlayer:
         if self._chunks:
             last = self._chunks[-1]
             index, frame = (last.index + 1, 0) if last.end else (last.index, last.frame + len(last.pcm) // FRAME_BYTES)
-        generation = self._generation
         self._condition.notify_all()
-        self._thread = threading.Thread(target=self._produce, args=(generation, index, frame),
-                                        name="music-decode", daemon=True)
-        self._thread.start()
+        self._decode_locked(index, frame)

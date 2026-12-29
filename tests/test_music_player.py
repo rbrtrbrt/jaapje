@@ -1,4 +1,6 @@
 """Music player public-seam tests: deterministic callback emission, never real audio."""
+import asyncio
+import threading
 from pathlib import Path
 
 import pytest
@@ -318,6 +320,297 @@ def test_player_reports_explicit_continuity_unverified_code_for_unverified_sourc
     player.replace(selection)
     player.resume()
     assert player.snapshot()["diagnostics"]["trk_1"] == ("continuity_unverified", "Encoderopvulling ontbreekt.")
+    player.close()
+
+
+def test_start_navigation_and_resume_keep_loop_live_and_restore_only_emitted_frames(tmp_path, monkeypatch):
+    from jaapje.music.player import MusicPlayer
+
+    player, output, selection, recency, catalog, factory = make_player(tmp_path, MusicPlayer)
+    loop_thread = threading.get_ident()
+    calls = []
+    save = PlanStore.save
+    start = output.start
+    read = factory.read
+
+    def off_loop(operation):
+        def run(*args, **kwargs):
+            calls.append((operation.__name__, threading.get_ident()))
+            return operation(*args, **kwargs)
+        return run
+
+    monkeypatch.setattr(PlanStore, "save", off_loop(save))
+    monkeypatch.setattr(factory, "read", off_loop(read))
+    output.start = off_loop(start)
+
+    async def scenario():
+        player.replace(selection)
+        player.resume()
+        await player.wait_started()
+        assert output.pull(441) == b"\x01\x00\x02\x00" * 441
+        player.navigate(1)
+        await player.wait_started()
+        assert player.snapshot()["track_id"] == "trk_2"
+        assert player.snapshot()["position_seconds"] == 0
+        assert output.pull(882) == b"\x01\x00\x02\x00" * 882
+        player.pause()
+        await asyncio.to_thread(player.close)
+
+        plan = PlanStore(tmp_path / "plan.json")
+        assert plan.load().frame == 882
+        assert set(recency.snapshot()) == {"trk_1", "trk_2"}
+        restored = MusicPlayer(lambda: catalog, output, plan, recency, decoder_factory=factory)
+        assert not restored.is_playing()
+        restored.resume()
+        await restored.wait_started()
+        assert restored.snapshot()["track_id"] == "trk_2"
+        assert output.pull(441) == b"\x01\x00\x02\x00" * 441
+        assert restored.snapshot()["position_seconds"] == .03
+        await asyncio.to_thread(restored.close)
+
+    asyncio.run(scenario())
+    assert {"read", "save", "start"} <= {name for name, _ in calls}
+    assert all(thread != loop_thread for _, thread in calls)
+
+
+def test_slow_checkpoint_does_not_block_wake_or_publish_a_superseded_failure(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from jaapje.content_host import ContentHost
+    from jaapje.music.player import MusicPlayer
+    from jaapje.music.resolve import SelectionWarning
+
+    player, output, selection, recency, _, _ = make_player(tmp_path, MusicPlayer)
+    host = ContentHost()
+    host.register(player)
+    entered, release = threading.Event(), threading.Event()
+    save = PlanStore.save
+
+    def slow_save(store, plan):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(2)
+            raise OSError("old disk error")
+        save(store, plan)
+
+    monkeypatch.setattr(PlanStore, "save", slow_save)
+
+    async def scenario():
+        try:
+            player.replace(selection)
+            player.resume()
+            assert await asyncio.to_thread(entered.wait, 1)
+            assert not release.is_set()
+            assert output.pull(441) == bytes(441 * 4)
+            activation = host.begin_activation()
+            assert not player.is_playing()
+            host.end_activation(activation)
+            player.replace(replace(selection, track_ids=("trk_4",),
+                                   warnings=(SelectionWarning("incomplete_album", "Onvolledig."),)))
+            player.resume()
+            release.set()
+            await player.wait_started()
+            assert player.snapshot()["error"] is None
+            assert player.snapshot()["track_id"] == "trk_4"
+            assert player.snapshot()["warning_required"] is True
+            assert output.pull(441) == b"\x01\x00\x02\x00" * 441
+        finally:
+            release.set()
+            await asyncio.to_thread(player.close)
+
+    asyncio.run(scenario())
+    saved = PlanStore(tmp_path / "plan.json").load()
+    assert saved.tracks[0].track_id == "trk_4"
+    assert saved.tracks[0].warning_required
+    assert saved.frame == 441
+    assert list(recency.snapshot()) == ["trk_4"]
+
+
+@pytest.mark.parametrize("interrupt", ["wake", "outage", "cancel", "close"])
+def test_pending_prebuffer_is_immediately_fenced_by_host_or_waiter(tmp_path, interrupt):
+    from jaapje.content_host import ContentHost, StartOutcome
+    from jaapje.music.player import MusicPlayer
+
+    player, output, selection, recency, _, factory = make_player(tmp_path, MusicPlayer)
+    host = ContentHost()
+    host.register(player)
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def blocked_read(self, frames):
+        entered.set()
+        assert release.wait(2)
+        raise OSError("obsolete decoder")
+
+    def decoder_closed(self):
+        closed.set()
+
+    factory.read = blocked_read
+    factory.close = decoder_closed
+
+    async def scenario():
+        activation = host.begin_activation()
+        player.replace(selection)
+        host.request_start(player.kind, activation).commit(player.resume)
+        try:
+            assert host.end_activation(activation) is StartOutcome.STARTED
+            assert await asyncio.to_thread(entered.wait, 1)
+            assert player.is_playing()
+            waiting = asyncio.create_task(player.wait_started())
+            await asyncio.sleep(0)
+            assert not waiting.done()
+            if interrupt == "cancel":
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+            else:
+                if interrupt == "wake":
+                    host.begin_activation()
+                elif interrupt == "outage":
+                    host.suspend()
+                    host.restore()
+                else:
+                    player.close()
+                await asyncio.wait_for(waiting, 1)
+            assert not player.is_playing()
+            assert output.pull(100) == bytes(400)
+        finally:
+            release.set()
+            await asyncio.to_thread(player.close)
+        assert await asyncio.to_thread(closed.wait, 1)
+        assert player.snapshot()["error"] is None
+        assert player.snapshot()["position_seconds"] == 0
+        assert recency.snapshot() == {}
+
+    asyncio.run(scenario())
+
+
+def test_superseded_device_start_cannot_emit_or_fail_new_playback(tmp_path):
+    from jaapje.music.player import MusicPlayer
+
+    player, output, selection, recency, _, _ = make_player(tmp_path, MusicPlayer)
+    entered, release = threading.Event(), threading.Event()
+    start = output.start
+    old = []
+
+    def delayed(render, on_error, *, on_emitted):
+        if not old:
+            old.append((render, on_error, on_emitted))
+            entered.set()
+            assert release.wait(2)
+            on_error("obsolete device")
+            raise OSError("obsolete device")
+        start(render, on_error, on_emitted=on_emitted)
+
+    output.start = delayed
+
+    async def scenario():
+        try:
+            player.replace(selection)
+            player.resume()
+            assert await asyncio.to_thread(entered.wait, 1)
+            render, error, emitted = old[0]
+            assert render(441) == b""
+            emitted(441)
+            assert player.snapshot()["position_seconds"] == 0
+            player.navigate(1)
+            release.set()
+            await player.wait_started()
+            assert render(441) == b""
+            emitted(441)
+            error("late disconnect")
+            assert player.snapshot()["error"] is None
+            assert player.snapshot()["track_id"] == "trk_2"
+            assert player.snapshot()["position_seconds"] == 0
+            assert output.pull(441) == b"\x01\x00\x02\x00" * 441
+        finally:
+            release.set()
+            await asyncio.to_thread(player.close)
+        assert list(recency.snapshot()) == ["trk_2"]
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_hifi_open_permanently_fences_late_native_callback(tmp_path):
+    from test_audio_hifi import FakePyAudio
+
+    from jaapje.audio_hifi import HiFiOutput
+    from jaapje.music.player import MusicPlayer
+
+    entered, release = threading.Event(), threading.Event()
+
+    opened = threading.Event()
+
+    class SlowDevice(FakePyAudio):
+        def open(self, **kwargs):
+            entered.set()
+            assert release.wait(2)
+            stream = super().open(**kwargs)
+            opened.set()
+            return stream
+
+    device = SlowDevice()
+    output = HiFiOutput(device)
+    fake, _, selection, recency, catalog, factory = make_player(tmp_path, MusicPlayer)
+    fake.close()
+    player = MusicPlayer(lambda: catalog, output, PlanStore(tmp_path / "plan.json"), recency,
+                         decoder_factory=factory)
+
+    async def scenario():
+        try:
+            player.replace(selection)
+            player.resume()
+            waiting = asyncio.create_task(player.wait_started())
+            assert await asyncio.to_thread(entered.wait, 1)
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            assert not player.is_playing()
+            release.set()
+            assert await asyncio.to_thread(opened.wait, 1)
+            assert device.streams[0].emit(441)[0] == bytes(441 * 4)
+            assert output.emitted_frames == 0
+            assert player.snapshot()["position_seconds"] == 0
+            assert recency.snapshot() == {}
+        finally:
+            release.set()
+            await asyncio.to_thread(player.close)
+            await asyncio.to_thread(output.close)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["disk", "decode", "output"])
+def test_failed_async_start_is_safe_paused_and_never_charges_recency(tmp_path, monkeypatch, failure):
+    from jaapje.content_host import ContentUnavailable
+    from jaapje.music.player import MusicPlayer
+
+    player, output, selection, recency, _, factory = make_player(tmp_path, MusicPlayer)
+
+    def fail(*args, **kwargs):
+        raise OSError("secret native error")
+
+    if failure == "disk":
+        monkeypatch.setattr(PlanStore, "save", fail)
+    elif failure == "decode":
+        factory.read = fail
+    else:
+        output.start = fail
+
+    async def scenario():
+        player.replace(selection)
+        player.resume()
+        with pytest.raises(ContentUnavailable, match="muziek") as error:
+            await player.wait_started()
+        assert "secret" not in error.value.reason
+        assert player.snapshot()["error"] == error.value.reason
+        assert not player.is_playing()
+        assert player.snapshot()["track_id"] == "trk_1"
+        assert player.snapshot()["position_seconds"] == 0
+        assert recency.snapshot() == {}
+        await player.wait_started()
+
+    asyncio.run(scenario())
+    monkeypatch.undo()
     player.close()
 
 

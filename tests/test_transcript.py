@@ -677,10 +677,11 @@ def test_tool_events_are_agent_actions_linked_to_their_turn(tmp_path: Path) -> N
 
 
 def test_cancelled_tool_call_is_recorded_before_the_session_ends(tmp_path: Path) -> None:
+    from test_activation_runtime import HAL
+
     writer = TranscriptWriter(TranscriptConfig(tmp_path))
     conversation = ConversationTranscript(writer)
     started = asyncio.Event()
-    other_requests: list[bool] = []
 
     async def stuck(_args: dict[str, Any], _context: object) -> str:
         started.set()
@@ -689,16 +690,7 @@ def test_cancelled_tool_call_is_recorded_before_the_session_ends(tmp_path: Path)
 
     registry = ToolRegistry()
     registry.register("stuck", stuck)
-    agent: Any = SimpleNamespace(
-        transcript=conversation,
-        registry=registry,
-        tool_call_count=0,
-        say=lambda _text: None,
-        cancelled_tool_calls=set(),
-        conversation_active=False,
-        activation=None,
-        record_other_request=lambda: other_requests.append(True),
-    )
+    agent = agent_module.JaapjeAgent(HAL(), registry, "test", transcript=conversation)
 
     async def run() -> None:
         conversation.start_session()

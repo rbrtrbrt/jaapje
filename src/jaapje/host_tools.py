@@ -5,7 +5,7 @@ from typing import Any
 
 from google.genai import types
 
-from .content_host import ContentHost
+from .content_host import ContentHost, ResumeOutcome
 from .provenance import CallContext
 from .tools import ToolRegistry
 
@@ -18,9 +18,11 @@ Versta je de vraag niet, zeg dan alleen 'Sorry, wat zei je?' en wacht. Raad niet
 naar een andere taal en voer niets uit op basis van achtergrondgeluid.
 Bij een onderbreking gaat de nieuwe vraag voor. Beantwoord die zonder het eerdere
 verhaal te vervolgen. Bij alleen 'stop' stop je en wacht je.
-Een kaal 'Jo Jaapje' zonder opdracht: bied aan gepauzeerde inhoud te hervatten en
-wacht op toestemming; hervat nooit vanzelf. Een concrete opdracht gaat voor.
-Gebruik resume_content voor ongespecificeerd 'ga verder'; vraag bij onduidelijkheid.
+De host stelt zelf de hervatvraag bij alleen 'Jo Jaapje' als er iets klaarstaat.
+Stel die vraag niet nogmaals. Een concrete opdracht gaat voor. Hervat nooit vanzelf.
+Gebruik resume_content voor 'ga verder'; vraag bij onduidelijkheid.
+Zeg nooit dat je iets hervat of afspeelt: de host start pas na het gesprek.
+Bij een geweigerde opdracht leg je kort uit wat er misging.
 Gebruik end_conversation wanneer de gebruiker klaar is. TurnComplete is geen afscheid.
 Een geaccepteerde achtergrondtaak is niet al afgespeeld of gehoord. Start inhoud
 alleen via de lokale inhoudtools; de host sluit eerst dit gesprek veilig af.
@@ -47,7 +49,8 @@ def host_declarations() -> list[types.Tool]:
 
 
 def register_host_tools(
-    registry: ToolRegistry, host: ContentHost, end: Callable[[], None]
+    registry: ToolRegistry, host: ContentHost, end: Callable[[], None],
+    resume_result: Callable[[], ResumeOutcome],
 ) -> None:
     # Async handlers stay on the host loop; no model argument can select an activation.
     async def end_conversation(_args: dict[str, Any], context: CallContext) -> object:
@@ -61,7 +64,7 @@ def register_host_tools(
         activation = host.activation
         if activation is None or activation.id != context.activation_id:
             return {"status": "stale"}
-        outcome = host.resume_focus(activation)
+        outcome = resume_result()
         return {"status": str(outcome.status), "message": outcome.reason,
                 "kind": None if outcome.kind is None else str(outcome.kind)}
 

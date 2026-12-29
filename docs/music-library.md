@@ -222,6 +222,13 @@ does not emit anything. `resume()` starts exactly its saved track/source frame. 
 `close()` fence output immediately, checkpoint actual progress and keep the plan. Stop does not clear it.
 Restoring a plan always restores **paused**, including after reboot; no resolver or search is rerun.
 
+On the voice loop a committed start first reports `starting`. Storage, decoder
+prebuffer and hi-fi startup run off-loop. A wake or outage can pause this
+pending start immediately; no cancelled start may emit or charge recency.
+`playing` means the output accepted the start, not that the listener heard it.
+An output or decoder refusal leaves the plan paused. The host gives local
+failure feedback instead of a spoken success promise.
+
 - `navigate(+1|-1)` starts precisely the neighboring track in the authorized plan. Previous is not a
   time-dependent restart. Boundary rejection preserves the current state/position. It never widens a
   single-track request into its album.

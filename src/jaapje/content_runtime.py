@@ -130,7 +130,12 @@ class _ReadingContent:
         self._player.pause()
 
     def resume(self) -> None:
-        self._player.resume()
+        try:
+            self._player.resume()
+        except (PLError, ValueError) as exc:
+            raise ContentUnavailable("Het voorlezen kon niet worden hervat.") from exc
+        if not self._player.is_playing():
+            raise ContentUnavailable("Het voorlezen is nog niet beschikbaar.")
 
     def snapshot(self) -> Mapping[str, object]:
         return self._player.snapshot()

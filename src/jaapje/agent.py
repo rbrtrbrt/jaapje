@@ -18,12 +18,22 @@ from google import genai
 from google.genai import errors, types
 
 from .activation import CommandUnavailableError, Detector, LocalWakeListener, NoReplyError, Wake
-from .announcements import AnnouncementKind
+from .announcements import TEXT, AnnouncementKind
 from .audio import AudioHAL, PlaybackSpeechGate, pcm16_rms_dbfs
 from .capture import CaptureBridgeClosed
 from .config import JAAPJE_VOICE
 from .console import ConsoleSink
-from .content_host import Activation, ActivationEvent, ContentHost
+from .content_host import (
+    Activation,
+    ActivationEvent,
+    ContentHost,
+    ContentKind,
+    ContentUnavailable,
+    ResumeOffer,
+    ResumeOutcome,
+    ResumeStatus,
+    StartOutcome,
+)
 from .conversation_archive import ConversationArchive
 from .gemini_events import (
     GoAway,
@@ -42,6 +52,7 @@ from .lifecycle import Cleanup, blocking
 from .memory import MemoryWorker
 from .outage import FailureKind, OutageController
 from .provenance import CallContext
+from .resume import OFFERS, bare_wake, reader_position_requested, requested_source, resume_call
 from .tools import ToolRegistry, declarations
 from .transcript import ConversationTranscript, ToolOutcome
 
@@ -175,12 +186,19 @@ class JaapjeAgent:
         self.live_failed = False
         self._render_loss_start = 0
         self._initial_command = False
-        register_host_tools(self.registry, self.host, self.request_end)
+        self._offer: ResumeOffer | None = None
+        self._first_input = True
+        self._resume: ResumeOutcome | None = None
+        self._offer_turn = False
+        self.wait_music_started: Callable[[], Awaitable[None]] | None = None
+        self._music_start: asyncio.Task[None] | None = None
+        register_host_tools(self.registry, self.host, self.request_end, self._resume_result)
         self.tool_queue: asyncio.Queue[ToolCall] | None = None
         self.cancelled_tool_calls: set[str] = set()
-        self._volume_origin: tuple[str, str, str] | None = None
-        self._volume_text = ""
-        self._volume_finished = False
+        self._input_origin: tuple[str, str, str] | None = None
+        self._input_text = ""
+        self._input_finished: bool | None = False
+        self._input_overflow = False
         self._volume_exclusive = True
 
         self.tool_call_count = 0
@@ -272,14 +290,42 @@ class JaapjeAgent:
                         if self.outage is not None and not self.outage.accepts_activation():
                             self.listener.release()
                             continue
+                        await self._finish_music_watch()
                         await self._activation(wake)
                 finally:
                     cleanup = Cleanup()
                     await cleanup.tasks((wake_task, stop_task))
                     cleanup.finish()
         finally:
+            await self._finish_music_watch()
             await self.listener.close()
             self.listener = None
+
+    async def _finish_music_watch(self) -> None:
+        if self._music_start is not None:
+            self._music_start.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._music_start
+            self._music_start = None
+
+    async def _watch_music_start(self, wait: Callable[[], Awaitable[None]]) -> None:
+        # Keep wake and outage processing responsive during prebuffer and device open.
+        try:
+            async with asyncio.timeout(4):
+                await wait()
+        except (ContentUnavailable, TimeoutError):
+            async with self.activation_lock:
+                if not self._shutdown and not self.host.suspended:
+                    self.host.record_background(ContentKind.MUSIC, "De muziek kon niet starten.")
+                    await self._playback_failed()
+
+    async def _playback_failed(self) -> None:
+        self.health.increment("content_start_failures")
+        if self.announce is not None:
+            try:
+                await self.announce(AnnouncementKind.PLAYBACK_FAILED)
+            except Exception:
+                self.health.fault("announcement_failure")
 
     async def _activation(self, wake: Wake) -> None:
         assert self.listener is not None
@@ -291,7 +337,11 @@ class JaapjeAgent:
         self.live_failed = False
         self._connection_cleanup = False
         self._closing_cue_failed = False
-        self.clear_volume_input()
+        self.clear_turn_input()
+        self._first_input = True
+        self._offer = None
+        self._offer_turn = False
+        self._resume = None
         self._volume_exclusive = True
         lost = True
         recording_outcome = "completed"
@@ -388,12 +438,27 @@ class JaapjeAgent:
             self._finish_recording(recording_outcome)
             self.listener.release()
             try:
-                self.host.end_activation(
+                start = self.host.end_activation(
                     activation, lost=lost or primary is not None or bool(cleanup.errors)
                 )
+                if start is StartOutcome.FAILED or (
+                    self._resume is not None and start is not StartOutcome.STARTED
+                    and not lost and primary is None and not cleanup.errors
+                    and not self.host.suspended
+                ):
+                    await self._playback_failed()
+                elif (
+                    start is StartOutcome.STARTED and self.host.focus is ContentKind.MUSIC
+                    and self.wait_music_started is not None
+                ):
+                    self._music_start = asyncio.create_task(
+                        self._watch_music_start(self.wait_music_started), name="music-start"
+                    )
             finally:
                 self.activation = None
-                self.clear_volume_input()
+                self._offer = None
+                self._resume = None
+                self.clear_turn_input()
             cleanup.finish(primary)
 
     def _begin_recording(self, *, retained: bool = True) -> None:
@@ -435,34 +500,140 @@ class JaapjeAgent:
         """Semantic end, released only after required foreground responses."""
         self._end.set()
 
-    def clear_volume_input(self) -> None:
-        self._volume_origin = None
-        self._volume_text = ""
-        self._volume_finished = False
+    def clear_turn_input(self) -> None:
+        self._input_origin = None
+        self._input_text = ""
+        self._input_finished = False
+        self._input_overflow = False
 
     def record_other_request(self) -> None:
         self._volume_exclusive = False
         if self.activation is not None:
             self.host.record_activation_event(self.activation, ActivationEvent.OTHER_REQUEST)
 
-    def observe_user_input(self, text: str, finished: bool | None) -> None:
-        """Bounded authorized ASR provenance, used only for the volume exception."""
+    async def observe_user_input(self, text: str, finished: bool | None) -> None:
+        """Bounded same-turn ASR for resume consent and the volume exception."""
+        if not text and not self._input_text:
+            return
+        if self._offer is not None and self.listener and self.listener.awaiting_reply:
+            return
+        if self._offer_turn and text:
+            # A silent model may never complete its suppressed greeting.
+            self.transcript.complete_turn()
+            self.clear_turn_input()
+            self._offer_turn = False
+        self.transcript.input(text)
         origin = self.transcript.tool_call_origin()
         identity = (origin.run_id, origin.session_id, origin.turn_id)
-        if identity != self._volume_origin:
-            self.clear_volume_input()
-            self._volume_origin = identity
-        if len(self._volume_text) + len(text) > 512:
-            self.clear_volume_input()
+        if identity != self._input_origin:
+            self.clear_turn_input()
+            self._input_origin = identity
+        if self._input_overflow or len(self._input_text) + len(text) > 512:
+            self._input_overflow = True
+            self._input_finished = False
+            self._offer = None
             self.record_other_request()
             return
-        self._volume_text += text
-        self._volume_finished = finished is True
-        if self._volume_finished and not self._volume_phrase():
-            self.record_other_request()
+        self._input_text += text
+        self._input_finished = finished
+        if finished and not self._offer_turn:
+            if not self._volume_phrase():
+                self.record_other_request()
+            await self._resolve_resume_input()
+
+    @property
+    def host_reply(self) -> bool:
+        """The local prompt or handoff replaces the model's response."""
+        return self._offer_turn or self._resume is not None
+
+    async def finish_user_input(self, *, interrupted: bool) -> None:
+        # Some Live transcripts omit `finished`. Never promote an explicitly
+        # partial transcript to consent, even at turn completion.
+        if not interrupted and self._input_finished is None and not self._offer_turn:
+            await self._resolve_resume_input()
+        if not self._offer_turn:
+            self._offer = None
+        self._offer_turn = False
+        self.clear_turn_input()
+
+    def cancel_offer(self) -> None:
+        self._offer = None
+        self._first_input = False
+
+    def tool_refusal(self, name: str, args: dict[str, Any]) -> dict[str, str] | None:
+        if name == "resume_content":
+            return None  # The host tool reports the decision; it cannot start anything.
+        if resume_call(name, args):
+            if self._resume is not None:
+                return {"status": str(self._resume.status)}
+            # A specific saved/interruption position belongs to the reader,
+            # not generic continuation. Don't let a tool reinterpret a bare yes.
+            if not (
+                name == "pl_control" and self._input_finished
+                and reader_position_requested(self._input_text, args.get("position"))
+            ):
+                return {"status": "not_eligible"}
+        if self.host_reply:
+            return {"status": "not_eligible"}
+        return None
+
+    async def _ask_resume(self, offer: ResumeOffer) -> None:
+        assert self.listener is not None and self.announce is not None
+        self._first_input = False
+        with self.listener.prompt():
+            await self.announce(OFFERS[offer.kind])
+        self._offer = offer  # Consent is possible only after actual prompt drain.
+        self.last_activity = time.monotonic()
+
+    async def _resolve_resume_input(self) -> None:
+        activation = self.activation
+        if activation is None or self._resume is not None or not self._input_text:
+            return
+        text = self._input_text
+        if self._first_input and bare_wake(text) and self.announce and self.listener:
+            offer = self.host.resume_offer(activation)
+            if offer is not None:
+                # The local silence test was inconclusive (e.g. background sound).
+                # Replace a competing model greeting, never a concrete request.
+                self.hal.clear_playback()
+                self._offer_turn = True
+                self.model_audio_seen = False
+                await self._ask_resume(offer)
+                return
+        self._first_input = False
+        offer, self._offer = self._offer, None
+        target = requested_source(text, offer)
+        if target is None:
+            return
+        if target == "focus":
+            outcome = (
+                self.host.accept_offer(activation, offer)
+                if offer is not None else self.host.resume_focus(activation)
+            )
+        else:
+            outcome = self.host.resume_named(activation, target, offer)
+        if outcome.status in (ResumeStatus.AMBIGUOUS, ResumeStatus.NOT_ELIGIBLE):
+            choice = self.host.resume_offer(activation)
+            if choice is not None and self.listener and self.announce:
+                self.hal.clear_playback()
+                self._offer_turn = True
+                self.model_audio_seen = False
+                await self._ask_resume(choice)
+            return
+        self._resume = outcome
+        self.hal.clear_playback()
+        self.model_audio_seen = False
+        self.request_end()
+
+    def _resume_result(self) -> ResumeOutcome:
+        # A model call reports the host decision. It cannot grant consent, change
+        # the source, replace a warned ticket, or turn a stale yes into a new start.
+        return self._resume or ResumeOutcome(
+            ResumeStatus.NOT_ELIGIBLE, reason="Vraag eerst of de gebruiker wil hervatten."
+        )
 
     def _volume_phrase(self) -> bool:
-        text = " ".join(self._volume_text.casefold().split())
+        text = " ".join(self._input_text.casefold().split())
         return re.fullmatch(
             r"(?:jaapje[, ]+)?(?:"
             r"(?:zet |maak )?(?:de )?muziek (?:wat |iets )?(?:harder|zachter)"
@@ -477,8 +648,8 @@ class JaapjeAgent:
         return (
             activation is not None and self.host.activation == activation
             and context.activation_id == activation.id and self._volume_exclusive
-            and self._volume_finished
-            and self._volume_origin == (context.run_id, context.session_id, context.turn_id)
+            and self._input_finished is True
+            and self._input_origin == (context.run_id, context.session_id, context.turn_id)
             and self._volume_phrase()
         )
 
@@ -565,7 +736,10 @@ class JaapjeAgent:
                 self.request_end()
             if self.host.snapshot().get("pending_start") is not None and self._foreground == 0:
                 self.request_end()
-            if self._end.is_set() and self._foreground == 0:
+            if (
+                self._end.is_set() and self._foreground == 0
+                and (self.tool_queue is None or self.tool_queue.empty())
+            ):
                 return
             if self.outage is not None and not self.outage.accepts_activation():
                 raise ConnectionError("service suspended")
@@ -643,9 +817,25 @@ class JaapjeAgent:
                 await self.announce(AnnouncementKind.CLARIFY)
                 await self.listener.wait_for_reply()
                 self.last_activity = time.monotonic()
+            elif self.activation and self.announce and self.listener:
+                offer = self.host.resume_offer(self.activation)
+                if offer is not None:
+                    try:
+                        bare = await self.listener.bare_wake(wake)
+                    except TimeoutError:
+                        raise CommandUnavailableError("capture stalled after wake") from None
+                    if bare:
+                        await self._ask_resume(offer)
+                        await self.listener.wait_for_reply(timeout=self.inactivity_seconds)
+                        self.last_activity = time.monotonic()
             # Cold SDK schema and HTTP client construction can jointly stall
             # the event loop for the entire eight-frame capture bridge.
             instruction = await self.system_instruction()
+            if self._offer is not None:
+                instruction += (
+                    "\nDe host heeft zojuist gevraagd: " + TEXT[OFFERS[self._offer.kind]]
+                    + " Het eerste antwoord gaat over die vraag. De host verwerkt de toestemming."
+                )
             config = await asyncio.to_thread(self._live_config, instruction)
             if self.listener is not None:
                 self.listener.check()
@@ -937,6 +1127,8 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         logger.warning("[Jaapje] GoAway: %s", event.time_left)
                         return
                     if isinstance(event, ModelAudio):
+                        if agent.host_reply:
+                            continue
                         agent.begin_model_turn()
                         if not agent.discard_model_audio:
                             try:
@@ -953,11 +1145,11 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         agent.resolve_render(
                             "completed" if agent.hal.model_audio_drained() else "unknown"
                         )
-                        agent.transcript.input(event.text)
-                        agent.observe_user_input(event.text, event.finished)
-                        agent.say(f"\n🎤 Jij: {event.text}")
+                        await agent.observe_user_input(event.text, event.finished)
+                        if event.text:
+                            agent.say(f"\n🎤 Jij: {event.text}")
                     elif isinstance(event, OutputTranscriptDelta):
-                        if interrupted:
+                        if interrupted or agent.host_reply:
                             continue  # terminal generated tail must not reopen the interrupted turn
                         agent.begin_model_turn()
                         agent.transcript.output(event.text)
@@ -965,13 +1157,13 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                     elif isinstance(event, TurnComplete):
                         if interrupted:
                             continue
+                        await agent.finish_user_input(interrupted=False)
                         agent.model_turn_open = False
                         agent.conversation_active = False
                         agent.discard_model_audio = False
                         logger.debug("[Jaapje] Turn complete")
                         agent.hal.finish_turn()
                         agent.transcript.complete_turn()
-                        agent.clear_volume_input()
                         agent.render_pending = True
                         if not agent.model_audio_seen:
                             agent.resolve_render("unknown")
@@ -979,6 +1171,7 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                             agent.resolve_render("completed")
                             agent.last_activity = time.monotonic()
                     elif isinstance(event, Interrupted):
+                        await agent.finish_user_input(interrupted=True)
                         agent.conversation_active = False
                         agent.model_turn_open = False
                         agent.discard_model_audio = False
@@ -993,11 +1186,16 @@ async def _receive_loop(session: Any, agent: JaapjeAgent) -> None:
                         agent.transcript.rendered("interrupted")
                     elif isinstance(event, ToolCancellation):
                         agent.cancelled_tool_calls.update(event.ids)
+                        agent.cancel_offer()
                     else:
                         if not any(
                             fc.id not in agent.cancelled_tool_calls for fc in event.function_calls
                         ):
                             continue
+                        if not agent.host_reply and any(
+                            not resume_call(fc.name, fc.args) for fc in event.function_calls
+                        ):
+                            agent.cancel_offer()
                         agent.conversation_active = True
                         if agent.tool_queue is None:
                             await _handle_tool_calls(session, event, agent)
@@ -1057,7 +1255,9 @@ async def _handle_tool_calls(session: Any, tool_call: ToolCall, agent: JaapjeAge
         else:
             try:
                 loop = asyncio.get_running_loop()
-                if inspect.iscoroutinefunction(handler):
+                if refusal := agent.tool_refusal(func_name, args):
+                    result = refusal
+                elif inspect.iscoroutinefunction(handler):
                     result = await handler(args, context)
                 else:
                     result = await loop.run_in_executor(None, handler, args, context)

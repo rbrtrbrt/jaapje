@@ -688,6 +688,7 @@ async def _run(args: argparse.Namespace) -> None:
                 content_settings, hal=hal, host=host, memory=memory, api_key=api_key,
             )
             content.music_tools.volume_only = agent.is_volume_only_request
+            agent.wait_music_started = content.music.wait_started
             agent.extra_declarations.extend(content.install(agent.registry))
             content_task = asyncio.create_task(content.serve(agent), name="content-runtime")
 

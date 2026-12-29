@@ -259,6 +259,9 @@ renditions refuse playback rather than silently changing voices. Recorded audiob
 keep their source narrator. The fixed IDs live in `config.py`; there is no silent
 voice/model fallback. Regenerate bundled WAVs with `scripts/generate_announcements.py`
 when deliberately changing the assistant voice, then repeat acoustic qualification.
+Deploy the complete announcements directory, including `offer_book.wav`,
+`offer_newspaper.wav`, `offer_music.wav`, `choose_source.wav` and
+`playback_failed.wav`. Missing or invalid host speech prevents startup.
 
 | Data | Deployment location | Ownership |
 | --- | --- | --- |
@@ -399,6 +402,10 @@ The target runtime starts in local wake listening, not an idle Live connection. 
 Use the single-owner acceptance gates rather than declaring success from a device list:
 
 1. Observe no idle/pre-activation microphone uploads or standing Live session. Exercise healthy follow-ups, semantic end and inactivity after actual playback, then a fresh activation.
+   With a paused book, newspaper or music, try a bare wake, a refusal, silence
+   and an explicit acceptance separately. Verify no premature start and that the
+   correct source actually resumes. During a slow music start, wake again;
+   check that cancelled audio stays silent and `audio.capture_dropped` does not rise.
 2. Exercise real book, Trouw, NRC and hi-fi selections, exact pause/resume/checkpoints, validated article generation and source/version identity. SDK cleanup must not clear newly authorized local content.
 3. Follow [#71](https://github.com/rbrtrbrt/jaapje/issues/71) for conversational acoustic qualification and [#72](https://github.com/rbrtrbrt/jaapje/issues/72) for the one shared idle/reading/music qualification run. Historical gate logs do not establish physical silence.
 4. Observe outage grace/cutoff/prerecorded output and bounded empty Live recovery probes. Recovery restores availability only; neither content nor an interrupted request resumes. Verify that restoration and repeat guidance both say “Jo Jaapje” without triggering a wake. Microphone input is excluded from detection during announcements; try a fresh wake after each finishes.

@@ -121,10 +121,10 @@ def decode(response: Any) -> tuple[GeminiEvent, ...]:
             events.append(Interrupted())
 
         input_transcription = content.input_transcription
-        if input_transcription and input_transcription.text:
+        if input_transcription and (input_transcription.text or input_transcription.finished):
             events.append(
                 InputTranscriptDelta(
-                    text=input_transcription.text,
+                    text=input_transcription.text or "",
                     finished=input_transcription.finished,
                 )
             )

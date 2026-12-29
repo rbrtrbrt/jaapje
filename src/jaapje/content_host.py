@@ -59,7 +59,7 @@ class ContentPlayer(Protocol):
     def kind(self) -> ContentKind: ...
 
     def is_playing(self) -> bool:
-        """Actual local playback running (not merely queued)."""
+        """Owns playback, including a committed start that wake must still fence."""
         ...
 
     def has_resumable(self) -> bool:
@@ -110,6 +110,15 @@ class ResumeStatus(StrEnum):
     NOT_ELIGIBLE = "not_eligible"
     SUSPENDED = "suspended"
     STALE = "stale"
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeOffer:
+    """A paused source to offer, or a choice (kind=None) that a yes cannot resolve."""
+
+    activation: Activation
+    generation: int
+    kind: ContentKind | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +198,8 @@ class ContentHost:
         self._players: dict[ContentKind, ContentPlayer] = {}
         self._focus: ContentKind | None = None
         self._generation = 0
+        # A requested start owns its generation even before the ticket commits.
+        self._start_generation = -1
         self._activation_ids = 0
         self._open: Activation | None = None
         self._deferred: _Deferred | None = None
@@ -327,6 +338,7 @@ class ContentHost:
                 return StartTicket(self, kind, activation.id, -1)
             self._player(kind)
             self._generation += 1
+            self._start_generation = self._generation
             self._volume_resume_possible = False
             return StartTicket(self, kind, activation.id, self._generation)
 
@@ -346,6 +358,56 @@ class ContentHost:
             if self._open is not None and self._open.id == activation.id:
                 logger.debug("activation %d: %s", activation.id, event)
                 self._volume_resume_possible = False
+                # Fence offers, not an already authorized explicit start.
+                if (
+                    event in (ActivationEvent.QUEUE_EDIT, ActivationEvent.ERROR)
+                    and self._start_generation != self._generation
+                ):
+                    self._generation += 1
+
+    def resume_offer(self, activation: Activation) -> ResumeOffer | None:
+        """Inspect the same plans as generic resume, without requesting playback."""
+        with self._lock:
+            if not self._can_offer(activation):
+                return None
+            target = self._resume_target()
+            if isinstance(target, ResumeOutcome):
+                if target.status is ResumeStatus.NONE:
+                    return None
+                return ResumeOffer(activation, self._generation, None)
+            return ResumeOffer(activation, self._generation, target)
+
+    def accept_offer(self, activation: Activation, offer: ResumeOffer) -> ResumeOutcome:
+        """Defer only the specific source offered in this still-current activation."""
+        with self._lock:
+            if self._suspended:
+                return ResumeOutcome(ResumeStatus.SUSPENDED, reason=SUSPENDED_REASON)
+            if (
+                offer.activation is not activation
+                or offer.generation != self._generation
+                or not self._can_offer(activation)
+            ):
+                return ResumeOutcome(ResumeStatus.STALE)
+            if offer.kind is None:
+                return ResumeOutcome(ResumeStatus.NOT_ELIGIBLE)
+            if self._resume_target() is not offer.kind:
+                return ResumeOutcome(ResumeStatus.STALE)
+            return self._defer_resume(activation, offer.kind)
+
+    def resume_named(
+        self, activation: Activation, kind: ContentKind, offer: ResumeOffer | None,
+    ) -> ResumeOutcome:
+        """A spoken source name can resolve a choice; never substitute a different plan."""
+        with self._lock:
+            if not self._can_offer(activation) or (
+                offer is not None
+                and (offer.activation is not activation or offer.generation != self._generation)
+            ):
+                return ResumeOutcome(ResumeStatus.STALE)
+            player = self._players.get(kind)
+            if player is None or not player.has_resumable():
+                return ResumeOutcome(ResumeStatus.NONE, reason=NOTHING_TO_RESUME)
+            return self._defer_resume(activation, kind)
 
     def resume_focus(self, activation: Activation) -> ResumeOutcome:
         """Generic "ga verder": resume the focus source when the conversation closes."""
@@ -354,25 +416,10 @@ class ContentHost:
                 return ResumeOutcome(ResumeStatus.SUSPENDED, reason=SUSPENDED_REASON)
             if self._open is None or self._open.id != activation.id:
                 return ResumeOutcome(ResumeStatus.STALE)
-            resumable = [kind for kind, player in self._players.items() if player.has_resumable()]
-            focus = self._focus
-            if focus is not None and focus in resumable:
-                kind = focus
-            elif focus is None and len(resumable) == 1:
-                kind = resumable[0]
-            elif not resumable:
-                return ResumeOutcome(ResumeStatus.NONE, reason=NOTHING_TO_RESUME)
-            else:
-                # Focus lost its plan while another source is paused, or no focus
-                # and several paused sources: clarify instead of guessing.
-                names = " of ".join(_DUTCH_NAMES[option] for option in resumable)
-                return ResumeOutcome(ResumeStatus.AMBIGUOUS, reason=f"Wil je verder met {names}?")
-            player = self._players[kind]
-            ticket = self.request_start(kind, activation)
-            if kind is ContentKind.MUSIC and player.snapshot().get("warning_required") is True:
-                ticket.require_announcement(AnnouncementKind.MUSIC_INCOMPLETE)
-            self._deferred = _Deferred(ticket, player.resume)
-            return ResumeOutcome(ResumeStatus.DEFERRED, kind)
+            target = self._resume_target()
+            if isinstance(target, ResumeOutcome):
+                return target
+            return self._defer_resume(activation, target)
 
     def resume_after_volume_only(self, activation: Activation) -> ResumeOutcome:
         """Music volume changed successfully and that was the whole request.
@@ -462,6 +509,38 @@ class ContentHost:
             }
 
     # Internals ----------------------------------------------------------------
+
+    def _can_offer(self, activation: Activation) -> bool:
+        return (
+            self._open is activation
+            and not self._suspended
+            and self._start_generation != self._generation
+            and not (self._volume_resume_requested and self._volume_resume_possible)
+        )
+
+    def _resume_target(self) -> ContentKind | ResumeOutcome:
+        focus = self._focus
+        if focus is not None and self._players[focus].has_resumable():
+            return focus
+        resumable = [
+            kind for kind, player in self._players.items()
+            if kind is not focus and player.has_resumable()
+        ]
+        if not resumable:
+            return ResumeOutcome(ResumeStatus.NONE, reason=NOTHING_TO_RESUME)
+        if focus is None and len(resumable) == 1:
+            return resumable[0]
+        # A lost focus plan also needs clarification, even with one alternative.
+        names = " of ".join(_DUTCH_NAMES[option] for option in resumable)
+        return ResumeOutcome(ResumeStatus.AMBIGUOUS, reason=f"Wil je verder met {names}?")
+
+    def _defer_resume(self, activation: Activation, kind: ContentKind) -> ResumeOutcome:
+        player = self._players[kind]
+        ticket = self.request_start(kind, activation)
+        if kind is ContentKind.MUSIC and player.snapshot().get("warning_required") is True:
+            ticket.require_announcement(AnnouncementKind.MUSIC_INCOMPLETE)
+        self._deferred = _Deferred(ticket, player.resume)
+        return ResumeOutcome(ResumeStatus.DEFERRED, kind)
 
     def _player(self, kind: ContentKind) -> ContentPlayer:
         try:

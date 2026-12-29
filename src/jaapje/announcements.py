@@ -28,6 +28,11 @@ class AnnouncementKind(StrEnum):
     CLARIFY = "clarify"
     REPEAT = "repeat"
     MUSIC_INCOMPLETE = "music_incomplete"
+    OFFER_BOOK = "offer_book"
+    OFFER_NEWSPAPER = "offer_newspaper"
+    OFFER_MUSIC = "offer_music"
+    CHOOSE_SOURCE = "choose_source"
+    PLAYBACK_FAILED = "playback_failed"
 
 
 TEXT: Mapping[AnnouncementKind, str] = {
@@ -45,6 +50,11 @@ TEXT: Mapping[AnnouncementKind, str] = {
     AnnouncementKind.MUSIC_INCOMPLETE: (
         "Deze selectie is niet compleet. Ik speel de beschikbare nummers."
     ),
+    AnnouncementKind.OFFER_BOOK: "Zal ik verdergaan met het boek?",
+    AnnouncementKind.OFFER_NEWSPAPER: "Zal ik verdergaan met de krant?",
+    AnnouncementKind.OFFER_MUSIC: "Zal ik verdergaan met de muziek?",
+    AnnouncementKind.CHOOSE_SOURCE: "Waarmee wil je verdergaan?",
+    AnnouncementKind.PLAYBACK_FAILED: "Sorry, het afspelen is niet gelukt.",
 }
 
 

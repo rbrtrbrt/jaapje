@@ -299,6 +299,39 @@ class LocalWakeListener:
                 self._frames.popleft()
         return wake
 
+    async def bare_wake(self, wake: Wake) -> bool:
+        """Wait for quiet *after detection*, not after the last loud syllable.
+
+        The hit can lag the end of the name. Even one audible continuation
+        frame (including during the cue) takes the normal Live path immediately.
+        """
+        def continued() -> bool:
+            return self._last_audible is not None and self._last_audible > wake.detected
+
+        await self._wait_until(
+            lambda: continued() or self.retained_through >= wake.detected + QUIET_FRAMES,
+            timeout=2.0,
+        )
+        return not continued()
+
+    @contextmanager
+    def prompt(self) -> Generator[None]:
+        """Do not upload an active local question or its queued microphone echo."""
+        self.check()
+        self._frames.clear()
+        self._accept_from_ns = None
+        try:
+            yield
+        finally:
+            self._accept_from_ns = time.monotonic_ns()
+            self._quiet = 0
+            self._reply_hits = deque(maxlen=REPLY_ACTIVE_FRAMES)
+
+    @property
+    def awaiting_reply(self) -> bool:
+        """A transcript queued before the prompt is not a fresh answer."""
+        return self._reply_hits is not None
+
     async def wait_for_reply(self, *, timeout: float = 6.0) -> None:
         """After prompt drain, retain only the fresh reply with short local pre-roll."""
         self.check()

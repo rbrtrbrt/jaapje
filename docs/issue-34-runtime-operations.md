@@ -49,6 +49,15 @@ component evidence, not qualification of the new wake lifecycle.
    threshold. It sends at most 400 ms of pre-roll. Both paths clear playback
    locally. Compare `Lokale onderbreking` with Gemini `Onderbroken` and check
    the actual next answer; one event does not imply the other.
+   With resumable content, a wake with no further audible frames gets a local
+   Tova question after the normal quiet check. Only fresh speech after the prompt
+   is eligible for upload. Silence closes locally after the conversation timeout.
+   If there was further sound, the retained utterance goes to Live as usual:
+   a transcribed bare wake can still trigger the local offer. A concrete request
+   takes precedence. A plain yes can accept only the current, unambiguous offer
+   on the next reply. A named choice or direct continuation is also possible.
+   Model speech is never consent. Playback waits for closing cue, required
+   warnings and successful connection cleanup. A failed start gets local feedback.
    Semantic end, authorized deferred start, or 30 seconds without user speech
    after physical model drain ends the interaction; queued output and foreground
    handlers prevent timeout, accepted background jobs do not. Function responses,
