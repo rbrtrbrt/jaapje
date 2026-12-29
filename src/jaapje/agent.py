@@ -52,13 +52,21 @@ from .lifecycle import Cleanup, blocking
 from .memory import MemoryWorker
 from .outage import FailureKind, OutageController
 from .provenance import CallContext
-from .resume import OFFERS, bare_wake, reader_position_requested, requested_source, resume_call
 from .tools import ToolRegistry, declarations
 from .transcript import ConversationTranscript, ToolOutcome
+from .voice_intents import (
+    OFFERS,
+    bare_wake,
+    goodbye,
+    reader_position_requested,
+    requested_source,
+    resume_call,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemini-4-live"
+GOODBYE_REPLY_SECONDS = 3.0  # Bound a missing Live turn end, independently of playback drain.
 CUE_TIMEOUT_SECONDS = 2.0
 """Bound for rendering a 200 ms listening cue; a silent output path fails closed."""
 
@@ -178,6 +186,7 @@ class JaapjeAgent:
         self.listener: LocalWakeListener | None = None
         self._live_session: Any = None
         self._end = asyncio.Event()
+        self._goodbye_deadline: float | None = None
         self.last_activity = time.monotonic()
         self._foreground = 0
         self.render_pending = False
@@ -333,6 +342,7 @@ class JaapjeAgent:
         activation = self.activation
         self._recording_attempted = False
         self._end.clear()
+        self._goodbye_deadline = None
         self.last_activity = time.monotonic()
         self.live_failed = False
         self._connection_cleanup = False
@@ -512,8 +522,10 @@ class JaapjeAgent:
             self.host.record_activation_event(self.activation, ActivationEvent.OTHER_REQUEST)
 
     async def observe_user_input(self, text: str, finished: bool | None) -> None:
-        """Bounded same-turn ASR for resume consent and the volume exception."""
-        if not text and not self._input_text:
+        """Bounded same-turn ASR for goodbye, resume consent and the volume exception."""
+        if self._goodbye_deadline is not None:
+            return
+        if not text and (not self._input_text or self._input_finished):
             return
         if self._offer is not None and self.listener and self.listener.awaiting_reply:
             return
@@ -525,7 +537,9 @@ class JaapjeAgent:
         self.transcript.input(text)
         origin = self.transcript.tool_call_origin()
         identity = (origin.run_id, origin.session_id, origin.turn_id)
-        if identity != self._input_origin:
+        # A second utterance can arrive before TurnComplete, e.g. a goodbye
+        # while the original question's foreground tool is still running.
+        if identity != self._input_origin or self._input_finished:
             self.clear_turn_input()
             self._input_origin = identity
         if self._input_overflow or len(self._input_text) + len(text) > 512:
@@ -539,7 +553,7 @@ class JaapjeAgent:
         if finished and not self._offer_turn:
             if not self._volume_phrase():
                 self.record_other_request()
-            await self._resolve_resume_input()
+            await self._resolve_turn_input()
 
     @property
     def host_reply(self) -> bool:
@@ -550,7 +564,9 @@ class JaapjeAgent:
         # Some Live transcripts omit `finished`. Never promote an explicitly
         # partial transcript to consent, even at turn completion.
         if not interrupted and self._input_finished is None and not self._offer_turn:
-            await self._resolve_resume_input()
+            await self._resolve_turn_input()
+        if self._goodbye_deadline is not None:
+            self.request_end()
         if not self._offer_turn:
             self._offer = None
         self._offer_turn = False
@@ -561,6 +577,8 @@ class JaapjeAgent:
         self._first_input = False
 
     def tool_refusal(self, name: str, args: dict[str, Any]) -> dict[str, str] | None:
+        if self._goodbye_deadline is not None and name != "end_conversation":
+            return {"status": "ending"}
         if name == "resume_content":
             return None  # The host tool reports the decision; it cannot start anything.
         if resume_call(name, args):
@@ -585,11 +603,19 @@ class JaapjeAgent:
         self._offer = offer  # Consent is possible only after actual prompt drain.
         self.last_activity = time.monotonic()
 
-    async def _resolve_resume_input(self) -> None:
+    async def _resolve_turn_input(self) -> None:
         activation = self.activation
         if activation is None or self._resume is not None or not self._input_text:
             return
         text = self._input_text
+        if goodbye(text, first_input=self._first_input):
+            # Seal user input immediately. Let a brief spoken reply finish, even
+            # when Gemini omits end_conversation; never wait for idle timeout.
+            self.cancel_offer()
+            if self._input_finished is None:
+                self.record_other_request()
+            self._goodbye_deadline = time.monotonic() + GOODBYE_REPLY_SECONDS
+            return
         if self._first_input and bare_wake(text) and self.announce and self.listener:
             offer = self.host.resume_offer(activation)
             if offer is not None:
@@ -656,7 +682,7 @@ class JaapjeAgent:
 
     def _completion_idle(self, activation_id: int, session: Any) -> bool:
         return (
-            not self._shutdown and not self._end.is_set()
+            not self._shutdown and not self._end.is_set() and self._goodbye_deadline is None
             and self.activation is not None and self.activation.id == activation_id
             and self._live_session is session and session is not None
             and not self.model_turn_open and not self.conversation_active
@@ -733,6 +759,8 @@ class JaapjeAgent:
             if busy:
                 self.last_activity = time.monotonic()
             elif time.monotonic() - self.last_activity >= self.inactivity_seconds:
+                self.request_end()
+            if self._goodbye_deadline is not None and time.monotonic() >= self._goodbye_deadline:
                 self.request_end()
             if self.host.snapshot().get("pending_start") is not None and self._foreground == 0:
                 self.request_end()
@@ -1027,6 +1055,8 @@ class JaapjeAgent:
                 )
             except (asyncio.CancelledError, CaptureBridgeClosed):
                 return
+            if self._goodbye_deadline is not None:
+                continue  # Keep draining local capture, never upload post-goodbye speech.
             authorized_retention = (
                 self.listener is not None
                 and captured.chunk.sequence <= self._initial_command_through
@@ -1060,6 +1090,8 @@ class JaapjeAgent:
                 )
             for chunk in chunks:
                 async with self.send_lock:
+                    if self._goodbye_deadline is not None:
+                        break
                     try:
                         await session.send_realtime_input(
                             audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"),

@@ -58,6 +58,13 @@ component evidence, not qualification of the new wake lifecycle.
    on the next reply. A named choice or direct continuation is also possible.
    Model speech is never consent. Playback waits for closing cue, required
    warnings and successful connection cleanup. A failed start gets local feedback.
+   A clear Dutch goodbye in the user's final transcript (for example
+   “Dankjewel, tot ziens”) stops further microphone uploads. The host allows a
+   brief reply until `end_conversation`, turn end or a three-second deadline,
+   then uses the normal foreground-response, audio-drain and closing-cue path.
+   If Live omits the transcript final flag, a completed, uninterrupted turn can
+   confirm the phrase. Partial transcripts, quoted phrases, model text, plain
+   thanks and playback “stop” do not trigger this fallback.
    Semantic end, authorized deferred start, or 30 seconds without user speech
    after physical model drain ends the interaction; queued output and foreground
    handlers prevent timeout, accepted background jobs do not. Function responses,

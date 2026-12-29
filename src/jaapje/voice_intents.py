@@ -1,4 +1,4 @@
-"""Closed Dutch phrases for a host-owned resume, never inferred from model output."""
+"""Whole Dutch user utterances for host-owned conversation decisions."""
 
 import re
 from collections.abc import Mapping
@@ -23,6 +23,14 @@ _SOURCES = {
 }
 _WAKE = re.compile(r"(?:(?:jo|yo|ja) )?jaapje\b *")
 _YES = re.compile(r"(?:ja(?: graag| hoor| natuurlijk| doe maar)?|graag|doe maar|zeker|oké|oke)")
+_GOODBYE = re.compile(
+    r"(?:(?:dank je(?: wel)?|dankjewel|dank u(?: wel)?|bedankt|hartelijk bedankt) (?:jaapje )?)?"
+    r"(?:(?:dat was (?:het|alles)|laat maar ik heb geen vraag meer) )?"
+    r"(?:tot (?:ziens|straks|later|morgen|de volgende keer)|doei(?: doei)?|doeg|houdoe|welterusten"
+    r"|(?:beëindig|beeindig|stop) (?:het|dit|ons) gesprek"
+    r"|sluit (?:het|dit|ons) gesprek (?:maar )?af|dat was (?:het|alles))"
+    r"(?: jaapje)?"
+)
 _CONTINUE = re.compile(
     r"(?:ja )?(?:(?:ga|speel|lees) (?:maar )?(?:verder|door)(?: met (?:afspelen|voorlezen))?"
     r"|hervat(?: maar)?|verder(?:gaan)?|doorgaan)"
@@ -51,6 +59,14 @@ def _command(text: str) -> str:
     if wake := _WAKE.match(phrase):
         phrase = phrase[wake.end():]
     return phrase.removesuffix(" alsjeblieft").removesuffix(" alstublieft")
+
+
+def goodbye(text: str, *, first_input: bool) -> bool:
+    """A greeting, isolated thanks or a playback 'stop' is not a goodbye."""
+    phrase = _command(text)
+    if phrase == "dag jaapje":
+        return not first_input
+    return _GOODBYE.fullmatch(phrase) is not None
 
 
 def reader_position_requested(text: str, position: object) -> bool:

@@ -88,6 +88,10 @@ If Jaapje asks which source, name it. **“Jo Jaapje, ga verder”** requests
 continuation directly. The closing cue comes before playback; a failed start
 gets a separate spoken message.
 
+Say **“Dank je, tot ziens”** or **“Beëindig het gesprek”** to end a conversation.
+The falling beep confirms closure. Just **“bedankt”** or **“stop”** leaves room
+for another question.
+
 Capture uses 640 samples at 16 kHz (40 ms). For quiet commands after a wake, Jaapje checks a second, quieter speech boundary without lowering the interruption threshold. During playback the sustained gate defaults to -26 dBFS / 600 ms window / 280 ms active / 800 ms pre-roll. A brief hiss followed by a voiced sound (as in “Stop”) can also interrupt, with up to 400 ms pre-roll. This is not word recognition. Jaapje clears playback locally before waiting for Gemini. The confirmation log measures captured PCM duration, **not** audible stop latency or successful recognition. See [runtime operations](docs/issue-34-runtime-operations.md#r1-local-activation-and-outage-lifecycle).
 
 Text persistence is off by default. To enable it on the SSD, add `--transcript-dir /mnt/ssd/jaapje/transcripts`; the learning deployment instead uses the SSD diagnostic profile `--diagnostic-log-dir /mnt/ssd/jaapje/logs --diagnostic-mount /mnt/ssd` (12 months/5 GB, nothing written if the SSD is not mounted). `--no-transcripts` explicitly keeps persistence and learning disabled. Interactive terminal output still contains conversation text. See [privacy, retention, health reports, shutdown, and the known audible barge-in limit](docs/issue-34-runtime-operations.md) before deploying under a supervisor.
