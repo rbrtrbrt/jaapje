@@ -62,6 +62,50 @@ def test_wake_retains_utterance_during_inference_and_connect_without_previous_sp
     asyncio.run(run())
 
 
+def test_soft_command_needs_its_own_quiet_boundary_and_keeps_its_quiet_tail():
+    async def run(background, wake_level, expected):
+        incoming = asyncio.Queue()
+
+        class Detector:
+            def process(self, pcm): return 0 if pcm == frame(0, wake_level).chunk.data else -1
+            def reset(self): pass
+            def close(self): pass
+
+        listener = LocalWakeListener(incoming.get, Detector(), threshold_dbfs=-26)
+        listener.start()
+        try:
+            for n in range(10):
+                await incoming.put(frame(n, background))
+                await asyncio.sleep(.003)
+            await incoming.put(frame(10, wake_level))
+            wake = listener.activate(await asyncio.wait_for(listener.wait_wake(), 1))
+            assert wake.start == expected
+            if expected is None:
+                assert not listener.recording_preroll()
+                return
+            # Quiet speech is still part of the command, not the end of it.
+            for n in range(11, 23):
+                incoming.put_nowait(frame(n, wake_level))
+            incoming.put_nowait(frame(23, background))
+            async with asyncio.timeout(1):
+                while listener.retained_through < 23:
+                    await asyncio.sleep(0)
+            with pytest.raises(TimeoutError):
+                await listener.wait_initial_quiet(timeout=0)
+            for n in range(24, 33):
+                incoming.put_nowait(frame(n, background))
+            await listener.wait_initial_quiet(timeout=1)
+            assert [x.chunk.sequence for x in listener.recording_preroll()] == list(range(10, 33))
+        finally:
+            await listener.close()
+
+    import pytest
+
+    asyncio.run(run(100, 650, 10))  # Soft speech after a quiet room.
+    asyncio.run(run(700, 650, None))  # No soft boundary in continuous background.
+    asyncio.run(run(700, 9000, 10))  # Normal speech still works over that background.
+
+
 def test_native_detector_failure_ends_local_listening_instead_of_silent_dead_capture():
     import pytest
 
@@ -112,6 +156,77 @@ def test_ambiguous_wake_boundary_never_authorizes_earlier_audio():
         finally:
             await listener.close()
     asyncio.run(run())
+
+
+def test_activation_ring_expiry_distinguishes_lost_onset_from_lost_detection():
+    from dataclasses import replace
+
+    import pytest
+
+    from jaapje.activation import DETECTOR_FRAMES, CommandUnavailableError
+
+    async def run(oldest):
+        incoming = asyncio.Queue()
+        processed = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        class Detector:
+            def process(self, pcm):
+                loop.call_soon_threadsafe(processed.set)
+                return 0 if struct.unpack_from("<h", pcm)[0] == 12000 else -1
+
+            def reset(self): pass
+            def close(self): pass
+
+        async def infer(sequence, value):
+            # Drain inference per frame so only the retention ring can overflow.
+            incoming.put_nowait(frame(sequence, value))
+            await asyncio.wait_for(processed.wait(), 1)
+            processed.clear()
+
+        listener = LocalWakeListener(incoming.get, Detector(), threshold_dbfs=-26)
+        listener.start()
+        try:
+            for n in range(10):
+                await infer(n, 0)
+            await infer(10, 10000)
+            await infer(11, 12000)
+            wake = await asyncio.wait_for(listener.wait_wake(), 1)
+            assert (wake.start, wake.detected) == (10, 11)
+            end = oldest + DETECTOR_FRAMES
+            for n in range(12, end):
+                await infer(n, 10000)
+
+            if oldest > wake.detected:
+                with pytest.raises(CommandUnavailableError, match="expired"):
+                    listener.activate(wake)
+                with pytest.raises(CommandUnavailableError):
+                    listener.recording_preroll()
+                return
+
+            effective = listener.activate(wake)
+            if oldest == wake.start:
+                assert effective == wake
+                assert listener.recording_preroll()[0].chunk.sequence == wake.start
+                return
+
+            assert effective == replace(wake, start=None)
+            assert listener.recording_preroll() == ()
+            prompt = frame(end, 10000)
+            reply = asyncio.create_task(listener.wait_for_reply(timeout=1))
+            await asyncio.sleep(0)
+            incoming.put_nowait(prompt)
+            for n in range(end + 1, end + 4):
+                incoming.put_nowait(frame(n, 650))
+            await reply
+            assert [(await listener.receive()).chunk.sequence for _ in range(3)] == [
+                end + 1, end + 2, end + 3,
+            ]
+        finally:
+            await listener.close()
+
+    for oldest in (10, 11, 12):
+        asyncio.run(run(oldest))
 
 
 def test_ambiguous_detection_invalidated_by_capture_gap_cannot_start_clarification():

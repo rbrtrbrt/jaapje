@@ -21,9 +21,12 @@ component evidence, not qualification of the new wake lifecycle.
    detections are generation-fenced. Failure ends the interaction; no reconnect,
    request replay, tool replay or implicit content resume follows.
 3. A two-second command ring retains a wake utterance only if its beginning was
-   established after 400 ms of local quiet inside that window. The classifier has
+   established after 400 ms of local quiet. If there is no normal onset, a
+   separate boundary at −36 dBFS (or the configured threshold if lower) can
+   retain a quiet command. It requires its own preceding quiet and uses the
+   same level for the end of the command. The classifier has
    no word alignment, so retained PCM includes the wake word; this is **not proof
-   of exact post-keyword-only isolation**. A current hit with an unknown start
+   of exact post-keyword-only isolation**. A current hit with an unknown or evicted start
    discards the original input. After the acknowledgement and a short pause for
    the speaker to finish, “Sorry, wat zei je?” invites one reply without a new
    wake. Only fresh post-prompt audio can reach Live. Three audible 40-ms frames
@@ -39,6 +42,13 @@ component evidence, not qualification of the new wake lifecycle.
    for overlapping the cue. The 400-ms quiet check gates initial upload, not the
    beep. Missing capture or retention overflow still requests a fresh command.
 5. Healthy follow-ups need no wake word. TurnComplete ends only a model turn.
+   Live receives Dutch transcription hints and wake vocabulary, not a forced
+   transcript. During model speech the sustained gate keeps the configured
+   pre-roll. A second path checks for a short fricative followed by a voiced
+   burst within 320 ms, with a peak at least −26 dBFS and at least the configured
+   threshold. It sends at most 400 ms of pre-roll. Both paths clear playback
+   locally. Compare `Lokale onderbreking` with Gemini `Onderbroken` and check
+   the actual next answer; one event does not imply the other.
    Semantic end, authorized deferred start, or 30 seconds without user speech
    after physical model drain ends the interaction; queued output and foreground
    handlers prevent timeout, accepted background jobs do not. Function responses,

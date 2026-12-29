@@ -128,15 +128,14 @@ async def main_async() -> None:
     parser.add_argument(
         "--vad-start-sensitivity",
         choices=["low", "high"],
-        default="low",
-        help="Gemini's own server-side VAD sensitivity for committing to "
-        "'user started speaking' (default: low, to resist residual-echo blips)",
+        default="high",
+        help="Gemini's server-side speech-start sensitivity after local gating (default: high)",
     )
     parser.add_argument(
         "--vad-prefix-padding-ms",
         type=int,
-        default=400,
-        help="ms of speech-like audio Gemini's VAD requires before committing to start-of-speech",
+        default=VadConfig().prefix_padding_ms,
+        help="ms of speech-like audio before Gemini commits to speech (default: %(default)s)",
     )
     parser.add_argument(
         "--silence-ms",

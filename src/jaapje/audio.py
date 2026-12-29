@@ -236,12 +236,18 @@ class CueNotchFilter:
         return _as_little_endian_bytes(samples)
 
 
+def _crossing_rate(pcm: bytes) -> float:
+    """Sign changes per sample, from the high bytes of little-endian PCM16."""
+    high = memoryview(pcm)[1::2]
+    return sum((a ^ b) >> 7 for a, b in zip(high, high[1:], strict=False)) / (len(high) - 1)
+
+
 class PlaybackSpeechGate:
     """Suppress short residual-echo bursts while retaining real barge-in.
 
     The gate is active only while physical playback is active. It keeps a
-    pre-roll and opens after enough energetic 40 ms frames occur in a sliding
-    window. Before opening it emits equal-duration silence, keeping Gemini's
+    pre-roll and opens on sustained energy or a short fricative-to-vowel
+    transition. Before opening it emits equal-duration silence, keeping Gemini's
     realtime input stream continuous.
     """
 
@@ -256,15 +262,39 @@ class PlaybackSpeechGate:
         self.required_frames = gate_config.min_active_ms // gate_config.frame_ms
         self.preroll_frames = gate_config.preroll_ms // gate_config.frame_ms
         self._activity: deque[bool] = deque(maxlen=self.window_frames)
+        self._short: deque[tuple[float, float]] = deque(maxlen=min(8, self.window_frames))
         self._preroll: deque[bytes] = deque(maxlen=self.preroll_frames)
         self._open = False
         self._confirmation_latency_ms = 0.0
 
     def reset(self) -> None:
         self._activity.clear()
+        self._short.clear()
         self._preroll.clear()
         self._open = False
         self._confirmation_latency_ms = 0.0
+
+    def _short_speech(self, pcm: bytes, level: float) -> int:
+        """Return the span of a brief syllable like 'stop', not a word classification.
+
+        At 1 m the initial hiss and vowel each lasted about 80 ms. A loud
+        burst alone also occurs in residual echo, so require two high-crossing
+        frames, a separation, then two low-crossing frames within 320 ms.
+        Never lower the peak requirement for a more sensitive calibration.
+        """
+        peak = max(-26.0, self.threshold_dbfs)
+        recent = self._short
+        recent.append((level, _crossing_rate(pcm) if level >= peak - 13 else 0.0))
+        if len(recent) < 5:
+            return 0
+        (a, first), (b, second) = recent[-2], recent[-1]
+        if min(a, b) < peak - 4 or max(a, b) < peak or max(first, second) > .16:
+            return 0
+        for i in range(len(recent) - 4):
+            (a, first), (b, second) = recent[i], recent[i + 1]
+            if min(first, second) >= .33 and max(a, b) >= peak - 10:
+                return len(recent) - i
+        return 0
 
     def process(self, pcm: bytes, *, playback_active: bool) -> list[bytes]:
         if len(pcm) != INPUT_SAMPLE_RATE * self.frame_ms // 1000 * SAMPLE_WIDTH:
@@ -276,18 +306,23 @@ class PlaybackSpeechGate:
             return [pcm]
 
         self._preroll.append(pcm)
-        active = pcm16_rms_dbfs(pcm) >= self.threshold_dbfs
-        self._activity.append(active)
+        level = pcm16_rms_dbfs(pcm)
+        self._activity.append(level >= self.threshold_dbfs)
         if sum(self._activity) >= self.required_frames:
-            self._open = True
-            first_active = next(
-                index for index, frame_active in enumerate(self._activity) if frame_active
-            )
-            self._confirmation_latency_ms = (len(self._activity) - first_active) * self.frame_ms
-            buffered = list(self._preroll)
-            self._preroll.clear()
-            return buffered
-        return [bytes(len(pcm))]
+            span = len(self._activity) - self._activity.index(True)
+        else:
+            span = self._short_speech(pcm, level)
+            if not span:
+                return [bytes(len(pcm))]
+            # Only this path localizes the onset to the last eight frames.
+            # Keep two frames of margin instead of sending unrelated echo.
+            while len(self._preroll) > 10:
+                self._preroll.popleft()
+        self._open = True
+        self._confirmation_latency_ms = span * self.frame_ms
+        buffered = list(self._preroll)
+        self._preroll.clear()
+        return buffered
 
     @property
     def is_open(self) -> bool:

@@ -28,6 +28,7 @@ QUIET_FRAMES = 10  # 400 ms for utterance boundaries, not for acknowledgement.
 # A freshly reset classifier can fire on room noise alone. Require at least
 # one audible frame for a repeat prompt, not the louder command boundary.
 REPEAT_FLOOR_DBFS = -40.0
+SOFT_COMMAND_DBFS = -36.0
 REPLY_WINDOW_FRAMES = 8  # 320 ms of post-prompt pre-roll.
 REPLY_ACTIVE_FRAMES = 3  # Reject isolated clicks without requiring loud speech.
 
@@ -54,6 +55,29 @@ class Wake:
     detected_at: float = field(default_factory=time.monotonic)
 
 
+@dataclass(slots=True)
+class _Boundary:
+    """Track a silence-delimited onset independently at one speech level."""
+
+    threshold: float
+    quiet: int = 0
+    start: int | None = None
+
+    def observe(self, sequence: int, level: float) -> None:
+        if level >= self.threshold:
+            if self.quiet >= QUIET_FRAMES:
+                self.start = sequence
+            self.quiet = 0
+        else:
+            self.quiet += 1
+            if self.quiet >= QUIET_FRAMES:
+                self.start = None
+
+    def reset(self) -> None:
+        self.quiet = 0
+        self.start = None
+
+
 class LocalWakeListener:
     """Own capture continuously; infer on one bounded daemon worker, never callbacks."""
 
@@ -66,7 +90,9 @@ class LocalWakeListener:
     ) -> None:
         self._receive = receive
         self._detector = detector
-        self._threshold = threshold_dbfs
+        self._normal = _Boundary(threshold_dbfs)
+        self._soft = _Boundary(min(threshold_dbfs, SOFT_COMMAND_DBFS))
+        self._command_threshold = threshold_dbfs
         self._repeat_floor = min(threshold_dbfs, REPEAT_FLOOR_DBFS)
         self._last_audible: int | None = None
         # None discards the ambiguous utterance and prompt. A positive
@@ -83,9 +109,7 @@ class LocalWakeListener:
         self._listen_from_ns = 0
         self._generation = 0
         self._quiet = 0
-        self._boundary = False
-        self._start: int | None = None
-        self._starts: dict[int, int | None] = {}
+        self._starts: dict[int, tuple[int | None, _Boundary]] = {}
         self._failure: str | None = None
         self._fatal: str | None = None
         self._last_sequence: int | None = None
@@ -150,7 +174,14 @@ class LocalWakeListener:
         # A missing entry is a noise-only window or expired inference. An
         # explicit None is audible but ambiguous and still needs guidance.
         if self._wake.empty() and sequence in self._starts:
-            self._wake.put_nowait(Wake(generation, self._starts[sequence], sequence, detected_at))
+            start, _ = self._starts[sequence]
+            self._wake.put_nowait(Wake(generation, start, sequence, detected_at))
+
+    def _reset_onsets(self) -> None:
+        self._normal.reset()
+        self._soft.reset()
+        self._last_audible = None
+        self._starts.clear()
 
     async def _capture(self) -> None:
         try:
@@ -161,10 +192,7 @@ class LocalWakeListener:
                     if self._active:
                         self._fail("capture gap during activation")
                     else:
-                        self._boundary = False
-                        self._quiet = 0
-                        self._start = None
-                        self._last_audible = None
+                        self._reset_onsets()
                         self._generation += 1
                 self._last_sequence = sequence
                 if not self._active and (
@@ -186,17 +214,14 @@ class LocalWakeListener:
                 level = pcm16_rms_dbfs(captured.chunk.data)
                 if level >= self._repeat_floor:
                     self._last_audible = sequence
-                threshold = self._threshold if self._accept_from_ns == 0 else self._repeat_floor
-                if level >= threshold:
-                    self._quiet = 0
-                    if self._start is None and self._boundary:
-                        self._start = sequence
+                if self._active:
+                    threshold = (
+                        self._command_threshold if self._accept_from_ns == 0 else self._repeat_floor
+                    )
+                    self._quiet = 0 if level >= threshold else self._quiet + 1
                 else:
-                    self._quiet += 1
-                    if self._quiet >= QUIET_FRAMES:
-                        self._boundary = True
-                        if not self._active:
-                            self._start = None
+                    self._normal.observe(sequence, level)
+                    self._soft.observe(sequence, level)
                 if self._accept_from_ns is None:
                     self._changed.set()
                     continue
@@ -221,7 +246,10 @@ class LocalWakeListener:
                     not self._active and self._last_audible is not None
                     and sequence - self._last_audible < DETECTOR_FRAMES
                 ):
-                    self._starts[sequence] = self._start
+                    # Prefer the normal onset over a soft one merged with music.
+                    # Freeze the start at inference input, not completion time.
+                    boundary = self._normal if self._normal.start is not None else self._soft
+                    self._starts[sequence] = boundary.start, boundary
                 self._changed.set()
                 if not self._active:
                     try:
@@ -230,10 +258,7 @@ class LocalWakeListener:
                         # A discontinuous capture stream cannot authorize
                         # any preceding PCM. Re-prime after the backlog drains.
                         self._generation += 1
-                        self._boundary = False
-                        self._quiet = 0
-                        self._start = None
-                        self._last_audible = None
+                        self._reset_onsets()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -247,27 +272,32 @@ class LocalWakeListener:
             raise RuntimeError(self._fatal)
         return wake
 
-    def activate(self, wake: Wake) -> None:
+    def activate(self, wake: Wake) -> Wake:
+        """Return the effective wake; a lost onset requires a fresh reply."""
         self._active = True
         self._generation += 1  # fence late worker completions immediately
         self._failure = None
-        start = wake.start
         if (
             wake.generation != self._generation - 1
             or not self._frames
             or wake.detected < self._frames[0].chunk.sequence
-            or (start is not None and start < self._frames[0].chunk.sequence)
         ):
             self._fail("wake utterance expired or capture was interrupted")
             raise CommandUnavailableError("wake utterance expired or capture was interrupted")
+        _, boundary = self._starts[wake.detected]
+        self._command_threshold = boundary.threshold
+        self._quiet = boundary.quiet
         self._starts.clear()
-        if start is None:
+        if wake.start is not None and wake.start < self._frames[0].chunk.sequence:
+            wake = replace(wake, start=None)
+        if wake.start is None:
             self._accept_from_ns = None
             self._frames.clear()
             self._quiet = 0
-            return
-        while self._frames and self._frames[0].chunk.sequence < start:
-            self._frames.popleft()
+        else:
+            while self._frames and self._frames[0].chunk.sequence < wake.start:
+                self._frames.popleft()
+        return wake
 
     async def wait_for_reply(self, *, timeout: float = 6.0) -> None:
         """After prompt drain, retain only the fresh reply with short local pre-roll."""
@@ -321,14 +351,11 @@ class LocalWakeListener:
         self._active = False
         self._generation += 1
         self._frames.clear()
-        self._starts.clear()
+        self._reset_onsets()
         self._failure = None
         self._cue_filter = None
-        self._last_audible = None
         self._accept_from_ns = 0
         self._reply_hits = None
-        self._start = None
-        self._boundary = False
         self._quiet = 0
         while not self._wake.empty():
             self._wake.get_nowait()

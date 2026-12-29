@@ -56,9 +56,9 @@ CUE_TIMEOUT_SECONDS = 2.0
 class VadConfig:
     """Gemini's own server-side VAD sensitivity — see spike-22-aec-plan.md §0.3."""
 
-    start_sensitivity: types.StartSensitivity = types.StartSensitivity.START_SENSITIVITY_LOW
+    start_sensitivity: types.StartSensitivity = types.StartSensitivity.START_SENSITIVITY_HIGH
     end_of_speech_sensitivity: types.EndSensitivity = types.EndSensitivity.END_SENSITIVITY_LOW
-    prefix_padding_ms: int = 400
+    prefix_padding_ms: int = 120
     silence_duration_ms: int = 600
 
 
@@ -298,7 +298,7 @@ class JaapjeAgent:
         connection: asyncio.Task[None] | None = None
         stopped: asyncio.Task[bool] | None = None
         try:
-            self.listener.activate(wake)
+            wake = self.listener.activate(wake)
             self._begin_recording(retained=wake.start is not None)
             connection = asyncio.create_task(self._connection(wake), name="activated-live")
             stopped = asyncio.create_task(self._stop.wait(), name="activation-stop")
@@ -582,7 +582,9 @@ class JaapjeAgent:
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=JAAPJE_VOICE),
                 ),
             ),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
+            input_audio_transcription=types.AudioTranscriptionConfig(
+                language_codes=["nl-NL"], custom_vocabulary=["Jo Jaapje", "Jaapje"],
+            ),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             realtime_input_config=types.RealtimeInputConfig(
                 turn_coverage=types.TurnCoverage.TURN_INCLUDES_ONLY_ACTIVITY,
@@ -862,6 +864,10 @@ class JaapjeAgent:
                 self.transcript.rendered("interrupted")
                 self.hal.clear_playback()
                 self.last_activity = time.monotonic()
+                logger.info(
+                    "[Jaapje] Lokale onderbreking: %.0f ms spraakvenster, %d frames voorloop",
+                    self.gate.confirmation_latency_ms, len(chunks),
+                )
             for chunk in chunks:
                 async with self.send_lock:
                     try:

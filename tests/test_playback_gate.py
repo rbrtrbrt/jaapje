@@ -108,6 +108,34 @@ class TestPlaybackSpeechGate:
         assert any(any(frame) for frame in output)
         assert self.gate.confirmation_latency_ms == 440.0
 
+    def test_short_fricative_then_voiced_speech_opens_without_a_following_phrase(self):
+        # 40-ms frames, two bright consonant frames, a gap and a brief vowel.
+        hiss = little_bytes("h", [800, 800, -800, -800] * 160)
+        vowel = little_bytes("h", ([2600] * 20 + [-2600] * 20) * 16)
+        gap = level_frame(-48)
+        syllable = [hiss, hiss, gap, gap, vowel, vowel]
+        for pcm in [gap] * 20 + syllable[:-1]:
+            assert self.gate.process(pcm, playback_active=True) == [bytes(1280)]
+        released = self.gate.process(vowel, playback_active=True)
+        assert released == [gap] * 4 + syllable
+        assert self.gate.confirmation_latency_ms == 240
+        assert self.gate.process(gap, playback_active=True) == [gap]
+
+    def test_short_speech_needs_both_sounds_in_the_same_playback_window(self):
+        hiss = little_bytes("h", [800, 800, -800, -800] * 160)
+        gap = level_frame(-48)
+        loud = level_frame(-21)
+        for prefix in ([hiss], [hiss, hiss] + [gap] * 6, [gap, gap]):
+            self.gate.reset()
+            for pcm in [*prefix, gap, loud, loud]:
+                assert self.gate.process(pcm, playback_active=True) == [bytes(1280)]
+        self.gate.reset()
+        for pcm in [hiss, hiss]:
+            self.gate.process(pcm, playback_active=True)
+        self.gate.process(gap, playback_active=False)
+        for pcm in [gap, loud, loud]:
+            assert self.gate.process(pcm, playback_active=True) == [bytes(1280)]
+
     def test_rejects_recorded_quiet_false_resume_burst(self) -> None:
         false_levels = [-33.7, -37.1, -29.7, -30.2, -27.4, -28.9, -29.3]
         for level in false_levels:

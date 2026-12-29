@@ -216,6 +216,14 @@ precedence). A missing wake model stops startup. Deploy and roll back the detect
 model and locked environment together with both instances stopped: the streaming
 LiveKit WakeWord 2 model is incompatible with the earlier runtime and vice versa.
 
+Live uses automatic speech detection with `--vad-start-sensitivity high`
+and `--vad-prefix-padding-ms 120` after local gating. The earlier server settings
+were `low` and `400`. Check short Dutch questions, isolated “Stop”, longer
+interruptions **and** uninterrupted speech on Testing before promotion. The local
+`Lokale onderbreking` and Gemini `Onderbroken` log entries are distinct; neither
+proves an answer reached the speaker. Do not lower the sustained gate threshold
+to accommodate quiet wake commands.
+
 An existing `common.env` model pin overrides the new `gemini-4-live` default. For
 Testing-only qualification while Production is still pinned, a `jaapje@testing.service.d/`
 drop-in named `live-model-trial.conf` with `[Service]` and `UnsetEnvironment=JAAPJE_GEMINI_MODEL`
